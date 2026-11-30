@@ -71,22 +71,9 @@ const groupSelection = computed<string>({
   set: (value) => { group.value = value === ALL_GROUPS ? null : value },
 })
 
-const sourceOptions = computed(() => {
-  // 选中具体分组时不再重复显示分组标题
-  if (group.value !== null) {
-    return filteredSources.value.map((source) => ({ label: source.bookSourceName, value: source.id }))
-  }
-  const groups = new Map<string, { label: string; value: number }[]>()
-  for (const source of filteredSources.value) {
-    const names = splitSourceGroups(source.bookSourceGroup)
-    for (const groupName of names.length ? names : [t('未分组')]) {
-      const children = groups.get(groupName) ?? []
-      children.push({ label: source.bookSourceName, value: source.id })
-      groups.set(groupName, children)
-    }
-  }
-  return [...groups].map(([label, children]) => ({ type: 'group' as const, label, key: label, children }))
-})
+const sourceOptions = computed(() =>
+  filteredSources.value.map((source) => ({ label: source.bookSourceName, value: source.id })),
+)
 
 /** 重新获取书源列表；当前书源不可用时切换到第一个。返回书源是否变化 */
 async function reloadSources(): Promise<boolean> {
