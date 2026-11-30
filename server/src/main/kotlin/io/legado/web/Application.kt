@@ -1,5 +1,6 @@
 package io.legado.web
 import io.legado.web.routes.ruleSubscriptionRoutes
+import io.legado.web.routes.rssRoutes
 
 import com.google.gson.JsonSyntaxException
 import org.jetbrains.exposed.v1.core.and
@@ -311,6 +312,7 @@ fun Application.module() {
         readingStatsRoutes(readingStatsService)
             ruleRoutes(dictRuleService, txtTocRuleService, sourceService, replaceService)
         ruleSubscriptionRoutes(ruleSubscriptions)
+        rssRoutes(io.legado.web.service.RssService(sourceService, appSettings.engineSecret), sourceService, ttsService)
         browserRoutes(browserBridge, progressEvents)
         siteAccountRoutes(siteAccountService)
         route("/openapi/{...}") {

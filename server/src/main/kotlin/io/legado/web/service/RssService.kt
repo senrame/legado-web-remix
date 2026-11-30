@@ -1,0 +1,295 @@
+package io.legado.web.service
+
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import io.legado.app.data.entities.RssSource
+import io.legado.app.model.analyzeRule.AnalyzeRule
+import io.legado.app.model.analyzeRule.AnalyzeRule.Companion.setCoroutineContext
+import io.legado.app.model.analyzeRule.AnalyzeUrl
+import io.legado.app.utils.GSON
+import io.legado.web.auth.BadRequestException
+import io.legado.web.auth.ForbiddenException
+import io.legado.web.auth.NotFoundException
+import io.legado.web.auth.UserPrincipal
+import io.legado.web.db.RssArticleStates
+import io.legado.web.db.RssSources
+import io.legado.web.db.dbQuery
+import io.legado.web.engine.runEngine
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.jetbrains.exposed.v1.core.ResultRow
+import org.jetbrains.exposed.v1.core.JoinType
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.core.or
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.update
+import org.jetbrains.exposed.v1.jdbc.upsert
+import java.net.URLDecoder
+import java.security.MessageDigest
+import java.util.Base64
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+import kotlin.coroutines.coroutineContext
+
+internal fun rssKey(value: String): String =
+    MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+
+data class RssSummary(val id: Long, val name: String, val group: String?, val enabled: Boolean,
+    val single: Boolean, val shared: Boolean, val editable: Boolean)
+data class RssCategory(val name: String, val url: String)
+data class RssPage(val articles: List<RssArticle>, val next: String?, val nextAccess: String?, val nextPage: Int?)
+data class RssImportLink(val label: String, val url: String)
+data class RssDocument(val html: String?, val url: String?, val imports: List<RssImportLink> = emptyList())
+data class RssEdit(val config: JsonObject? = null, val shared: Boolean = false)
+data class RssUpdate(val article: RssArticle, val read: Boolean, val starred: Boolean)
+data class RssSavedArticle(val sourceId: Long, val article: RssArticle)
+
+class RssService(private val sources: SourceService, secret: String) {
+    private val signingKey = SecretKeySpec(secret.toByteArray(), "HmacSHA256")
+    private val dataHtml = Regex("^data:(?:text/html(?:;charset=utf-8)?|/[^;,]*\\.html\\??)(;base64)?,", RegexOption.IGNORE_CASE)
+
+    private fun ResultRow.config() = JsonParser.parseString(this[RssSources.json]).asJsonObject
+    private fun JsonObject.source(): RssSource = GSON.fromJson(this, RssSource::class.java)
+    private fun visible(user: UserPrincipal) = (RssSources.ownerId eq user.id) or (RssSources.public eq true)
+    private fun find(user: UserPrincipal, id: Long, own: Boolean = false): ResultRow =
+        RssSources.selectAll().where {
+            (RssSources.id eq id) and (if (own) RssSources.ownerId eq user.id else visible(user))
+        }.firstOrNull() ?: throw NotFoundException("订阅源不存在")
+
+    private suspend fun active(user: UserPrincipal, id: Long): RssSource = dbQuery {
+        find(user, id).config().source().takeIf { it.enabled } ?: throw NotFoundException("订阅源不存在")
+    }
+
+    suspend fun list(user: UserPrincipal): List<RssSummary> = dbQuery {
+        RssSources.selectAll().where { visible(user) }.map { row ->
+            val source = row.config().source()
+            source.customOrder to RssSummary(row[RssSources.id].value, source.sourceName, source.sourceGroup,
+                source.enabled, source.singleUrl, row[RssSources.public], row[RssSources.ownerId] == user.id)
+        }.sortedWith(compareBy({ it.first }, { it.second.id })).map { it.second }
+    }
+
+    suspend fun edit(user: UserPrincipal, id: Long): RssEdit = dbQuery {
+        find(user, id, own = true).let { RssEdit(it.config(), it[RssSources.public]) }
+    }
+
+    suspend fun export(user: UserPrincipal): List<JsonObject> = dbQuery {
+        RssSources.selectAll().where { RssSources.ownerId eq user.id }.map { it.config() }
+    }
+
+    private fun validate(user: UserPrincipal, config: JsonObject, shared: Boolean): RssSource {
+        val source = try {
+            config.source()
+        } catch (_: com.google.gson.JsonParseException) {
+            throw BadRequestException("订阅源 JSON 格式错误")
+        }
+        val url = config.get("sourceUrl")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString?.trim().orEmpty()
+        val name = config.get("sourceName")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString?.trim().orEmpty()
+        if (config.toString().length > 1_000_000 || url.isBlank() || name.isBlank()) {
+            throw BadRequestException("订阅源需要名称和地址")
+        }
+        if (shared && !user.isAdmin) throw ForbiddenException()
+        // 受限用户可以添加纯 HTTP RSS，但不能借订阅源执行书源引擎脚本。
+        val plain = config.entrySet().all { (key, value) ->
+            key in plainFields || value.isJsonNull || value.isJsonPrimitive && value.asJsonPrimitive.isString && value.asString.isBlank()
+        } && runCatching { plainUrl(url) }.isSuccess
+        if (!plain && !sources.canAddSource(user)) throw ForbiddenException("管理员未开放用户添加规则型订阅源")
+        val normalized = source.copy(sourceUrl = url, sourceName = name)
+        config.addProperty("sourceUrl", normalized.sourceUrl)
+        config.addProperty("sourceName", normalized.sourceName)
+        return normalized
+    }
+
+    suspend fun save(user: UserPrincipal, id: Long?, config: JsonObject, shared: Boolean) {
+        val source = validate(user, config, shared)
+        val key = rssKey(source.sourceUrl)
+        dbQuery {
+            if (id == null) {
+                writeImport(user, source, config, shared)
+            } else {
+                find(user, id, own = true)
+                if (RssSources.selectAll().where { (RssSources.ownerId eq user.id) and (RssSources.key eq key) }
+                        .any { it[RssSources.id].value != id }) throw BadRequestException("订阅源地址已存在")
+                RssSources.update({ (RssSources.id eq id) and (RssSources.ownerId eq user.id) }) {
+                    it[this.key] = key
+                    it[url] = source.sourceUrl
+                    it[public] = shared
+                    it[json] = config.toString()
+                }
+            }
+        }
+    }
+
+    private fun writeImport(user: UserPrincipal, source: RssSource, config: JsonObject, shared: Boolean) {
+        RssSources.upsert(RssSources.ownerId, RssSources.key, onUpdateExclude = listOf(RssSources.public)) {
+            it[ownerId] = user.id
+            it[key] = rssKey(source.sourceUrl)
+            it[url] = source.sourceUrl
+            it[public] = shared
+            it[json] = config.toString()
+        }
+    }
+
+    suspend fun remove(user: UserPrincipal, id: Long) = dbQuery {
+        find(user, id, own = true)
+        RssArticleStates.deleteWhere { sourceId eq id }
+        RssSources.deleteWhere { (RssSources.id eq id) and (ownerId eq user.id) }
+        Unit
+    }
+
+    suspend fun import(user: UserPrincipal, text: String): Int {
+        if (text.length > 4_194_304) throw BadRequestException("订阅源文件过大")
+        val root = JsonParser.parseString(text.removePrefix("\uFEFF"))
+        val entries = when {
+            root.isJsonObject -> listOf(root.asJsonObject)
+            root.isJsonArray && root.asJsonArray.all { it.isJsonObject } -> root.asJsonArray.map { it.asJsonObject }
+            else -> throw BadRequestException("订阅源 JSON 格式错误")
+        }
+        if (entries.size !in 1..500) throw BadRequestException("订阅源数量必须在 1 到 500 之间")
+        val validated = entries.map { validate(user, it, false) to it }
+        dbQuery { validated.forEach { (source, config) -> writeImport(user, source, config, false) } }
+        return entries.size
+    }
+
+    suspend fun importUrl(user: UserPrincipal, url: String): Int = import(user, sources.fetchText(plainUrl(url)))
+
+    suspend fun categories(user: UserPrincipal, id: Long): List<RssCategory> {
+        val source = active(user, id)
+        return runEngine(user.id, 30_000) { categoryList(source) }
+    }
+
+    private fun categoryList(source: RssSource): List<RssCategory> {
+        val rule = source.sortUrl.orEmpty().trim()
+        val text = when {
+            rule.startsWith("@js:", true) -> source.evalJS(rule.drop(4))?.toString().orEmpty()
+            rule.startsWith("<js>", true) && rule.endsWith("</js>", true) -> source.evalJS(rule.drop(4).dropLast(5))?.toString().orEmpty()
+            else -> rule
+        }
+        val categories = text.split(Regex("&&|\\r?\\n")).mapNotNull { entry ->
+            val url = entry.substringAfter("::", entry).trim().takeIf(String::isNotBlank) ?: return@mapNotNull null
+            RssCategory(entry.substringBefore("::", source.sourceName).trim(), url)
+        }.take(100)
+        return categories.ifEmpty { listOf(RssCategory(source.sourceName, source.sourceUrl)) }
+    }
+
+    suspend fun page(user: UserPrincipal, id: Long, category: Int, next: String?, access: String?, page: Int): RssPage {
+        val source = active(user, id)
+        if (source.singleUrl) throw BadRequestException("此订阅源是单页工具")
+        val result = runEngine(user.id, 30_000) {
+            val start = categoryList(source).getOrNull(category)?.url ?: throw BadRequestException("订阅分类不存在")
+            val url = next?.let { checkedUrl(user, id, "page:$category:$page", it, access) } ?: start
+            val res = AnalyzeUrl(url, page = page, baseUrl = source.sourceUrl, source = source,
+                coroutineContext = coroutineContext, hasLoginHeader = false).getStrResponseAwait()
+            if (!res.isSuccessful()) throw BadRequestException("下载失败: HTTP ${res.code()}")
+            val body = res.body.orEmpty()
+            val (articles, nextUrl) = if (source.ruleArticles.isNullOrBlank()) parseStandardRss(body, res.url) to null
+            else parseRuleRss(source, body, res.url)
+            val numbered = source.ruleNextPage.equals("PAGE", true)
+            val following = nextUrl?.takeUnless { it == res.url }
+            val followingPage = (page + 1).takeIf { page < 500 && articles.isNotEmpty() && (numbered || following != null) }
+            RssPage(articles, following, following?.let { sign(user, id, "page:$category:$followingPage", it) }, followingPage)
+        }
+        if (result.articles.isEmpty()) return result
+        val states = dbQuery {
+            RssArticleStates.selectAll().where {
+                (RssArticleStates.sourceId eq id) and (RssArticleStates.userId eq user.id) and
+                    (RssArticleStates.articleKey inList result.articles.map(RssArticle::key))
+            }
+                .associateBy { it[RssArticleStates.articleKey] }
+        }
+        return result.copy(articles = result.articles.map { article ->
+            val state = states[article.key]
+            article.copy(read = state?.get(RssArticleStates.read) == true, starred = state?.get(RssArticleStates.starred) == true,
+                access = article.link?.takeUnless { source.ruleContent.isNullOrBlank() }?.let { sign(user, id, "article", it) })
+        })
+    }
+
+    suspend fun article(user: UserPrincipal, id: Long, url: String, access: String?): RssDocument {
+        val source = active(user, id)
+        val target = plainUrl(url)
+        val content = source.ruleContent?.takeIf(String::isNotBlank) ?: return RssDocument(null, target)
+        checkedUrl(user, id, "article", target, access)
+        return runEngine(user.id, 30_000) {
+            val res = AnalyzeUrl(target, source = source, coroutineContext = coroutineContext, hasLoginHeader = false).getStrResponseAwait()
+            if (!res.isSuccessful()) throw BadRequestException("下载失败: HTTP ${res.code()}")
+            val rule = AnalyzeRule(source = source).setCoroutineContext(coroutineContext).setContent(res.body, res.url)
+            rule.setRedirectUrl(res.url)
+            RssDocument(cleanRssHtml(rule.getString(content), res.url), target)
+        }
+    }
+
+    suspend fun single(user: UserPrincipal, id: Long, category: Int): RssDocument {
+        val source = active(user, id)
+        if (!source.singleUrl) throw BadRequestException("此订阅源不是单页工具")
+        return runEngine(user.id, 30_000) {
+            val entry = categoryList(source).getOrNull(category)?.url ?: throw BadRequestException("订阅分类不存在")
+            val url = if (io.legado.web.security.ScriptUrls.hasScript(entry) && !dataHtml.containsMatchIn(entry)) {
+                AnalyzeUrl(entry, baseUrl = source.sourceUrl, source = source, coroutineContext = coroutineContext,
+                    hasLoginHeader = false).url
+            } else entry
+            val external = rssHttpUrl(source.sourceUrl, url)
+            val inline = dataHtml.find(url)?.let { match ->
+                val payload = url.substring(match.range.last + 1)
+                try {
+                    if (match.groupValues[1].isNotEmpty()) Base64.getDecoder().decode(payload).toString(Charsets.UTF_8)
+                    else URLDecoder.decode(payload.replace("+", "%2B"), Charsets.UTF_8)
+                } catch (_: IllegalArgumentException) {
+                    throw BadRequestException("单页工具内容格式错误")
+                }
+            }
+            val html = (inline ?: source.startHtml?.takeIf(String::isNotBlank))?.let { cleanRssHtml(it, external.orEmpty()) }
+            val imports = html?.let { org.jsoup.Jsoup.parseBodyFragment(it).select("a[href]") }.orEmpty().asSequence()
+                .filter { it.attr("href").startsWith("legado://import/", true) }
+                .map { RssImportLink(it.text(), it.attr("href")) }.distinctBy { it.url }.take(100).toList()
+            RssDocument(html, external, imports)
+        }
+    }
+
+    suspend fun updateState(user: UserPrincipal, id: Long, request: RssUpdate) {
+        val article = request.article
+        if (!article.key.matches(Regex("[a-f0-9]{64}")) || article.html.length > 1_000_000) throw BadRequestException("文章无效")
+        val snapshot = article.copy(html = cleanRssHtml(article.html, ""), read = request.read, starred = request.starred)
+        val json = GSON.toJson(if (request.starred) snapshot else snapshot.copy(html = ""))
+        dbQuery {
+            find(user, id)
+            RssArticleStates.upsert {
+                it[userId] = user.id
+                it[sourceId] = id
+                it[articleKey] = article.key
+                it[read] = request.read
+                it[starred] = request.starred
+                it[this.article] = json
+            }
+        }
+    }
+
+    suspend fun favorites(user: UserPrincipal): List<RssSavedArticle> = dbQuery {
+        RssArticleStates.join(RssSources, JoinType.INNER, additionalConstraint = {
+            RssArticleStates.sourceId eq RssSources.id
+        }).selectAll().where {
+            (RssArticleStates.userId eq user.id) and (RssArticleStates.starred eq true) and visible(user)
+        }.map { RssSavedArticle(it[RssArticleStates.sourceId], GSON.fromJson(it[RssArticleStates.article], RssArticle::class.java)) }
+    }
+
+    private fun plainUrl(url: String): String = url.trim().toHttpUrlOrNull()?.toString()
+        ?.takeUnless { io.legado.web.security.ScriptUrls.hasScript(url) || url.contains(",{") }
+        ?: throw BadRequestException("链接无效")
+
+    private fun sign(user: UserPrincipal, id: Long, scope: String, url: String): String {
+        val mac = Mac.getInstance("HmacSHA256").apply { init(signingKey) }
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(mac.doFinal("rss|${user.id}|$id|$scope|$url".toByteArray()))
+    }
+
+    private fun checkedUrl(user: UserPrincipal, id: Long, scope: String, url: String, access: String?): String {
+        val target = plainUrl(url)
+        if (access == null || !MessageDigest.isEqual(access.toByteArray(), sign(user, id, scope, target).toByteArray())) {
+            throw ForbiddenException()
+        }
+        return target
+    }
+
+    companion object {
+        private val plainFields = setOf("sourceUrl", "sourceName", "sourceGroup", "sourceIcon", "sourceComment", "enabled", "customOrder", "lastUpdateTime", "singleUrl")
+    }
+}

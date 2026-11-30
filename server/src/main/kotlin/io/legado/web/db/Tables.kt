@@ -215,8 +215,28 @@ val allTables = arrayOf(
     Users, InviteCodes, InviteUsages, Settings, BookSources, UserSourcePrefs,
     SourceSubscriptions, SourceSubscriptionItems, EngineCaches, Cookies, BookGroups, Books, Chapters,
     ChapterContents, ReplaceRules, UserPrefs, ApiKeys, TtsEngines, Bookmarks, ReadingStats,
-    DictRules, TxtTocRules, UserFonts, AiModels,
+    DictRules, TxtTocRules, UserFonts, AiModels, RssSources, RssArticleStates,
 )
+
+object RssSources : LongIdTable("rss_sources") {
+    val ownerId = long("owner_id")
+    val url = text("url")
+    val key = varchar("source_key", 64)
+    val public = bool("is_public").default(false)
+    val json = text("json")
+
+    init { uniqueIndex(ownerId, key) }
+}
+
+object RssArticleStates : Table("rss_article_states") {
+    val userId = long("user_id")
+    val sourceId = long("source_id").references(RssSources.id, onDelete = org.jetbrains.exposed.v1.core.ReferenceOption.CASCADE).index()
+    val articleKey = varchar("article_key", 64)
+    val read = bool("is_read").default(false)
+    val starred = bool("starred").default(false)
+    val article = text("article")
+    override val primaryKey = PrimaryKey(userId, sourceId, articleKey)
+}
 
 /**
  * 用户的开放接口密钥（只保存 SHA-256 哈希）

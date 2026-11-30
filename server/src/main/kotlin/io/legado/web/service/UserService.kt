@@ -15,6 +15,7 @@ import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertAndGetId
@@ -240,6 +241,13 @@ class UserService(private val settings: SettingService) {
         if (id == operatorId) throw BadRequestException("不能删除自己")
         dbQuery {
             io.legado.web.db.AiModels.deleteWhere { io.legado.web.db.AiModels.userId eq id }
+            val rssIds = io.legado.web.db.RssSources.selectAll().where { io.legado.web.db.RssSources.ownerId eq id }
+                .map { it[io.legado.web.db.RssSources.id].value }
+            io.legado.web.db.RssArticleStates.deleteWhere { io.legado.web.db.RssArticleStates.userId eq id }
+            rssIds.chunked(500).forEach { ids ->
+                io.legado.web.db.RssArticleStates.deleteWhere { io.legado.web.db.RssArticleStates.sourceId inList ids }
+            }
+            io.legado.web.db.RssSources.deleteWhere { io.legado.web.db.RssSources.ownerId eq id }
             Users.deleteWhere { Users.id eq id }
         }
         invalidate(id)

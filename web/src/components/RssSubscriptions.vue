@@ -1,0 +1,380 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import { NButton, NCheckbox, NEmpty, NInput, NPopconfirm, NSelect, NSpin, useMessage } from 'naive-ui'
+import { sourceApi, subscriptionApi } from '@/api'
+import { proxyImage } from '@/api/http'
+import { rssApi, type RssArticle, type RssDocument, type RssFavorite, type RssPage, type RssSource } from '@/api/rss'
+import { useAuthStore } from '@/stores/auth'
+import { safeHref } from '@/utils/safeUrl'
+import { splitSourceGroups } from '@/utils/sourceGroups'
+import { t } from '@/i18n'
+import ResponsiveDialog from '@/components/ResponsiveDialog.vue'
+
+const auth = useAuthStore()
+const message = useMessage()
+const sources = ref<RssSource[]>([])
+const group = ref<string | null>(null)
+const source = ref<number | null>(null)
+const categories = ref<string[]>([])
+const category = ref(0)
+const page = ref<RssPage | null>(null)
+const articles = ref<RssFavorite[]>([])
+const favorites = ref(false)
+const displayed = ref<RssDocument | null>(null)
+const reading = ref<RssFavorite | null>(null)
+const loading = ref(false)
+const error = ref('')
+const manage = ref(false)
+const managing = ref(false)
+const editId = ref<number | null>(null)
+const shared = ref(false)
+const input = ref('')
+const importLink = ref('')
+const feedName = ref('')
+const feedUrl = ref('')
+let requestId = 0
+
+const selected = computed(() => sources.value.find((item) => item.id === source.value))
+const groupOptions = computed(() => [...new Set(sources.value.flatMap((item) => splitSourceGroups(item.group)))].sort()
+  .map((value) => ({ label: value, value })))
+const sourceOptions = computed(() => sources.value.filter((item) => item.enabled && (!group.value || splitSourceGroups(item.group).includes(group.value)))
+  .map((item) => ({ label: item.name, value: item.id })))
+const categoryOptions = computed(() => categories.value.map((label, value) => ({ label, value })))
+const frameHtml = computed(() => displayed.value?.html == null ? undefined : `<!doctype html><html lang="${document.documentElement.lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'"><style>:root{color-scheme:light dark}body{margin:1rem;font:1rem/1.65 system-ui;overflow-wrap:anywhere}img{max-width:100%;height:auto}pre{white-space:pre-wrap}</style></head><body>${displayed.value.html}</body></html>`)
+
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : t('执行失败')
+}
+
+async function reload() {
+  sources.value = await rssApi.list()
+  if (source.value !== null && !sourceOptions.value.some((item) => item.value === source.value)) await selectSource(null)
+}
+
+onMounted(async () => {
+  try { await reload() } catch (cause) { error.value = errorMessage(cause) }
+})
+
+async function load(action: (version: number) => Promise<void>) {
+  const version = ++requestId
+  loading.value = true
+  error.value = ''
+  try { await action(version) } catch (cause) {
+    if (version === requestId) error.value = errorMessage(cause)
+  } finally {
+    if (version === requestId) loading.value = false
+  }
+}
+
+function resetContent() {
+  reading.value = null
+  displayed.value = null
+  page.value = null
+  articles.value = []
+}
+
+async function selectSource(id: number | null) {
+  source.value = id
+  favorites.value = false
+  category.value = 0
+  categories.value = []
+  resetContent()
+  await load(async (version) => {
+    if (id === null) return
+    const result = await rssApi.categories(id)
+    if (version !== requestId) return
+    categories.value = result
+    await loadCategory(0)
+  })
+}
+
+async function loadCategory(value: number) {
+  category.value = value
+  resetContent()
+  const id = source.value
+  if (id === null) return
+  if (selected.value?.single) {
+    await load(async (version) => {
+      const result = await rssApi.single(id, value)
+      if (version === requestId) displayed.value = result
+    })
+  } else await loadPage(false)
+}
+
+async function loadPage(more: boolean) {
+  const id = source.value
+  if (id === null) return
+  await load(async (version) => {
+    const result = await rssApi.page(id, category.value, more ? page.value ?? undefined : undefined)
+    if (version !== requestId) return
+    const prior = new Set(articles.value.map(({ article }) => article.key))
+    const fresh = result.articles.filter((article) => !prior.has(article.key))
+    articles.value.push(...fresh.map((article) => ({ sourceId: id, article })))
+    page.value = fresh.length ? result : { ...result, nextPage: null }
+  })
+}
+
+async function showFavorites() {
+  favorites.value = true
+  source.value = null
+  categories.value = []
+  resetContent()
+  await load(async (version) => {
+    const result = await rssApi.favorites()
+    if (version === requestId) articles.value = result
+  })
+}
+
+async function openArticle(item: RssFavorite) {
+  reading.value = item
+  displayed.value = { html: item.article.html || null, url: item.article.link }
+  const { article, sourceId } = item
+  await load(async (version) => {
+    if (!article.read) {
+      await rssApi.state(sourceId, article, true, article.starred)
+      article.read = true
+    }
+    if (version === requestId && article.link && article.access) {
+      const result = await rssApi.article(sourceId, article.link, article.access)
+      if (version === requestId) displayed.value = result
+    }
+  })
+}
+
+async function toggleStar(item: RssFavorite) {
+  const { article, sourceId } = item
+  await load(async () => {
+    await rssApi.state(sourceId, article, article.read, !article.starred)
+    article.starred = !article.starred
+    if (favorites.value && !article.starred) articles.value = articles.value.filter((entry) => entry !== item)
+  })
+}
+
+function closeArticle() {
+  ++requestId
+  loading.value = false
+  error.value = ''
+  reading.value = null
+  displayed.value = null
+}
+
+async function manageAction(action: () => Promise<unknown>, refresh = true) {
+  if (managing.value) return
+  managing.value = true
+  try {
+    await action()
+    if (refresh) await reload()
+  } catch (cause) { message.error(errorMessage(cause)) } finally { managing.value = false }
+}
+
+function clearEditor() {
+  editId.value = null
+  input.value = ''
+  shared.value = false
+}
+
+function edit(id: number) {
+  return manageAction(async () => {
+    const result = await rssApi.edit(id)
+    editId.value = id
+    shared.value = result.shared
+    input.value = JSON.stringify(result.config, null, 2)
+  }, false)
+}
+
+function remove(id: number) {
+  return manageAction(async () => {
+    await rssApi.remove(id)
+    if (editId.value === id) clearEditor()
+  })
+}
+
+function setEnabled(item: RssSource) {
+  return manageAction(async () => {
+    const { config, shared } = await rssApi.edit(item.id)
+    await rssApi.save(item.id, { ...config, enabled: !item.enabled }, shared)
+    if (editId.value === item.id) clearEditor()
+  })
+}
+
+function save() {
+  return manageAction(async () => {
+    if (editId.value === null) await rssApi.import(input.value)
+    else await rssApi.save(editId.value, JSON.parse(input.value) as unknown, shared.value)
+    clearEditor()
+    message.success(t('操作成功'))
+  })
+}
+
+function addFeed() {
+  return manageAction(async () => {
+    const url = safeHref(feedUrl.value.trim())
+    if (!url) throw new Error(t('链接无效'))
+    await rssApi.import(JSON.stringify({ sourceName: feedName.value.trim(), sourceUrl: url }))
+    feedName.value = ''
+    feedUrl.value = ''
+    message.success(t('操作成功'))
+  })
+}
+
+function readFile(event: Event) {
+  const field = event.target as HTMLInputElement
+  const file = field.files?.[0]
+  field.value = ''
+  if (!file) return
+  void manageAction(async () => {
+    clearEditor()
+    input.value = await file.text()
+  }, false)
+}
+
+function exportSources() {
+  return manageAction(async () => {
+    const result = await rssApi.export()
+    const url = URL.createObjectURL(new Blob([JSON.stringify(result, null, 2)], { type: 'application/json' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'rssSources.json'
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }, false)
+}
+
+function importFromLink() {
+  return manageAction(async () => {
+    const url = new URL(importLink.value.trim())
+    if (url.protocol === 'http:' || url.protocol === 'https:') await rssApi.importUrl(url.href)
+    else {
+      const target = safeHref(url.searchParams.get('src'))
+      if (url.protocol !== 'legado:' || url.host !== 'import' || !target) throw new Error(t('链接无效'))
+      switch (url.pathname.toLowerCase()) {
+        case '/rsssource': await rssApi.importUrl(target); break
+        case '/booksource': await sourceApi.importUrl(target); break
+        case '/replacerule': await subscriptionApi.importRuleUrl('replace', target); break
+        case '/dictrule': await subscriptionApi.importRuleUrl('dict', target); break
+        case '/texttocrule': await subscriptionApi.importRuleUrl('txt-toc', target); break
+        case '/httptts': await rssApi.importTts(target); break
+        default: throw new Error(t('不支持此导入链接'))
+      }
+    }
+    importLink.value = ''
+    message.success(t('操作成功'))
+  })
+}
+
+function reviewImport(link: string) {
+  importLink.value = link
+  manage.value = true
+}
+
+function frameLoaded(event: Event) {
+  const frame = event.target as HTMLIFrameElement
+  const doc = frame.contentDocument
+  if (!doc?.body.children.length) return
+  function followLink(event: Event) {
+    const node = event.target as Node | null
+    const target = node?.nodeType === Node.ELEMENT_NODE ? node as Element : node?.parentElement
+    const link = target?.closest('a[href]')?.getAttribute('href')
+    if (!link) return
+    if (/^legado:\/\/import\//i.test(link)) {
+      event.preventDefault()
+      reviewImport(link)
+    } else if (safeHref(link)) {
+      event.preventDefault()
+      window.open(link, '_blank', 'noopener,noreferrer')
+    }
+  }
+  doc.addEventListener('click', followLink, { capture: true })
+  frame.dataset.ready = 'true'
+}
+</script>
+
+<template>
+  <section class="rss">
+    <div class="rss-actions">
+      <n-select v-model:value="group" clearable :options="groupOptions" :placeholder="t('选择分组')"
+        @update:value="() => { if (!sourceOptions.some((item) => item.value === source)) selectSource(null) }" />
+      <n-select :value="source" :options="sourceOptions" filterable :placeholder="t('选择订阅源')" @update:value="selectSource" />
+      <n-button :type="favorites ? 'primary' : 'default'" @click="showFavorites">{{ t('收藏') }}</n-button>
+      <n-button @click="manage = true">{{ t('管理订阅源') }}</n-button>
+    </div>
+    <n-select v-if="categoryOptions.length > 1 && !reading" :value="category" :options="categoryOptions" :placeholder="t('分类')" @update:value="loadCategory" />
+    <div v-if="reading" class="rss-actions">
+      <n-button @click="closeArticle">{{ t('返回') }}</n-button>
+      <strong>{{ reading.article.title }}</strong>
+      <n-button :disabled="loading" @click="toggleStar(reading)">{{ reading.article.starred ? t('取消收藏') : t('收藏') }}</n-button>
+    </div>
+    <p v-if="error" role="alert">{{ error }}</p>
+    <n-spin :show="loading">
+      <template v-if="displayed">
+        <a v-if="safeHref(displayed.url)" :href="safeHref(displayed.url)" target="_blank" rel="noopener noreferrer">{{ t('在新标签页打开') }}</a>
+        <div v-if="displayed.imports?.length" class="rss-actions">
+          <n-button v-for="item in displayed.imports" :key="item.url" @click="reviewImport(item.url)">{{ item.label || t('导入链接') }}</n-button>
+        </div>
+        <iframe v-if="frameHtml" :key="frameHtml" :title="reading?.article.title ?? selected?.name" sandbox="allow-same-origin" referrerpolicy="no-referrer" :srcdoc="frameHtml" @load="frameLoaded" />
+        <iframe v-else-if="selected?.single && safeHref(displayed.url)" :title="selected.name" :src="safeHref(displayed.url)"
+          sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" />
+      </template>
+      <template v-else>
+        <div v-for="item in articles" :key="`${item.sourceId}:${item.article.key}`" class="rss-article card">
+          <img v-if="item.article.image" :src="proxyImage(item.article.image)" alt="" loading="lazy">
+          <n-button text class="rss-title" :class="{ muted: item.article.read }" @click="openArticle(item)">{{ item.article.title }}</n-button>
+          <small v-if="item.article.date" class="muted">{{ item.article.date }}</small>
+          <n-button :disabled="loading" size="small" @click="toggleStar(item)">{{ item.article.starred ? t('取消收藏') : t('收藏') }}</n-button>
+        </div>
+        <n-button v-if="page?.nextPage" :disabled="loading" @click="loadPage(true)">{{ t('加载更多') }}</n-button>
+        <n-empty v-if="!loading && !error && !articles.length" :description="source || favorites ? t('暂无文章') : t('选择订阅源')" />
+      </template>
+    </n-spin>
+
+    <responsive-dialog v-model:show="manage" :title="t('管理订阅源')">
+      <div class="rss">
+        <div class="rss-actions">
+          <n-input v-model:value="importLink" :placeholder="t('订阅源 JSON 地址或 legado:// 导入链接')" />
+          <n-button :disabled="!importLink.trim()" :loading="managing" @click="importFromLink">{{ t('导入链接') }}</n-button>
+        </div>
+        <div class="rss-actions">
+          <n-input v-model:value="feedName" :placeholder="t('名称')" />
+          <n-input v-model:value="feedUrl" placeholder="https://…/feed.xml" />
+          <n-button :disabled="!feedName.trim() || !feedUrl.trim()" :loading="managing" @click="addFeed">{{ t('添加 RSS / Atom') }}</n-button>
+        </div>
+        <div class="rss-actions">
+          <label class="rss-file">{{ t('选择文件') }} <input type="file" accept=".json,application/json" @change="readFile"></label>
+          <n-button :disabled="managing" @click="exportSources">{{ t('导出') }}</n-button>
+        </div>
+        <div v-for="item in sources" :key="item.id" class="rss-actions rss-source">
+          <strong>{{ item.name }}</strong>
+          <span v-if="item.shared" class="muted">{{ t('公开') }}</span>
+          <n-button v-if="item.editable" :disabled="managing" size="small" @click="setEnabled(item)">{{ item.enabled ? t('禁用') : t('启用') }}</n-button>
+          <n-button v-if="item.editable" :disabled="managing" size="small" @click="edit(item.id)">{{ t('编辑') }}</n-button>
+          <n-popconfirm v-if="item.editable" @positive-click="remove(item.id)">
+            <template #trigger><n-button :disabled="managing" size="small">{{ t('删除') }}</n-button></template>
+            {{ t('确认删除？') }}
+          </n-popconfirm>
+        </div>
+        <n-input v-model:value="input" type="textarea" :rows="6" :placeholder="t('粘贴阅读 3 的订阅源 JSON')" />
+        <div class="rss-actions">
+          <n-checkbox v-if="editId !== null && auth.isAdmin" v-model:checked="shared">{{ t('公开可见') }}</n-checkbox>
+          <n-button v-if="editId !== null" @click="clearEditor">{{ t('取消') }}</n-button>
+          <n-button type="primary" :disabled="!input.trim()" :loading="managing" @click="save">{{ editId === null ? t('导入') : t('保存') }}</n-button>
+        </div>
+      </div>
+    </responsive-dialog>
+  </section>
+</template>
+
+<style scoped>
+.rss { display: grid; gap: 12px; }
+.rss-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.rss-actions > :is(.n-select, .n-input) { flex: 1 1 160px; width: auto; }
+.rss-actions > strong { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.rss-article { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px; margin-bottom: 8px; }
+.rss-article img { width: 48px; height: 48px; object-fit: cover; border-radius: 4px; }
+.rss-title { flex: 1 1 120px; min-width: 0; white-space: normal; text-align: start; justify-content: start; overflow-wrap: anywhere; }
+.rss iframe { display: block; width: 100%; height: 65dvh; min-height: 240px; margin-top: 8px; border: 1px solid var(--border); border-radius: 8px; }
+.rss-file { max-width: 100%; }
+.rss-file input { max-width: 100%; }
+.rss-source { padding-block: 6px; }
+.rss :deep(button.n-button) { min-height: 36px; }
+@media (pointer: coarse) { .rss :deep(button.n-button) { min-height: 44px; } }
+</style>

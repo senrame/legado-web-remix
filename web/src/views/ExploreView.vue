@@ -3,8 +3,9 @@ import { computed, nextTick, onActivated, onMounted, ref, toRefs, watch } from '
 import { useExploreStore } from '@/stores/explore'
 import { flexItemStyle } from '@/utils/flex'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
-import { NButton, NEmpty, NInput, NSelect, NSpin, useMessage } from 'naive-ui'
+import { NButton, NEmpty, NInput, NSelect, NSpin, NTabPane, NTabs, useMessage } from 'naive-ui'
 import SearchResultItem from '@/components/SearchResultItem.vue'
+import RssSubscriptions from '@/components/RssSubscriptions.vue'
 import { shelfApi, sourceApi, toOpenRequest } from '@/api'
 import type { ExploreKind, SearchBook } from '@/api/types'
 import { safeHref } from '@/utils/safeUrl'
@@ -272,6 +273,8 @@ async function open(b: SearchBook) {
 
 <template>
   <div class="page">
+    <n-tabs type="segment">
+      <n-tab-pane name="books" :tab="t('书源发现')" display-directive="show">
     <div class="page-header explore-header">
       <h2>{{ t('发现') }}</h2>
       <n-select
@@ -378,6 +381,11 @@ async function open(b: SearchBook) {
       <n-button v-if="!noMore" :loading="loading" @click="loadPage">{{ t('加载更多') }}</n-button>
       <span v-else class="muted">{{ t('没有更多了') }}</span>
     </div>
+      </n-tab-pane>
+      <n-tab-pane name="rss" :tab="t('订阅源')" display-directive="show:lazy">
+        <rss-subscriptions />
+      </n-tab-pane>
+    </n-tabs>
   </div>
 </template>
 
