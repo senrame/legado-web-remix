@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onMounted, ref, toRefs, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, toRefs, watch } from 'vue'
 import { useExploreStore } from '@/stores/explore'
 import { flexItemStyle } from '@/utils/flex'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
@@ -12,6 +12,7 @@ import { safeHref } from '@/utils/safeUrl'
 import { showSourceToast } from '@/utils/effects'
 import { t } from '@/i18n'
 import { belongsToGroup, splitSourceGroups } from '@/utils/sourceGroups'
+import { useAuthStore } from '@/stores/auth'
 
 defineOptions({ name: 'ExploreView' })
 
@@ -19,13 +20,42 @@ const router = useRouter()
 const message = useMessage()
 
 const explore = useExploreStore()
-const { sources, sourceId, group, kinds, activeKind, books, page, noMore } = toRefs(explore.state)
-const infoMap = explore.state.infoMap
+const auth = useAuthStore()
+const { sources, sourceId, group, kinds, infoMap, activeKind, books, page, noMore } = toRefs(explore.state)
 const kindsLoading = ref(false)
 const loading = ref(false)
 const opening = ref<string | null>(null)
 const acting = ref<string | null>(null)
 const openLinks = ref<string[]>([])
+
+let kindsRequest = 0
+let resultsRequest = 0
+let controlRequest = 0
+
+// 切换时立即作废请求；只比较书源 ID 无法拦住 A → B → A 后迟到的第一次响应。
+function invalidateRequests() {
+  kindsRequest++
+  resultsRequest++
+  controlRequest++
+  kindsLoading.value = false
+  loading.value = false
+  acting.value = null
+  openLinks.value = []
+}
+
+watch([sourceId, () => auth.user?.id], invalidateRequests, { flush: 'sync' })
+onBeforeUnmount(invalidateRequests)
+
+function clearDiscovery() {
+  resultsRequest++
+  loading.value = false
+  kinds.value = []
+  infoMap.value = {}
+  activeKind.value = null
+  books.value = []
+  page.value = 1
+  noMore.value = false
+}
 
 onBeforeRouteLeave(() => {
   explore.state.scrollTop = document.scrollingElement?.scrollTop ?? 0
@@ -101,12 +131,7 @@ watch(group, async () => {
   sourceId.value = list[0]?.id ?? null
   if (sourceId.value) {
     await loadKinds()
-  } else {
-    kinds.value = []
-    books.value = []
-    activeKind.value = null
-    noMore.value = false
-  }
+  } else clearDiscovery()
 })
 
 onMounted(async () => {
@@ -125,12 +150,9 @@ const refreshing = ref(false)
 async function refreshAll() {
   refreshing.value = true
   try {
-    await reloadSources()
-    if (sourceId.value) await loadKinds(true, true)
-    else {
-      kinds.value = []
-      books.value = []
-    }
+    const changed = await reloadSources()
+    if (sourceId.value) await loadKinds(true, !changed)
+    else clearDiscovery()
     message.success(t('已刷新，共 {0} 个支持发现的书源', [availableSources.value.length]))
   } catch (e: any) {
     message.error(e.message)
@@ -140,26 +162,31 @@ async function refreshAll() {
 }
 
 async function loadKinds(refresh = false, keepSelection = false) {
-  if (!sourceId.value) return
+  const id = sourceId.value
+  if (id === null) return
+  const request = ++kindsRequest
   kindsLoading.value = true
   const prevTitle = activeKind.value?.title
-  if (!keepSelection) {
-    books.value = []
-    activeKind.value = null
-  }
+  if (!keepSelection) clearDiscovery()
   try {
-    const r = await sourceApi.exploreKinds(sourceId.value, refresh)
+    const r = await sourceApi.exploreKinds(id, refresh)
+    if (request !== kindsRequest) return
     kinds.value = r.kinds
-    Object.keys(infoMap).forEach((k) => delete infoMap[k])
-    Object.assign(infoMap, r.infoMap)
+    infoMap.value = r.infoMap
     const again = keepSelection && prevTitle ? r.kinds.find((k) => k.title === prevTitle && k.url) : null
     const first = again ?? r.kinds.find((k) => isLink(k))
     if (first) await selectKind(first)
-  } catch (e: any) {
-    message.error(e.message)
+  } catch (error) {
+    if (request === kindsRequest) message.error(error instanceof Error ? error.message : String(error))
   } finally {
-    kindsLoading.value = false
+    if (request === kindsRequest) kindsLoading.value = false
   }
+}
+
+function changeSource(id: number | null) {
+  sourceId.value = id
+  if (id === null) clearDiscovery()
+  else return loadKinds()
 }
 
 // ---------- 分类类型 ----------
@@ -187,52 +214,63 @@ function applyEffects(r: { messages?: string[]; openUrls?: string[] }) {
 
 /** 执行控件 action，完成后重新生成分类（action 通常会修改书源变量） */
 async function runControl(k: ExploreKind, value: string | null) {
-  if (!sourceId.value) return
-  if (value !== null) infoMap[k.title] = value
+  const id = sourceId.value
+  if (id === null || !kinds.value.includes(k)) return
+  const request = ++controlRequest
+  if (value !== null) infoMap.value[k.title] = value
   acting.value = k.title
   try {
-    const r = await sourceApi.exploreAction(sourceId.value, {
+    const r = await sourceApi.exploreAction(id, {
       title: k.title,
       value,
       action: k.action,
     })
+    if (request !== controlRequest) return
     applyEffects(r)
     if (!r.ok) message.error(r.message || t('执行失败'))
     else if (r.result && /^https?:\/\//.test(r.result)) window.open(r.result, '_blank', 'noopener')
     await loadKinds(false, true)
-  } catch (e: any) {
-    message.error(e.message)
+  } catch (error) {
+    if (request === controlRequest) message.error(error instanceof Error ? error.message : String(error))
   } finally {
-    acting.value = null
+    if (request === controlRequest) acting.value = null
   }
 }
 
 function toggleNext(k: ExploreKind) {
   const chars = k.chars?.length ? k.chars : ['false', 'true']
-  const cur = infoMap[k.title] ?? k.default ?? chars[0]
+  const cur = infoMap.value[k.title] ?? k.default ?? chars[0]
   const next = chars[(chars.indexOf(cur) + 1) % chars.length]
   runControl(k, next)
 }
 
 async function clickKind(k: ExploreKind) {
+  const id = sourceId.value
+  const url = k.url
+  if (id === null || !url || !kinds.value.includes(k)) return
   if (isLink(k)) return selectKind(k)
-  if (isJsLink(k) && sourceId.value) {
+  if (isJsLink(k)) {
     // 只执行 js 的分类（如打开登录页），不影响当前列表
+    const request = resultsRequest
     try {
-      const r = await sourceApi.explore(sourceId.value, k.url!, 1)
+      const r = await sourceApi.explore(id, url, 1)
+      if (request !== resultsRequest) return
       applyEffects(r)
       if (r.books.length) {
+        resultsRequest++
+        loading.value = false
         activeKind.value = k
         books.value = r.books
       }
-    } catch (e: any) {
-      message.error(e.message)
+    } catch (error) {
+      if (request === resultsRequest) message.error(error instanceof Error ? error.message : String(error))
     }
   }
 }
 
 async function selectKind(k: ExploreKind) {
   if (!k.url) return
+  loading.value = false
   activeKind.value = k
   page.value = 1
   books.value = []
@@ -241,20 +279,24 @@ async function selectKind(k: ExploreKind) {
 }
 
 async function loadPage() {
-  if (!sourceId.value || !activeKind.value?.url || loading.value) return
+  const id = sourceId.value
+  const url = activeKind.value?.url
+  if (id === null || !url || loading.value) return
+  const request = ++resultsRequest
   loading.value = true
   try {
-    const r = await sourceApi.explore(sourceId.value, activeKind.value.url, page.value)
+    const r = await sourceApi.explore(id, url, page.value)
+    if (request !== resultsRequest) return
     applyEffects(r)
     const exists = new Set(books.value.map((b) => b.bookUrl))
     const fresh = r.books.filter((b) => !exists.has(b.bookUrl))
     books.value.push(...fresh)
     if (!fresh.length) noMore.value = true
     page.value++
-  } catch (e: any) {
-    message.error(e.message)
+  } catch (error) {
+    if (request === resultsRequest) message.error(error instanceof Error ? error.message : String(error))
   } finally {
-    loading.value = false
+    if (request === resultsRequest) loading.value = false
   }
 }
 
@@ -285,12 +327,12 @@ async function open(b: SearchBook) {
         class="group-select"
       />
       <n-select
-        v-model:value="sourceId"
+        :value="sourceId"
         :options="sourceOptions"
         filterable
         :placeholder="t('选择书源')"
         class="source-select"
-        @update:value="() => loadKinds()"
+        @update:value="changeSource"
       />
       <n-button size="small" :loading="refreshing" :title="t('重新获取书源列表和分类')" style="flex-shrink: 0" @click="refreshAll">{{ t('刷新') }}</n-button>
     </div>
