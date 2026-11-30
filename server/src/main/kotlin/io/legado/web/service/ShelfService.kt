@@ -143,6 +143,8 @@ data class ContentDto(
  * 判断：正文很短，只有一个网址，且网址是视频文件 / m3u8，或正文带有“播放直链”等提示
  */
 fun detectVideoUrl(content: String): String? {
+    val inline = content.trim()
+    if (inline.length <= 5_592_600 && isInlinePlaylist(inline) && inline.none(Char::isWhitespace)) return inline
     if (content.length > 3000) return null
     val lines = content.lines().map { it.trim() }.filter { it.isNotEmpty() }
     if (lines.isEmpty() || lines.size > 8) return null

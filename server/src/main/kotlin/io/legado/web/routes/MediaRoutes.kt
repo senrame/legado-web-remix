@@ -102,11 +102,9 @@ fun Route.mediaRoutes(audioService: AudioService, ttsService: TtsService, fontSe
                 call.request.header(HttpHeaders.Range), q["refresh"] == "1", q["u"], q["sig"], token,
             )
             ApplicationCallSecurityHeaders(call)
-            val playlist = up.playlist
-            if (playlist != null) {
-                call.respondText(playlist, ContentType.parse("application/vnd.apple.mpegurl"))
-            } else {
-                call.respond(UpstreamContent(up.response))
+            when (up) {
+                is AudioService.Upstream.Playlist -> call.respondText(up.text, ContentType.parse("application/vnd.apple.mpegurl"))
+                is AudioService.Upstream.Media -> call.respond(UpstreamContent(up.response))
             }
         }
 

@@ -1,4 +1,7 @@
 {
+  "播放列表过大": "The playlist is too large",
+  "播放列表格式无效": "Invalid playlist format",
+  "播放列表包含不支持的地址": "The playlist contains an unsupported URL",
   "浏览器请求被阻止": "The browser request was blocked",
   "没有在书源里找到这本书的封面": "The book source has no cover for this book",
   "请通过换封面从书源选择封面": "Use Change cover to select a cover from a book source",

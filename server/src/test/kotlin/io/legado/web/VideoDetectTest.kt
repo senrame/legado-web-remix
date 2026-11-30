@@ -1,11 +1,23 @@
 package io.legado.web
 
 import io.legado.web.service.detectVideoUrl
+import io.legado.web.service.decodeInlinePlaylist
+import io.legado.web.auth.BadRequestException
+import java.util.Base64
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertFailsWith
 
 class VideoDetectTest {
+    @Test
+    fun inlineLegadoPlaylistIsRecognizedEvenWhenLargerThanTextDetectionLimit() {
+        val playlist = "#EXTM3U\n" + "#EXTINF:1,\nhttps://media.example.org/segment.ts\n".repeat(100)
+        val url = "data:/stream.m3u8?;base64," + Base64.getEncoder().encodeToString(playlist.toByteArray())
+        assertEquals(url, detectVideoUrl(url))
+        assertEquals(playlist, decodeInlinePlaylist(url))
+        assertFailsWith<BadRequestException> { decodeInlinePlaylist("data:/stream.m3u8?;base64,PGh0bWw+") }
+    }
 
     @Test
     fun aggregateSourceShortDrama() {
