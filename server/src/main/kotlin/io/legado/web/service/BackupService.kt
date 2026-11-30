@@ -160,7 +160,7 @@ class BackupService(
             files["bookmark.json"] = GSON.toJson(exportBookmarks(user))
         }
         if (parts.sources) {
-            files["bookSource.json"] = GSON.toJson(sourceService.export(user, null, true))
+            files["bookSource.json"] = GSON.toJson(sourceService.export(user, null, SourceService.ExportScope.PRIVATE))
             files["webSourceSubscriptionLinks.json"] = GSON.toJson(dbQuery {
                 SourceSubscriptionItems
                     .join(SourceSubscriptions, JoinType.INNER, additionalConstraint = { SourceSubscriptionItems.subscriptionId eq SourceSubscriptions.id })

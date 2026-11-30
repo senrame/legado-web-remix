@@ -79,7 +79,13 @@ fun Route.sourceRoutes(
             }
             get("/export") {
                 val ids = call.request.queryParameters["ids"]?.split(',')?.mapNotNull { it.trim().toLongOrNull() }
-                val list = sourceService.export(call.user, ids)
+                val scope = when (call.request.queryParameters["scope"]) {
+                    null -> SourceService.ExportScope.VISIBLE
+                    "private" -> SourceService.ExportScope.PRIVATE
+                    "public" -> SourceService.ExportScope.PUBLIC
+                    else -> throw BadRequestException("书源范围无效")
+                }
+                val list = sourceService.export(call.user, ids, scope)
                 call.response.header(
                     HttpHeaders.ContentDisposition,
                     ContentDisposition.Attachment.withParameter(ContentDisposition.Parameters.FileName, "bookSource.json").toString()

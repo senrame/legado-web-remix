@@ -200,7 +200,12 @@ export const sourceApi = {
   remove: (id: number) => sourceMutated(http.del(`/api/sources/${id}`)),
   batch: (ids: number[], action: string, value?: string) =>
     sourceMutated(http.post('/api/sources/batch', { ids, action, value })),
-  exportUrl: (ids?: number[]) => `/api/sources/export${ids?.length ? `?ids=${ids.join(',')}` : ''}`,
+  exportUrl: (ids?: number[], scope?: 'private' | 'public') => {
+    const params = new URLSearchParams()
+    if (ids !== undefined) params.set('ids', ids.join(','))
+    if (scope) params.set('scope', scope)
+    return `/api/sources/export${params.size ? `?${params}` : ''}`
+  },
   loginConfig: (id: number) => http.get<LoginConfig>(`/api/sources/${id}/login`),
   login: (id: number, info: Record<string, string>) =>
     sourceMutated(http.post<ActionResult>(`/api/sources/${id}/login`, { info })),

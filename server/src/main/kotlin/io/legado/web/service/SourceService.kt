@@ -628,12 +628,16 @@ class SourceService(
         list(user).flatMap { it.bookSourceGroup?.split(Regex("[,;，；]")) ?: emptyList() }
             .map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
 
-    suspend fun export(user: UserPrincipal, ids: List<Long>?, privateOnly: Boolean = false): List<BookSource> {
-        val visible = list(user, true).filter { !privateOnly || it.owned }.map { it.id }.toSet()
-        val target = ids?.filter { it in visible } ?: visible.toList()
-        if (target.isEmpty()) return emptyList()
+    enum class ExportScope { VISIBLE, PRIVATE, PUBLIC }
+
+    suspend fun export(user: UserPrincipal, ids: List<Long>?, scope: ExportScope = ExportScope.VISIBLE): List<BookSource> {
         return dbQuery {
-            BookSources.selectAll().where { BookSources.id inList target }
+            val visible = when (scope) {
+                ExportScope.VISIBLE -> visibleOp(user)
+                ExportScope.PRIVATE -> (BookSources.ownerId eq user.id) and (BookSources.isPublic eq false)
+                ExportScope.PUBLIC -> BookSources.isPublic eq true
+            }
+            BookSources.selectAll().where { if (ids == null) visible else visible and (BookSources.id inList ids) }
                 .orderBy(BookSources.customOrder to SortOrder.ASC)
                 .map { it.toSource() }
         }

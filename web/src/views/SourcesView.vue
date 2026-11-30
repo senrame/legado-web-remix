@@ -425,7 +425,8 @@ async function doGroupAction() {
 }
 
 async function exportSources(ids?: number[]) {
-  const res = await fetch(sourceApi.exportUrl(ids), { headers: { Authorization: `Bearer ${getToken()}`, 'Accept-Language': locale } })
+  const exportScope = ids === undefined && auth.isAdmin ? scope.value : undefined
+  const res = await fetch(sourceApi.exportUrl(ids, exportScope), { headers: { Authorization: `Bearer ${getToken()}`, 'Accept-Language': locale } })
   if (!res.ok) return message.error(t('导出失败'))
   downloadText(`bookSource-${new Date().toISOString().slice(0, 10)}.json`, await res.text())
 }
