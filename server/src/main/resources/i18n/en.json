@@ -199,6 +199,7 @@
   "书源名称不能为空": "Book source name can't be empty",
   "只能修改自己的书源": "You can only edit your own book sources",
   "只能删除自己的书源": "You can only delete your own book sources",
+  "所选公共书源已变化，请刷新后重试": "The selected public book sources have changed. Refresh and try again.",
   "未知操作 {0}": "Unknown action {0}",
   "订阅链接无效": "Invalid subscription link",
   "朗读引擎不存在": "Read-aloud engine not found",

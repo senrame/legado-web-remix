@@ -38,6 +38,7 @@ import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertAndGetId
 import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.update
 import org.jetbrains.exposed.v1.jdbc.upsert
 import java.util.concurrent.ConcurrentHashMap
@@ -450,6 +451,30 @@ class SourceService(
         ids.forEach(searchCache::invalidateSource)
     }
 
+    suspend fun removePublic(user: UserPrincipal, ids: List<Long>) {
+        if (!user.isAdmin) throw ForbiddenException()
+        if (ids.isEmpty()) throw BadRequestException("请先勾选书源")
+        val targets = ids.distinct()
+        dbQuery {
+            lockPublicSources()
+            for (part in targets.chunked(500)) {
+                val removed = BookSources.deleteWhere { (BookSources.id inList part) and (BookSources.isPublic eq true) }
+                if (removed != part.size) throw BadRequestException("所选公共书源已变化，请刷新后重试")
+                UserSourcePrefs.deleteWhere { sourceId inList part }
+                SourceSubscriptionItems.deleteWhere { sourceId inList part }
+            }
+        }
+        targets.forEach { id ->
+            parsedCache.remove(id)
+            searchCache.invalidateSource(id)
+        }
+    }
+
+    // 发布和移除必须串行，否则覆盖同步可能基于已经失效的预览写入。
+    private fun JdbcTransaction.lockPublicSources() {
+        exec("UPDATE settings SET value=value WHERE key='public_source_snapshots_v1'")
+    }
+
     data class PublicSyncRequest(val ids: List<Long> = emptyList(), val mode: String = "incremental", val revision: String? = null)
     data class PublicSyncItem(val name: String, val url: String, val action: String)
     data class PublicSyncPreview(val added: Int, val updated: Int, val removed: Int, val unchanged: Int, val revision: String, val items: List<PublicSyncItem>)
@@ -472,8 +497,7 @@ class SourceService(
         if (request.mode !in setOf("incremental", "overwrite")) throw BadRequestException("同步方式无效")
         val changed = mutableSetOf<Long>()
         val result = dbQuery {
-            // 锁住管理操作，避免两个管理员基于同一预览覆盖彼此刚发布的内容。
-            exec("UPDATE settings SET value=value WHERE key='public_source_snapshots_v1'")
+            lockPublicSources()
             val rows = BookSources.selectAll().orderBy(BookSources.id).toList()
             val selected = rows.filter { it[BookSources.id].value in request.ids }
             if (selected.size != request.ids.distinct().size || selected.any { !it.canEdit(user) }) throw ForbiddenException("只能同步自己的私有书源")

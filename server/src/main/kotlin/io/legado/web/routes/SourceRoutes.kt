@@ -34,6 +34,7 @@ data class ImportUrlRequest(val url: String = "", val isPublic: Boolean = false)
 data class ImportTextRequest(val text: String = "", val isPublic: Boolean = false)
 data class GroupRenameRequest(val from: String = "", val to: String? = null)
 data class BatchRequest(val ids: List<Long> = emptyList(), val action: String = "", val value: String? = null)
+data class PublicSourceRemovalRequest(val ids: List<Long> = emptyList())
 data class SaveSourceRequest(val source: String = "", val isPublic: Boolean? = null)
 data class LoginRequestBody(val info: Map<String, String> = emptyMap())
 data class ActionRequestBody(val action: String = "", val info: Map<String, String> = emptyMap(), val isLongClick: Boolean = false)
@@ -72,6 +73,10 @@ fun Route.sourceRoutes(
             }
             post("/public-sync") {
                 call.respond(sourceService.syncPublic(call.user, call.receive<SourceService.PublicSyncRequest>(), true))
+            }
+            post("/public/remove") {
+                sourceService.removePublic(call.user, call.receive<PublicSourceRemovalRequest>().ids)
+                call.respond(OkResponse())
             }
             post("/groups/rename") {
                 val req = call.receive<GroupRenameRequest>()

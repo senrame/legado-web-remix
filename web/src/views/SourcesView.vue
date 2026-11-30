@@ -210,6 +210,30 @@ function remove(ids: number[]) {
   })
 }
 
+const publicRemovalLabel = t('从公共列表移除')
+
+function removePublic(ids: number[]) {
+  const selected = new Set(ids)
+  dialog.error({
+    title: publicRemovalLabel,
+    content: t('将从公共列表移除 {0} 个书源，对所有用户生效。不会删除任何人的私有副本。', [selected.size]),
+    positiveText: t('确认移除'),
+    positiveButtonProps: { type: 'error' },
+    negativeText: t('取消'),
+    autoFocus: false,
+    onPositiveClick: async () => {
+      try {
+        await sourceApi.removePublic([...selected])
+        checked.value = checked.value.filter(id => !selected.has(id))
+        await reloadSources()
+        pagination.page = Math.min(pagination.page, Math.max(1, Math.ceil(filtered.value.length / pagination.pageSize)))
+      } catch (error) {
+        message.error(error instanceof Error ? error.message : String(error))
+      }
+    },
+  })
+}
+
 interface SourceAction extends RowAction {
   /** 桌面工具提示；手机菜单用 label（AI 检测的置灰说明两边文案不同） */
   tooltip?: string
@@ -252,6 +276,8 @@ function sourceActions(s: SourceSummary): SourceAction[] {
   }
   if (s.canEdit) {
     actions.push({ key: 'delete', label: t('删除'), icon: TrashOutline, danger: true, onSelect: () => remove([s.id]) })
+  } else if (auth.isAdmin && s.isPublic) {
+    actions.push({ key: 'removePublic', label: publicRemovalLabel, icon: TrashOutline, danger: true, onSelect: () => removePublic([s.id]) })
   }
   return actions
 }
@@ -353,7 +379,7 @@ const columns = computed<DataTableColumns<SourceSummary>>(() => isMobile.value ?
           quaternary: true,
           type: action.danger ? 'error' : undefined,
           disabled: action.disabled,
-          'aria-label': action.key === 'repair' || action.key === 'repairExplore' ? action.label : undefined,
+          'aria-label': ['repair', 'repairExplore', 'removePublic'].includes(action.key) ? action.label : undefined,
           onClick: action.onSelect,
         }, { icon: () => h(NIcon, null, () => h(action.icon)) })
         // 删除按钮原来就没有 tooltip，其余操作保持原来的 tooltip 行为
@@ -375,6 +401,7 @@ const batchOptions = computed(() => auth.isAdmin && scope.value === 'public' ? [
   { label: t('启用'), key: 'enable' },
   { label: t('禁用'), key: 'disable' },
   { label: t('导出选中'), key: 'export' },
+  { label: publicRemovalLabel, key: 'removePublic' },
 ] : [
   { label: t('检测书源'), key: 'check' },
   { label: t('启用'), key: 'enable' },
@@ -397,6 +424,7 @@ const groupAction = ref<'addGroup' | 'removeGroup' | null>(null)
 async function onBatch(key: string) {
   if (!checked.value.length) return message.warning(t('请先勾选书源'))
   if (key === 'delete') return remove(checked.value)
+  if (key === 'removePublic') return removePublic(checked.value)
   if (key === 'export') return exportSources(checked.value)
   if (key === 'check') {
     checkIds.value = [...checked.value]
@@ -511,7 +539,7 @@ function onMoreMenu(key: string) {
               </n-button>
             </n-dropdown>
           </div>
-          <n-dropdown :options="batchOptions" @select="onBatch">
+          <n-dropdown :trigger="auth.isAdmin && scope === 'public' ? 'click' : 'hover'" :options="batchOptions" @select="onBatch">
             <n-button size="small" :disabled="!checked.length">{{ t('批量操作 ({0})', [checked.length]) }}</n-button>
           </n-dropdown>
           <template v-if="isMobile">

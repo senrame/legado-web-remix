@@ -198,6 +198,7 @@ export const sourceApi = {
   save: (id: number, source: string, isPublic?: boolean) =>
     sourceMutated(http.put<{ id: number }>(`/api/sources/${id}`, { source, isPublic })),
   remove: (id: number) => sourceMutated(http.del(`/api/sources/${id}`)),
+  removePublic: (ids: number[]) => sourceMutated(http.post('/api/sources/public/remove', { ids })),
   batch: (ids: number[], action: string, value?: string) =>
     sourceMutated(http.post('/api/sources/batch', { ids, action, value })),
   exportUrl: (ids?: number[], scope?: 'private' | 'public') => {
