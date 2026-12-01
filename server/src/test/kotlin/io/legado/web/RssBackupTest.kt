@@ -1,12 +1,18 @@
 package io.legado.web
 
 import io.legado.web.auth.UserPrincipal
+import io.legado.web.auth.TooManyRequestsException
 import io.legado.web.config.AppSettings
 import io.legado.web.config.DbSettings
 import io.legado.web.db.DatabaseFactory
 import io.legado.web.service.*
 import io.legado.web.service.ai.AiModelService
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withTimeout
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.nio.file.Files
@@ -16,6 +22,36 @@ import java.util.zip.ZipOutputStream
 import kotlin.test.*
 
 class RssBackupTest {
+    @Test
+    fun rssImportsWaitForSameUsersRestoreButNotForAnotherUsersRestore() = runBlocking {
+        val fixture = Fixture()
+        val owner = UserPrincipal(10, "owner", "admin")
+        val reader = UserPrincipal(20, "reader", "user")
+        val first = """{"sourceName":"Restored","sourceUrl":"https://example.org/feed"}"""
+        val second = first.replace("Restored", "Imported")
+        val third = first.replace("Restored", "Canceled")
+        val canFinish = CompletableDeferred<Unit>()
+        withTimeout(5000) {
+            val restore = async(start = CoroutineStart.UNDISPATCHED) {
+                fixture.backup.import(owner, BackupService.Parts()) {
+                    canFinish.await()
+                    zip("rssSources.json" to "[$first]")
+                }
+            }
+            val import = async(start = CoroutineStart.UNDISPATCHED) { fixture.rss.import(owner, second) }
+            val canceled = async(start = CoroutineStart.UNDISPATCHED) { fixture.rss.import(owner, third) }
+            assertFailsWith<TooManyRequestsException> { fixture.rss.import(owner, first) }
+            canceled.cancelAndJoin()
+            assertEquals(1, fixture.rss.import(reader, second))
+            assertTrue(fixture.rss.list(owner).isEmpty())
+            canFinish.complete(Unit)
+            val summary = restore.await()
+            assertTrue(summary.committed, summary.failures.toString())
+            assertEquals(1, import.await())
+            assertEquals("Imported", fixture.rss.list(owner).single().name)
+        }
+    }
+
     @Test
     fun restoresOwnedSourceAndPrivateArticleStateUnderNewIdsWithoutPublishing() = runBlocking {
         val fixture = Fixture()

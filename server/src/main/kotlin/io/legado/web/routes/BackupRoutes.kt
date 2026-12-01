@@ -17,6 +17,7 @@ import io.ktor.utils.io.readRemaining
 import io.legado.web.auth.AUTH_JWT
 import io.legado.web.auth.BadRequestException
 import io.legado.web.auth.user
+import io.legado.web.i18n.Messages
 import io.legado.web.service.BackupService
 import io.legado.web.service.WebDavService
 import io.ktor.server.request.receive
@@ -32,8 +33,8 @@ data class RemoteProgressResponse(val progress: WebDavService.RemoteProgress?)
 private const val MAX_BACKUP_SIZE = 100L * 1024 * 1024
 
 /** 导入结果里的警告按界面语言翻译 */
-private fun BackupService.ImportSummary.localized(call: io.ktor.server.application.ApplicationCall) =
-    copy(warnings = warnings.map { io.legado.web.i18n.Messages.translate(call, it) }.toMutableList())
+private fun BackupService.ImportSummary.localized(lang: Messages.Lang) =
+    copy(warnings = warnings.map { Messages.translate(it, lang) }.toMutableList())
 
 private fun Parameters.parts(password: String = "") = BackupService.Parts(
     books = this["books"] != "false",
@@ -71,7 +72,10 @@ fun Route.backupRoutes(backupService: BackupService, webDavService: WebDavServic
             val bytes = packet.readByteArray()
             if (bytes.size > MAX_BACKUP_SIZE) throw BadRequestException("备份文件过大（最大 100MB）")
             if (bytes.isEmpty()) throw BadRequestException("没有收到文件")
-            call.respond(backupService.import(call.user, bytes, call.request.queryParameters.parts(call.request.headers["X-Backup-Password"].orEmpty())).localized(call))
+            val user = call.user
+            val parts = call.request.queryParameters.parts(call.request.headers["X-Backup-Password"].orEmpty())
+            val language = Messages.langOf(call)
+            call.respondLong { backupService.import(user, bytes, parts).localized(language) }
         }
 
         // ---------- WebDAV（与 App 使用相同的目录和文件名） ----------
@@ -93,7 +97,11 @@ fun Route.backupRoutes(backupService: BackupService, webDavService: WebDavServic
         }
         post("/api/webdav/restore") {
             val req = call.receive<WebDavRestoreRequest>()
-            call.respond(webDavService.restore(call.user, req.name, call.request.queryParameters.parts(call.request.headers["X-Backup-Password"].orEmpty()).copy(bookUrls = req.bookUrls, sourceUrls = req.sourceUrls)).localized(call))
+            val user = call.user
+            val parts = call.request.queryParameters.parts(call.request.headers["X-Backup-Password"].orEmpty())
+                .copy(bookUrls = req.bookUrls, sourceUrls = req.sourceUrls)
+            val language = Messages.langOf(call)
+            call.respondLong { webDavService.restore(user, req.name, parts).localized(language) }
         }
     }
 }

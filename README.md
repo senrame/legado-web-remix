@@ -136,6 +136,8 @@ Docker Compose 可在同目录 `.env` 中设置 `LEGADO_SEARCH_CACHE_TTL_MINUTES
 
 点「解析并播放」才在线获取媒体地址。没有 `ruleVideo` 时，只读取正文已有的 `<video src>` / `<video><source src>`，不会执行内嵌播放器脚本。播放发生媒体错误后会自动重新取流一次，仍失败可手动重试。播放器默认由服务端签名转发；「浏览器直连」要求站点支持跨域读取，失败可手动切回转发。
 
+批量导入、订阅刷新、本地 ZIP 和 WebDAV 还原按账号串行执行；每个账号同时最多一项运行、两项等待。
+
 ## 许可证
 
 本仓库 fork 自 [kukume/legado-web](https://github.com/kukume/legado-web)。书源引擎代码移植自 [LegadoTeam/legado](https://github.com/LegadoTeam/legado)（GPL-3.0），本项目同样以 **GPL-3.0** 发布。JS 引擎 `htmlunit-core-js`（MPL-2.0 / Apache-2.0）的许可与源码说明见 `third_party/licenses/htmlunit-core-js/`。

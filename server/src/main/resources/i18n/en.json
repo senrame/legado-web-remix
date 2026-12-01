@@ -5,6 +5,7 @@
   "加载订阅视频失败: HTTP {0}": "Failed to load subscription video: HTTP {0}",
   "此订阅源需要配置媒体规则": "This subscription source needs a media rule",
   "订阅视频规则必须是文本": "The subscription video rule must be text",
+  "导入或还原任务队列已满，请稍后重试": "The import or restore queue is full. Try again later.",
   "订阅视频集数无效": "Invalid subscription video episode",
   "订阅视频地址已过期": "The subscription video URL has expired",
   "播放列表包含不支持的地址": "The playlist contains an unsupported URL",

@@ -240,7 +240,7 @@ class WebDavService(
     suspend fun preview(user: UserPrincipal, name: String) = backupService.preview(downloadBackup(user, name))
 
     suspend fun restore(user: UserPrincipal, name: String, parts: BackupService.Parts): BackupService.ImportSummary =
-        backupService.import(user, downloadBackup(user, name), parts)
+        backupService.import(user, parts) { downloadBackup(user, name) }
 
     // ---------------- 阅读进度同步（bookProgress/{书名}_{作者}.json，与 App 互通） ----------------
 

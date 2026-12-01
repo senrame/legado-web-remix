@@ -49,6 +49,7 @@ data class RssUpdate(val article: RssArticle, val read: Boolean, val starred: Bo
 data class RssSavedArticle(val sourceId: Long, val article: RssArticle)
 
 class RssService(private val sources: SourceService, secret: String) {
+    internal val importQueue = ImportQueue()
     private val signingKey = SecretKeySpec(secret.toByteArray(), "HmacSHA256")
     private val dataHtml = Regex("^data:(?:text/html(?:;charset=utf-8)?|/[^;,]*\\.html\\??)(;base64)?,", RegexOption.IGNORE_CASE)
 
@@ -150,9 +151,13 @@ class RssService(private val sources: SourceService, secret: String) {
         Unit
     }
 
-    suspend fun import(user: UserPrincipal, text: String): Int = importEntries(user, text, scheduled = false).let { it.added + it.updated }
+    suspend fun import(user: UserPrincipal, text: String): Int = importQueue.run(user.id) {
+        importEntries(user, text, scheduled = false).let { it.added + it.updated }
+    }
 
-    internal suspend fun refreshSubscription(user: UserPrincipal, text: String): ImportResult = importEntries(user, text, scheduled = true)
+    internal suspend fun refreshSubscription(user: UserPrincipal, load: suspend () -> String): ImportResult = importQueue.run(user.id) {
+        importEntries(user, load(), scheduled = true)
+    }
 
     private suspend fun importEntries(user: UserPrincipal, text: String, scheduled: Boolean): ImportResult {
         if (text.length > 4_194_304) throw BadRequestException("订阅源文件过大")
@@ -187,7 +192,9 @@ class RssService(private val sources: SourceService, secret: String) {
         }
     }
 
-    suspend fun importUrl(user: UserPrincipal, url: String): Int = import(user, sources.fetchText(plainUrl(url)))
+    suspend fun importUrl(user: UserPrincipal, url: String): Int = importQueue.run(user.id) {
+        importEntries(user, sources.fetchText(plainUrl(url)), scheduled = false).let { it.added + it.updated }
+    }
 
     internal fun prepareBackupSources(user: UserPrincipal, entries: List<JsonObject>, canAdd: Boolean) =
         entries.mapNotNull { config ->

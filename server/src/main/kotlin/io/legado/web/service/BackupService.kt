@@ -57,7 +57,7 @@ class BackupService(
     private val tocService: TxtTocRuleService,
     private val ttsService: TtsService,
     private val aiModels: io.legado.web.service.ai.AiModelService,
-    rssService: RssService,
+    private val rssService: RssService,
 ) {
     private val rssBackup = RssBackup(rssService)
 
@@ -374,7 +374,12 @@ class BackupService(
     )
     private val logger = org.slf4j.LoggerFactory.getLogger(BackupService::class.java)
 
-    suspend fun import(user: UserPrincipal, zipBytes: ByteArray, parts: Parts): ImportSummary {
+    suspend fun import(user: UserPrincipal, zipBytes: ByteArray, parts: Parts): ImportSummary = import(user, parts) { zipBytes }
+
+    internal suspend fun import(user: UserPrincipal, parts: Parts, load: suspend () -> ByteArray): ImportSummary =
+        rssService.importQueue.run(user.id) { importNow(user, load(), parts) }
+
+    private suspend fun importNow(user: UserPrincipal, zipBytes: ByteArray, parts: Parts): ImportSummary {
         var stage = "backup.zip"
         return try {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {

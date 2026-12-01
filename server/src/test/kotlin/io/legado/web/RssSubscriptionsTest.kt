@@ -148,7 +148,7 @@ class RssSubscriptionsTest {
         val id = rss.list(admin).single { !it.shared }.id
         val article = parseStandardRss("<rss><channel><item><title>Story</title></item></channel></rss>", "https://example.org").single()
         rss.updateState(admin, id, RssUpdate(article, read = true, starred = true))
-        val result = rss.refreshSubscription(admin, "[${public.replace("Public", "Remote public")},${private.replace("Private", "Updated").replace("false", "true")}]")
+        val result = rss.refreshSubscription(admin) { "[${public.replace("Public", "Remote public")},${private.replace("Private", "Updated").replace("false", "true")}]" }
         assertEquals(0, result.added)
         assertEquals(1, result.updated)
         assertEquals("Public", rss.list(reader).single().name)

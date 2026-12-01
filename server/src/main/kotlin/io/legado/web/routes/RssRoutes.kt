@@ -32,8 +32,16 @@ fun Route.rssRoutes(service: RssService, sources: SourceService, tts: TtsService
         get { call.respond(service.list(call.user)) }
         get("/favorites") { call.respond(service.favorites(call.user)) }
         get("/export") { call.respond(service.export(call.user)) }
-        post("/import") { call.respond(CountResponse(service.import(call.user, call.receiveText()))) }
-        post("/import-url") { call.respond(CountResponse(service.importUrl(call.user, call.receive<ImportUrlRequest>().url))) }
+        post("/import") {
+            val user = call.user
+            val text = call.receiveText()
+            call.respondLong { CountResponse(service.import(user, text)) }
+        }
+        post("/import-url") {
+            val user = call.user
+            val req = call.receive<ImportUrlRequest>()
+            call.respondLong { CountResponse(service.importUrl(user, req.url)) }
+        }
         post("/import-tts-url") { call.respond(tts.import(call.user, sources.fetchText(call.receive<ImportUrlRequest>().url))) }
         get("/{id}/edit") { call.respond(service.edit(call.user, call.longParam("id"))) }
         put("/{id}") {

@@ -486,15 +486,6 @@ export interface BackupImportSummary {
   warnings: string[]
 }
 
-async function backupRequest(method: string, parts: BackupParts, body?: Blob): Promise<Response> {
-  const q = new URLSearchParams(Object.entries(parts).filter(([k]) => k !== 'backupPassword').map(([k, v]) => [k, String(v)]))
-  const url = method === "GET" ? `/api/backup/export?${q}` : `/api/backup/import?${q}`
-  return requestResponse(method, url, {
-    body,
-    headers: { 'X-Backup-Password': parts.backupPassword || '', ...(body ? { "Content-Type": "application/zip" } : {}) },
-  })
-}
-
 /** 音频书籍：音频由服务器转发（带书源请求头、Cookie，支持拖动进度） */
 export const audioApi = {
   info: (id: number, index: number, refresh = false) =>
@@ -590,13 +581,16 @@ async function ttsAudio(url: string, body: unknown, signal?: AbortSignal): Promi
 export const backupApi = {
   /** 下载备份 zip，返回文件名和内容 */
   export: async (parts: BackupParts) => {
-    const res = await backupRequest("GET", parts)
+    const res = await requestResponse('GET', `/api/backup/export?${partsQuery(parts)}`, {
+      headers: { 'X-Backup-Password': parts.backupPassword || '' },
+    })
     const cd = res.headers.get("content-disposition") || ""
     const name = /filename="?([^";]+)"?/.exec(cd)?.[1] || "backup.zip"
     return { name, blob: await res.blob() }
   },
-  import: async (file: Blob, parts: BackupParts) =>
-    (await (await backupRequest("POST", parts, file)).json()) as BackupImportSummary,
+  import: (file: Blob, parts: BackupParts) => request<BackupImportSummary>('POST', `/api/backup/import?${partsQuery(parts)}`, file, {
+    headers: { 'X-Backup-Password': parts.backupPassword || '', 'Content-Type': 'application/zip' },
+  }),
 }
 
 export interface WebDavConfig {

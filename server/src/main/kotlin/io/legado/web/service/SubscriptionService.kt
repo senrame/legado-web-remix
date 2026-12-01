@@ -150,7 +150,7 @@ class SubscriptionService(private val sourceService: SourceService, private val 
         val result = refreshLocks.computeIfAbsent(id) { Mutex() }.withLock { try {
             // 以订阅所有者身份导入
             when (val strategy = importer) {
-                is SubscriptionImport.Rss -> strategy.service.refreshSubscription(principal, sourceService.fetchText(row[SourceSubscriptions.url]))
+                is SubscriptionImport.Rss -> strategy.service.refreshSubscription(principal) { sourceService.fetchText(row[SourceSubscriptions.url]) }
                 is SubscriptionImport.Rules -> ImportResult(strategy.import(principal, sourceService.fetchText(row[SourceSubscriptions.url])), 0, 0, emptyList())
                 is SubscriptionImport.Tts -> {
                 val imported = strategy.service.import(principal, sourceService.fetchText(row[SourceSubscriptions.url]))
