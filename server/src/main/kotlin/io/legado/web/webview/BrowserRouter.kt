@@ -133,6 +133,10 @@ class BrowserRouter(private val settings: SettingService, private val contexts: 
     }
 
     fun remote(url: String, userId: Long = EngineContext.currentUserId): RemoteBrowserManager = backend(destination(url, userId)).remote
+
+    internal fun defaultHeadless(): CdpWebViewProvider? = settings.get(SettingService.BROWSER_CDP).trim()
+        .takeIf(String::isNotEmpty)?.let { backend(Destination(it, false)).web }
+
     fun canSwitch(url: String, userId: Long = EngineContext.currentUserId) = !destination(url, userId).cloak && settings.get(SettingService.CLOAK_BROWSER_CDP).isNotBlank()
 
     override suspend fun load(request: WebViewProvider.Request): WebViewProvider.Result {

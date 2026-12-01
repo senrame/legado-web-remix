@@ -49,7 +49,13 @@ class CdpWebViewProvider(
     /** 内网防护检查页面请求（需要解析域名，不能在 CDP 消息线程里阻塞） */
     private val guardScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    override suspend fun load(request: WebViewProvider.Request): WebViewProvider.Result = pageLimit.withPermit {
+    override suspend fun load(request: WebViewProvider.Request): WebViewProvider.Result =
+        withPage(request) { conn, session, target -> runPage(conn, session, request, target) }
+
+    internal suspend fun <T> withPage(
+        request: WebViewProvider.Request,
+        run: suspend (CdpConnection, String, String) -> T,
+    ): T = pageLimit.withPermit {
         val (conn, addr) = browserConnection.acquire()
         var contextId: String? = null
         var targetId: String? = null
@@ -75,7 +81,7 @@ class CdpWebViewProvider(
                 addProperty("targetId", targetId)
                 addProperty("flatten", true)
             }).get("sessionId").asString
-            withTimeout(60_000) { runPage(conn, sessionId, request, targetId) }
+            withTimeout(60_000) { run(conn, sessionId, targetId) }
         } finally {
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
                 contextId?.let { id ->
@@ -288,7 +294,7 @@ class CdpWebViewProvider(
         return WebViewProvider.Result(finalUrl, "", cookies, ua)
     }
 
-    private suspend fun evaluate(conn: CdpConnection, session: String, js: String): String? {
+    internal suspend fun evaluate(conn: CdpConnection, session: String, js: String): String? {
         val res = conn.send("Runtime.evaluate", JsonObject().apply {
             addProperty("expression", js)
             addProperty("returnByValue", true)
