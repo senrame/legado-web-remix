@@ -17,6 +17,7 @@ import io.legado.web.service.SettingService
 import io.legado.web.service.SourceService
 import io.legado.web.service.UserService
 import io.legado.web.service.parseStandardRss
+import io.legado.web.service.cleanRssArticleHtml
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import kotlin.test.Test
@@ -27,6 +28,25 @@ import kotlin.test.assertFalse
 import org.jsoup.Jsoup
 
 class RssSubscriptionsTest {
+    @Test
+    fun scriptPlayerBodyDropsOldControlsButKeepsTheArticle() {
+        val base = "https://example.org/show/"
+        val controls = """<div><video></video><button>播放</button></div>
+            <div><button>下一集</button><select><option>第一集</option></select></div>
+            <section><span>线路（点一条切换）</span><div id="choices"></div></section>
+            <div><span>倍速</span><div id="rates"></div></div>
+            <div><span>选集</span><div id="episodes"><a data-ep="1">第 1 集</a></div></div>"""
+        val intro = """<article><h2>剧集简介</h2><p>在两条线路间穿行。<a href="cast">演职员</a></p><img src="poster.jpg"></article>"""
+        val page = """<!doctype html><html><head><title>原播放器标题</title></head>
+            <body>$controls$intro<script>init()</script></body></html>"""
+        val body = Jsoup.parseBodyFragment(cleanRssArticleHtml(page, base, true).orEmpty())
+        assertEquals("剧集简介 在两条线路间穿行。演职员", body.text())
+        assertEquals("https://example.org/show/cast", body.selectFirst("a")?.attr("href"))
+        assertEquals("https://example.org/show/poster.jpg", body.selectFirst("img")?.attr("src"))
+        assertEquals(null, cleanRssArticleHtml(controls, base, true))
+        assertContains(cleanRssArticleHtml("<p>选集</p>", base, false).orEmpty(), "选集")
+    }
+
     @Test
     fun onlyTakesMediaAddressesDeclaredByVideoElements() {
         val base = "https://example.org/article"

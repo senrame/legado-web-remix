@@ -29,6 +29,28 @@ internal val rssHtmlSafelist: Safelist = Safelist.relaxed()
 
 internal fun cleanRssHtml(html: String, base: String): String = Jsoup.clean(html, base, rssHtmlSafelist)
 
+private val rssPlayerGroupLabel = Regex(
+    "^(?:线路(?:[（(]点一条切换[）)])?|倍速|播放速度|选集|剧集|episodes?|playback speed|speed|streams?)\\s*[:：]?$",
+    RegexOption.IGNORE_CASE,
+)
+
+internal fun cleanRssArticleHtml(raw: String, base: String, scriptPlayer: Boolean): String? {
+    if (!scriptPlayer) return cleanRssHtml(raw, base)
+
+    val body = Jsoup.parse(raw, base).body()
+    body.select("video, button, select, [role=button], [data-episode], [data-ep], a[onclick]:not([href])").remove()
+    for (group in body.select("div, section")) {
+        val children = group.children()
+        if (children.size == 2 && group.ownText().isBlank() && children[1].id().isNotEmpty() &&
+            children[1].childNodeSize() == 0 && rssPlayerGroupLabel.matches(children[0].text())) {
+            group.remove()
+        }
+    }
+    val cleaned = cleanRssHtml(body.html(), base)
+    val content = Jsoup.parseBodyFragment(cleaned).body()
+    return cleaned.takeIf { content.hasText() || content.selectFirst("img") != null }
+}
+
 private fun Element.field(vararg names: String): Element? = children().firstOrNull { it.normalName() in names }
 
 internal fun parseStandardRss(body: String, base: String): List<RssArticle> {

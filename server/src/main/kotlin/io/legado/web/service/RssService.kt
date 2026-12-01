@@ -266,8 +266,10 @@ class RssService(private val sources: SourceService, secret: String) {
         return runEngine(user.id, 30_000) {
             val (rule, pageUrl) = articleRules(source, target)
             val raw = source.ruleContent?.takeIf(String::isNotBlank)?.let { rule.getString(it) }
-            val video = RssVideo.articleHint(source.ruleVideo, raw?.let(Jsoup::parseBodyFragment))
-            RssDocument(raw?.let { cleanRssHtml(it, pageUrl) }, target, video = video)
+            val doc = raw?.let(Jsoup::parseBodyFragment)
+            val video = RssVideo.articleHint(source.ruleVideo, doc)
+            val scriptPlayer = source.enableJs && doc?.selectFirst("video") != null && doc.selectFirst("script:not([src])") != null
+            RssDocument(raw?.let { cleanRssArticleHtml(it, pageUrl, scriptPlayer) }, target, video = video)
         }
     }
 
