@@ -16,6 +16,7 @@ import { groupApi, shelfApi } from '@/api'
 import type { Book, BookGroup, LocalBookInfo } from '@/api/types'
 import { formatTime } from '@/utils/media'
 import { isNetworkError } from '@/api/http'
+import { useAuthStore } from '@/stores/auth'
 import { useOfflineStore } from '@/stores/offline'
 import { t } from '@/i18n'
 
@@ -29,12 +30,36 @@ const books = ref<Book[]>([])
 const groups = ref<BookGroup[]>([])
 const loading = ref(false)
 const refreshing = ref(false)
+const userId = useAuthStore().user?.id
+const groupStorageKey = userId == null ? null : `legado_shelf_group_${userId}`
+let preferredGroup = -1
+if (groupStorageKey) {
+  try {
+    const saved = localStorage.getItem(groupStorageKey)
+    if (saved && /^\d+$/.test(saved) && Number.isSafeInteger(Number(saved))) preferredGroup = Number(saved)
+  } catch (error) {
+    if (!(error instanceof DOMException)) throw error
+  }
+}
 const activeGroup = ref<number>(-1)
 const filter = ref('')
 const offline = useOfflineStore()
 /** 离线状态：只显示本机已下载的书 */
 const offlineMode = ref(false)
 const viewMode = ref<'grid' | 'list'>((localStorage.getItem('legado_shelf_view') as any) || 'grid')
+
+function setGroup(id: number) {
+  activeGroup.value = id
+  if (offlineMode.value || preferredGroup === id) return
+  preferredGroup = id
+  if (!groupStorageKey) return
+  try {
+    if (id === -1) localStorage.removeItem(groupStorageKey)
+    else localStorage.setItem(groupStorageKey, String(id))
+  } catch (error) {
+    if (!(error instanceof DOMException)) throw error
+  }
+}
 
 // ---------- 排序（与 App 相同，按设备保存） ----------
 type SortMode = 'read' | 'update' | 'name' | 'manual'
@@ -266,7 +291,9 @@ function onPageDrop(e: DragEvent) {
 
 /** 离线：只显示本机已离线下载的书（分组在服务器上，离线时不显示） */
 async function showOfflineShelf() {
-  books.value = await offline.loadOfflineShelf().catch(() => [])
+  const downloaded = await offline.loadOfflineShelf().catch(() => [])
+  if (offline.online) return
+  books.value = downloaded
   groups.value = []
   activeGroup.value = -1
   offlineMode.value = true
@@ -278,9 +305,11 @@ async function load(retry = true) {
   loading.value = true
   try {
     const [b, g] = await Promise.all([shelfApi.list(), groupApi.list()])
+    if (!offline.online) return
     books.value = b
     groups.value = g
     offlineMode.value = false
+    setGroup(preferredGroup <= 0 || g.some(({ id }) => id === preferredGroup) ? preferredGroup : -1)
     if (!localInfo.value) loadLocalInfo()
   } catch (e: any) {
     if (!isNetworkError(e)) message.error(e.message)
@@ -443,7 +472,7 @@ function removeGroup(g: BookGroup) {
         await groupApi.remove(g.id)
         groups.value = groups.value.filter((x) => x.id !== g.id)
         books.value.forEach((b) => b.groupId === g.id && (b.groupId = 0))
-        if (activeGroup.value === g.id) activeGroup.value = -1
+        if (activeGroup.value === g.id) setGroup(-1)
       } catch (e: any) {
         message.error(e.message)
       }
@@ -486,7 +515,7 @@ const icon = (c: any) => () => h(NIcon, null, { default: () => h(c) })
     </div>
 
     <div class="groups">
-      <n-tabs v-model:value="activeGroup" type="line" size="small" style="flex: 1; min-width: 0">
+      <n-tabs :value="activeGroup" type="line" size="small" style="flex: 1; min-width: 0" @update:value="setGroup">
         <n-tab :name="-1">{{ t('全部 {0}', [books.length]) }}</n-tab>
         <n-tab :name="0">{{ t('未分组') }}</n-tab>
         <n-tab v-for="g in groups" :key="g.id" :name="g.id">{{ g.name }}</n-tab>
