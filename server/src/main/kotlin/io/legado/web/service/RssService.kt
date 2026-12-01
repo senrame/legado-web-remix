@@ -15,6 +15,7 @@ import io.legado.web.db.RssArticleStates
 import io.legado.web.db.RssSources
 import io.legado.web.db.dbQuery
 import io.legado.web.engine.runEngine
+import io.legado.web.webview.RssPlayerBrowser
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jsoup.Jsoup
 import org.jetbrains.exposed.v1.core.ResultRow
@@ -50,6 +51,7 @@ data class RssSavedArticle(val sourceId: Long, val article: RssArticle)
 
 class RssService(private val sources: SourceService, secret: String) {
     internal val importQueue = ImportQueue()
+    internal var legacyPlayer: RssPlayerBrowser? = null
     private val signingKey = SecretKeySpec(secret.toByteArray(), "HmacSHA256")
     private val dataHtml = Regex("^data:(?:text/html(?:;charset=utf-8)?|/[^;,]*\\.html\\??)(;base64)?,", RegexOption.IGNORE_CASE)
 
@@ -274,16 +276,32 @@ class RssService(private val sources: SourceService, secret: String) {
         if (selection.episode !in 1..RssVideo.MAX_EPISODES) throw BadRequestException("订阅视频集数无效")
         val article = checkedUrl(user, id, "article", selection.url, selection.access)
         val selector = source.ruleVideo?.takeIf(String::isNotBlank)
-        val targets = runEngine(user.id, 30_000) {
+        val (target, count) = runEngine(user.id, 30_000) {
             val (rule, pageUrl) = articleRules(source, article)
-            if (selector != null) RssVideo.targets(rule, selector, pageUrl)
-            else RssVideo.embeddedTargets(Jsoup.parseBodyFragment(rule.getString(source.ruleContent)), pageUrl)
+            val raw = if (selector == null) rule.getString(source.ruleContent) else null
+            val doc = raw?.let(Jsoup::parseBodyFragment)
+            val targets = if (selector != null) RssVideo.targets(rule, selector, pageUrl)
+                else doc?.let { RssVideo.embeddedTargets(it, pageUrl) }.orEmpty()
+            if (targets.isNotEmpty()) {
+                val selected = targets.getOrNull(selection.episode - 1) ?: throw BadRequestException("订阅视频集数无效")
+                return@runEngine selected to targets.size
+            }
+            if (selector != null) throw BadRequestException("订阅源未返回可播放的视频")
+            if (!source.enableJs || raw == null || doc?.selectFirst("video") == null) {
+                throw BadRequestException("此订阅源需要配置媒体规则")
+            }
+            val player = legacyPlayer ?: throw BadRequestException("未配置默认浏览器，无法解析旧版订阅视频")
+            val base = pageUrl.toHttpUrlOrNull() ?: throw BadRequestException("链接无效")
+            val userAgent = source.getHeaderMap().entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
+            val playback = player.resolve(RssPlayerBrowser.Page(base, raw, source.loadWithBaseUrl, source.preloadJs, source.injectJs, userAgent), selection.episode)
+                ?: throw BadRequestException("未能解析旧版订阅播放器")
+            if (selection.episode > playback.episodes) throw BadRequestException("订阅视频集数无效")
+            val selected = RssVideo.legacyTarget(base, playback.url) ?: throw BadRequestException("未能解析旧版订阅播放器")
+            selected to playback.episodes
         }
-        if (targets.isEmpty()) throw BadRequestException(if (selector == null) "此订阅源需要配置媒体规则" else "订阅源未返回可播放的视频")
-        val target = targets.getOrNull(selection.episode - 1) ?: throw BadRequestException("订阅视频集数无效")
         val expiresAt = java.time.Instant.now().epochSecond + 7200
         val src = if (selection.direct) target.toString() else videoPath(user, id, target.toString(), expiresAt, null)
-        return RssVideoStream(src, targets.size, RssVideo.isHls(target))
+        return RssVideoStream(src, count, RssVideo.isHls(target))
     }
 
     suspend fun openVideo(user: UserPrincipal, id: Long, target: String, proof: String?, expiresAt: Long, range: String?, token: String?): AudioService.Upstream {

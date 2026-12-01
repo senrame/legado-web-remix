@@ -192,6 +192,7 @@ fun Application.module() {
     // 地址在后台“系统设置”中设置；没有地址时不使用浏览器
     val browserContexts = io.legado.web.webview.BrowserContexts(File(appSettings.dataDir, "browser-contexts.txt"))
     val browserRouter = io.legado.web.webview.BrowserRouter(settingService, browserContexts)
+    rssService.legacyPlayer = io.legado.web.webview.RssPlayerBrowser(browserRouter::defaultHeadless)
     browserRouter.confirmCloak = browserBridge::confirmCloak
     fun applyBrowser() {
         Engine.webViewProvider = if (browserRouter.available()) browserRouter else null

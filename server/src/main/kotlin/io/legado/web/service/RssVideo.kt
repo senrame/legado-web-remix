@@ -68,6 +68,8 @@ internal object RssVideo {
 
     private fun isPlayable(url: HttpUrl) = isHls(url) || isMp4(url)
 
+    fun legacyTarget(base: HttpUrl, raw: String) = mediaTarget(base, raw)?.takeIf(::isPlayable)
+
     suspend fun open(url: HttpUrl, range: String?, proxy: (HttpUrl) -> String): AudioService.Upstream {
         val request = Request.Builder().url(url).apply { if (range != null) header("Range", range) }.build()
         val call = client.newCall(request)
