@@ -169,7 +169,8 @@ fun Application.module() {
     val continuousSpeech = io.legado.web.service.tts.ContinuousSpeech(shelfService, ttsService, scope)
     val ttsSubscriptions = SubscriptionService(sourceService, SubscriptionImport.Tts(ttsService))
     val aiModels = io.legado.web.service.ai.AiModelService()
-    val backupService = BackupService(sourceService, shelfService, replaceService, dictRuleService, txtTocRuleService, ttsService, aiModels)
+    val rssService = io.legado.web.service.RssService(sourceService, appSettings.engineSecret)
+    val backupService = BackupService(sourceService, shelfService, replaceService, dictRuleService, txtTocRuleService, ttsService, aiModels, rssService)
     val aiRepair = io.legado.web.service.ai.AiRepairService(sourceService, aiModels, settingService)
     val webDavService = WebDavService(backupService, userService, scope)
     shelfService.onProgressSaved = webDavService::scheduleUpload
@@ -312,7 +313,7 @@ fun Application.module() {
         readingStatsRoutes(readingStatsService)
             ruleRoutes(dictRuleService, txtTocRuleService, sourceService, replaceService)
         ruleSubscriptionRoutes(ruleSubscriptions)
-        rssRoutes(io.legado.web.service.RssService(sourceService, appSettings.engineSecret), sourceService, ttsService)
+        rssRoutes(rssService, sourceService, ttsService)
         browserRoutes(browserBridge, progressEvents)
         siteAccountRoutes(siteAccountService)
         route("/openapi/{...}") {

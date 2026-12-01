@@ -88,7 +88,7 @@ class BackupRestoreTransactionTest {
             val sources = SourceService(settings, UserService(settings))
             val replace = ReplaceRuleService()
             val shelf = ShelfService(sources, replace, AppSettings(dir, db, "j", "e", "i", 1, emptyList(), true))
-            backup = BackupService(sources, shelf, replace, DictRuleService(sources), TxtTocRuleService(sources), TtsService(sources), AiModelService())
+            backup = BackupService(sources, shelf, replace, DictRuleService(sources), TxtTocRuleService(sources), TtsService(sources), AiModelService(), RssService(sources, "test"))
         }
     }
 

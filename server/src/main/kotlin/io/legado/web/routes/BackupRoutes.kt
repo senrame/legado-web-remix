@@ -42,6 +42,7 @@ private fun Parameters.parts(password: String = "") = BackupService.Parts(
     subs = this["subs"] != "false",
     integrations = this["integrations"] == "true",
     backupPassword = password,
+    rss = this["rss"] != "false",
 )
 
 data class WebDavRestoreRequest(val name: String = "", val bookUrls: List<String>? = null, val sourceUrls: List<String>? = null)

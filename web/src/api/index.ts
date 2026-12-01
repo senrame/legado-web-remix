@@ -452,6 +452,7 @@ export interface BackupParts {
   sources: boolean
   rules: boolean
   subs: boolean
+  rss: boolean
   integrations?: boolean
   backupPassword?: string
 }
@@ -472,6 +473,9 @@ export interface BackupImportSummary {
   tocRulesImported: number
   bookmarksAdded?: number
   subsAdded: number
+  rssSourcesRestored?: number
+  rssStatesRestored?: number
+  rssSkipped?: number
   files: string[]
   warnings: string[]
 }

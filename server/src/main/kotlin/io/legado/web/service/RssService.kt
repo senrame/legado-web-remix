@@ -78,7 +78,7 @@ class RssService(private val sources: SourceService, secret: String) {
         RssSources.selectAll().where { RssSources.ownerId eq user.id }.map { it.config() }
     }
 
-    private fun validate(user: UserPrincipal, config: JsonObject, shared: Boolean): RssSource {
+    private fun validate(user: UserPrincipal, config: JsonObject, shared: Boolean, canAdd: () -> Boolean): RssSource {
         val source = try {
             config.source()
         } catch (_: com.google.gson.JsonParseException) {
@@ -94,7 +94,7 @@ class RssService(private val sources: SourceService, secret: String) {
         val plain = config.entrySet().all { (key, value) ->
             key in plainFields || value.isJsonNull || value.isJsonPrimitive && value.asJsonPrimitive.isString && value.asString.isBlank()
         } && runCatching { plainUrl(url) }.isSuccess
-        if (!plain && !sources.canAddSource(user)) throw ForbiddenException("管理员未开放用户添加规则型订阅源")
+        if (!plain && !canAdd()) throw ForbiddenException("管理员未开放用户添加规则型订阅源")
         val normalized = source.copy(sourceUrl = url, sourceName = name)
         config.addProperty("sourceUrl", normalized.sourceUrl)
         config.addProperty("sourceName", normalized.sourceName)
@@ -102,7 +102,7 @@ class RssService(private val sources: SourceService, secret: String) {
     }
 
     suspend fun save(user: UserPrincipal, id: Long?, config: JsonObject, shared: Boolean) {
-        val source = validate(user, config, shared)
+        val source = validate(user, config, shared) { sources.canAddSource(user) }
         val key = rssKey(source.sourceUrl)
         dbQuery {
             if (id == null) {
@@ -121,7 +121,7 @@ class RssService(private val sources: SourceService, secret: String) {
         }
     }
 
-    private fun writeImport(user: UserPrincipal, source: RssSource, config: JsonObject, shared: Boolean) {
+    internal fun writeImport(user: UserPrincipal, source: RssSource, config: JsonObject, shared: Boolean) {
         RssSources.upsert(RssSources.ownerId, RssSources.key, onUpdateExclude = listOf(RssSources.public)) {
             it[ownerId] = user.id
             it[key] = rssKey(source.sourceUrl)
@@ -147,12 +147,21 @@ class RssService(private val sources: SourceService, secret: String) {
             else -> throw BadRequestException("订阅源 JSON 格式错误")
         }
         if (entries.size !in 1..500) throw BadRequestException("订阅源数量必须在 1 到 500 之间")
-        val validated = entries.map { validate(user, it, false) to it }
+        val validated = entries.map { validate(user, it, false) { sources.canAddSource(user) } to it }
         dbQuery { validated.forEach { (source, config) -> writeImport(user, source, config, false) } }
         return entries.size
     }
 
     suspend fun importUrl(user: UserPrincipal, url: String): Int = import(user, sources.fetchText(plainUrl(url)))
+
+    internal fun prepareBackupSources(user: UserPrincipal, entries: List<JsonObject>, canAdd: Boolean) =
+        entries.mapNotNull { config ->
+            try {
+                validate(user, config, false) { canAdd } to config
+            } catch (_: ForbiddenException) {
+                null
+            }
+        }
 
     suspend fun categories(user: UserPrincipal, id: Long): List<RssCategory> {
         val source = active(user, id)

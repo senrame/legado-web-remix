@@ -20,20 +20,21 @@ const message = useMessage()
 const dialog = useDialog()
 const auth = useAuthStore()
 
-const parts = reactive<BackupParts>({ books: true, sources: true, rules: true, subs: true, integrations: false, backupPassword: '' })
+const parts = reactive<BackupParts>({ books: true, sources: true, rules: true, subs: true, rss: true, integrations: false, backupPassword: '' })
 const exporting = ref(false)
 const importing = ref(false)
 const summary = ref<BackupImportSummary | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
 
-const labels: { key: 'books' | 'sources' | 'rules' | 'subs'; label: string }[] = [
+const labels: { key: 'books' | 'sources' | 'rules' | 'subs' | 'rss'; label: string }[] = [
   { key: 'books', label: t('书架和阅读进度') },
   { key: 'sources', label: t('书源') },
   { key: 'rules', label: t('规则（替换、字典、TXT 目录）') },
   { key: 'subs', label: t('书源订阅') },
+  { key: 'rss', label: t('订阅源') },
 ]
 
-const nothingSelected = () => ![parts.books, parts.sources, parts.rules, parts.subs, parts.integrations].some(Boolean)
+const nothingSelected = () => !labels.some(({ key }) => parts[key]) && !parts.integrations
 const selectedText = () => [...labels.filter((l) => parts[l.key]).map((l) => l.label), ...(parts.integrations ? [t('朗读与 AI 及全部订阅（加密）')] : [])].join('、')
 
 // ---------------- 本地文件 ----------------
@@ -252,6 +253,9 @@ const cloudColumns: DataTableColumns<WebDavFile> = [
           {{ t('字典规则：导入 {0} · TXT 目录规则：导入 {1}', [summary.dictRulesImported, summary.tocRulesImported]) }}
         </div>
         <div v-if="parts.subs">{{ t('书源订阅：新增 {0}', [summary.subsAdded]) }}</div>
+        <div v-if="parts.rss && (summary.rssSourcesRestored || summary.rssStatesRestored || summary.rssSkipped)">
+          {{ t('订阅源：还原 {0} 个源、{1} 条文章状态，跳过 {2} 个源', [summary.rssSourcesRestored ?? 0, summary.rssStatesRestored ?? 0, summary.rssSkipped ?? 0]) }}
+        </div>
         <ul v-if="summary.warnings.length" class="warn">
           <li v-for="(w, i) in summary.warnings" :key="i">{{ w }}</li>
         </ul>

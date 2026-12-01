@@ -57,7 +57,9 @@ class BackupService(
     private val tocService: TxtTocRuleService,
     private val ttsService: TtsService,
     private val aiModels: io.legado.web.service.ai.AiModelService,
+    rssService: RssService,
 ) {
+    private val rssBackup = RssBackup(rssService)
 
     /** App 的书签（time 为主键；chapterPos 为章内字符偏移） */
     data class AppBookmark(
@@ -102,6 +104,7 @@ class BackupService(
         val sourceUrls: List<String>? = null,
         val integrations: Boolean = false,
         val backupPassword: String = "",
+        val rss: Boolean = true,
     )
 
     data class SourceSubscriptionLink(val kind: String, val subscriptionUrl: String, val bookSourceUrl: String)
@@ -126,6 +129,9 @@ class BackupService(
         val failures: List<RestoreFailure> = emptyList(),
         val committed: Boolean = true,
         val rolledBack: Boolean = false,
+        var rssSourcesRestored: Int = 0,
+        var rssStatesRestored: Int = 0,
+        var rssSkipped: Int = 0,
     )
 
     companion object {
@@ -136,13 +142,14 @@ class BackupService(
         private const val ID_BASE = 1_600_000_000_000L
 
         private val WANTED = setOf("bookshelf.json", "bookGroup.json", "bookSource.json", "replaceRule.json", "sourceSub.json", "bookmark.json",
-            "dictRule.json", "txtTocRule.json", "webIntegrations.enc", "webSourceSubscriptionLinks.json")
+            "dictRule.json", "txtTocRule.json", "webIntegrations.enc", "webSourceSubscriptionLinks.json") + RssBackup.files
     }
 
     // ---------------- 导出 ----------------
 
     suspend fun export(user: UserPrincipal, parts: Parts): ByteArray {
         val files = linkedMapOf<String, String>()
+        if (parts.rss) files.putAll(rssBackup.export(user))
         if (parts.integrations) {
             val subscriptions = dbQuery { SourceSubscriptions.selectAll().where { SourceSubscriptions.ownerId eq user.id }.map {
                 IntegrationSub(it[SourceSubscriptions.kind], it[SourceSubscriptions.name], it[SourceSubscriptions.url], it[SourceSubscriptions.autoUpdate])
@@ -379,11 +386,28 @@ class BackupService(
                     failures.forEach { logger.warn("Restore validation failed: stage={}", it.file) }
                     return@withContext ImportSummary(failures = failures, committed = false)
                 }
+                val rss = if (parts.rss && files.keys.any { it in RssBackup.files }) {
+                    try {
+                        rssBackup.prepare(user, files, sourceService.canAddSource(user)) { stage = it }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        return@withContext ImportSummary(failures = listOf(RestoreFailure(stage, "文件格式或规则校验失败")), committed = false)
+                    }
+                } else null
                 val plan = prepareRestore(user, files, parts) { stage = it }
                 val changedSources = mutableSetOf<Long>()
                 val summary = org.jetbrains.exposed.v1.jdbc.transactions.suspendTransaction(db = io.legado.web.db.DatabaseFactory.database) {
                     maxAttempts = 1
-                    importValidated(user, plan, changedSources) { stage = it }
+                    importValidated(user, plan, changedSources) { stage = it }.also { result ->
+                        if (rss != null) {
+                            stage = RssBackup.SOURCES
+                            val restored = rssBackup.write(user, rss)
+                            result.rssSourcesRestored = restored.sources
+                            result.rssStatesRestored = restored.states
+                            result.rssSkipped = restored.skipped
+                        }
+                    }
                 }
                 // 内存缓存在提交之后再清：提交前清掉的话，并发请求会在提交前把旧数据重新读进缓存
                 sourceService.invalidateSearch(changedSources)

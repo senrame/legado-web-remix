@@ -15,6 +15,7 @@
   "公开可见": "Share with all users",
   "书源发现": "Book discovery",
   "订阅源": "Feeds",
+  "订阅源：还原 {0} 个源、{1} 条文章状态，跳过 {2} 个源": "Feeds: restored {0} sources and {1} article states; skipped {2} sources",
   "添加 RSS / Atom": "Add RSS / Atom feed",
   "暂不支持 RAR、7z 压缩包，请改用 zip，或解压后上传": "RAR and 7z archives are not supported. Use ZIP or extract the books before uploading.",
   "只支持 EPUB、TXT、MOBI、AZW3、AZW、UMD、PDF 和 zip 压缩包": "Only EPUB, TXT, MOBI, AZW3, AZW, UMD, PDF, and ZIP archives are supported",
