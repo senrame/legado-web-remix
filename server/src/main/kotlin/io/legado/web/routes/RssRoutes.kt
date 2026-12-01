@@ -1,6 +1,8 @@
 package io.legado.web.routes
 
+import io.ktor.http.HttpHeaders
 import io.ktor.server.auth.authenticate
+import io.ktor.server.request.header
 import io.ktor.server.request.receive
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.respond
@@ -16,6 +18,7 @@ import io.legado.web.auth.user
 import io.legado.web.service.RssEdit
 import io.legado.web.service.RssService
 import io.legado.web.service.RssUpdate
+import io.legado.web.service.RssVideoSelection
 import io.legado.web.service.SourceService
 import io.legado.web.service.SourceConfigService
 import io.legado.web.service.TtsService
@@ -54,6 +57,14 @@ fun Route.rssRoutes(service: RssService, sources: SourceService, tts: TtsService
         post("/{id}/article") {
             val req = call.receive<RssArticleRequest>()
             call.respond(service.article(call.user, call.longParam("id"), req.url, req.access))
+        }
+        post("/{id}/video") {
+            call.respond(service.video(call.user, call.longParam("id"), call.receive<RssVideoSelection>()))
+        }
+        get("/{id}/video") {
+            val q = call.request.queryParameters
+            call.respondMedia(service.openVideo(call.user, call.longParam("id"), q["u"].orEmpty(), q["sig"],
+                q["expires"]?.toLongOrNull() ?: 0, call.request.header(HttpHeaders.Range), q["token"]))
         }
         put("/{id}/state") {
             service.updateState(call.user, call.longParam("id"), call.receive<RssUpdate>())

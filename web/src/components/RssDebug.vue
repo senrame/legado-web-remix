@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onUnmounted, ref } from 'vue'
 import { NButton, NSelect } from 'naive-ui'
 import { rssApi, type RssArticle, type RssSource } from '@/api/rss'
 import { t } from '@/i18n'
@@ -13,6 +13,8 @@ const articles = ref<RssArticle[]>([])
 const article = ref<string | null>(null)
 const logs = ref<{ stage: string; result: string; failed: boolean }[]>([])
 const running = ref(false)
+const cancel = new AbortController()
+onUnmounted(() => cancel.abort())
 const selected = computed(() => articles.value.find((item) => item.key === article.value))
 const categoryOptions = computed(() => categories.value.map((label, value) => ({ label, value })))
 
@@ -65,6 +67,16 @@ function checkArticle() {
     return t('正文长度 {0} 字符', [html?.length ?? 0])
   })
 }
+
+function checkMedia() {
+  const item = selected.value
+  if (!item?.link || !item.access) return
+  const { link, access } = item
+  return run(t('测试媒体规则'), async () => {
+    const result = await rssApi.video(props.source.id, { url: link, access, episode: 1, direct: false }, cancel.signal)
+    return t('已解析 {0} 集', [result.episodes])
+  })
+}
 </script>
 
 <template>
@@ -81,6 +93,7 @@ function checkArticle() {
         <label>{{ t('文章列表') }}</label>
         <n-select v-model:value="article" :aria-label="t('文章列表')" :disabled="running" :options="articles.map((item) => ({ label: item.title, value: item.key }))" />
         <n-button :disabled="running || !article" @click="checkArticle">{{ t('检测正文') }}</n-button>
+        <n-button v-if="selected?.link && selected.access" :disabled="running" @click="checkMedia">{{ t('测试媒体规则') }}</n-button>
       </template>
       <ul v-if="logs.length" aria-live="polite">
         <li v-for="(log, index) in logs" :key="index">{{ log.stage }} · {{ log.failed ? `${t('执行失败')} · ` : '' }}{{ log.result }}</li>

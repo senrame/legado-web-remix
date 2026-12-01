@@ -83,6 +83,14 @@ private class UpstreamContent(private val res: Response) : OutgoingContent.Write
     }
 }
 
+internal suspend fun io.ktor.server.application.ApplicationCall.respondMedia(upstream: AudioService.Upstream) {
+    ApplicationCallSecurityHeaders(this)
+    when (upstream) {
+        is AudioService.Upstream.Playlist -> respondText(upstream.text, ContentType.parse("application/vnd.apple.mpegurl"))
+        is AudioService.Upstream.Media -> respond(UpstreamContent(upstream.response))
+    }
+}
+
 /**
  * - GET  /api/shelf/{id}/audio/{index}/info?refresh=   播放信息（是否为 m3u8）
  * - GET  /api/shelf/{id}/audio/{index}?token=&refresh=  音频（经服务器转发，支持 Range）；m3u8 分片地址带 u、sig
@@ -101,11 +109,7 @@ fun Route.mediaRoutes(audioService: AudioService, ttsService: TtsService, fontSe
                 call.user, call.longParam("id"), call.intParam("index"),
                 call.request.header(HttpHeaders.Range), q["refresh"] == "1", q["u"], q["sig"], token,
             )
-            ApplicationCallSecurityHeaders(call)
-            when (up) {
-                is AudioService.Upstream.Playlist -> call.respondText(up.text, ContentType.parse("application/vnd.apple.mpegurl"))
-                is AudioService.Upstream.Media -> call.respond(UpstreamContent(up.response))
-            }
+            call.respondMedia(up)
         }
 
         get("/api/tts") { call.respond(ttsService.list(call.user)) }

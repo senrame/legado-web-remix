@@ -1,6 +1,12 @@
 {
   "播放列表过大": "The playlist is too large",
   "播放列表格式无效": "Invalid playlist format",
+  "订阅源未返回可播放的视频": "The subscription source did not return a playable video",
+  "加载订阅视频失败: HTTP {0}": "Failed to load subscription video: HTTP {0}",
+  "此订阅源需要配置媒体规则": "This subscription source needs a media rule",
+  "订阅视频规则必须是文本": "The subscription video rule must be text",
+  "订阅视频集数无效": "Invalid subscription video episode",
+  "订阅视频地址已过期": "The subscription video URL has expired",
   "播放列表包含不支持的地址": "The playlist contains an unsupported URL",
   "订阅内容不是 RSS 或 Atom": "The feed is neither RSS nor Atom",
   "订阅源不存在": "Feed not found",

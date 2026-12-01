@@ -16,6 +16,7 @@ import io.legado.web.db.RssSources
 import io.legado.web.db.dbQuery
 import io.legado.web.engine.runEngine
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.jsoup.Jsoup
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.JoinType
 import org.jetbrains.exposed.v1.core.and
@@ -37,11 +38,12 @@ internal fun rssKey(value: String): String =
     MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
 
 data class RssSummary(val id: Long, val name: String, val group: String?, val enabled: Boolean,
-    val single: Boolean, val shared: Boolean, val editable: Boolean, val hasLogin: Boolean)
+    val single: Boolean, val shared: Boolean, val editable: Boolean, val hasLogin: Boolean, val video: RssVideoHint? = null)
 data class RssCategory(val name: String, val url: String)
 data class RssPage(val articles: List<RssArticle>, val next: String?, val nextAccess: String?, val nextPage: Int?)
 data class RssImportLink(val label: String, val url: String)
-data class RssDocument(val html: String?, val url: String?, val imports: List<RssImportLink> = emptyList())
+data class RssDocument(val html: String?, val url: String?, val imports: List<RssImportLink> = emptyList(),
+    val video: RssVideoHint? = null)
 data class RssEdit(val config: JsonObject? = null, val shared: Boolean = false)
 data class RssUpdate(val article: RssArticle, val read: Boolean, val starred: Boolean)
 data class RssSavedArticle(val sourceId: Long, val article: RssArticle)
@@ -71,7 +73,8 @@ class RssService(private val sources: SourceService, secret: String) {
         RssSources.selectAll().where { visible(user) }.map { row ->
             val source = row.config().source()
             source.customOrder to RssSummary(row[RssSources.id].value, source.sourceName, source.sourceGroup,
-                source.enabled, source.singleUrl, row[RssSources.public], row[RssSources.ownerId] == user.id, source.hasLogin())
+                source.enabled, source.singleUrl, row[RssSources.public], row[RssSources.ownerId] == user.id, source.hasLogin(),
+                if (source.singleUrl) null else RssVideo.hint(source.ruleVideo, source.ruleContent, source.jsLib))
         }.sortedWith(compareBy({ it.first }, { it.second.id })).map { it.second }
     }
 
@@ -95,6 +98,10 @@ class RssService(private val sources: SourceService, secret: String) {
             throw BadRequestException("订阅源需要名称和地址")
         }
         if (shared && !user.isAdmin) throw ForbiddenException()
+        val video = config["ruleVideo"]
+        if (video != null && !video.isJsonNull && !(video.isJsonPrimitive && video.asJsonPrimitive.isString)) {
+            throw BadRequestException("订阅视频规则必须是文本")
+        }
         // 受限用户可以添加纯 HTTP RSS，但不能借订阅源执行书源引擎脚本。
         val plain = config.entrySet().all { (key, value) ->
             key in plainFields || value.isJsonNull || value.isJsonPrimitive && value.asJsonPrimitive.isString && value.asString.isBlank()
@@ -168,7 +175,11 @@ class RssService(private val sources: SourceService, secret: String) {
             for ((source, config) in validated.distinctBy { it.first.sourceUrl }) {
                 val row = existing[rssKey(source.sourceUrl)]
                 if (scheduled && row?.get(RssSources.public) == true) continue
-                if (scheduled && row != null) config.addProperty("enabled", row.config().source().enabled)
+                if (scheduled && row != null) {
+                    val saved = row.config()
+                    config.addProperty("enabled", saved.source().enabled)
+                    if (!config.has("ruleVideo")) saved["ruleVideo"]?.let { config.add("ruleVideo", it) }
+                }
                 writeImport(user, source, config, false)
                 if (row == null) added++ else updated++
             }
@@ -233,23 +244,62 @@ class RssService(private val sources: SourceService, secret: String) {
         return result.copy(articles = result.articles.map { article ->
             val state = states[article.key]
             article.copy(read = state?.get(RssArticleStates.read) == true, starred = state?.get(RssArticleStates.starred) == true,
-                access = article.link?.takeUnless { source.ruleContent.isNullOrBlank() }?.let { sign(user, id, "article", it) })
+                access = article.link?.takeUnless { source.ruleContent.isNullOrBlank() && source.ruleVideo.isNullOrBlank() }
+                    ?.let { sign(user, id, "article", it) })
         })
     }
 
     suspend fun article(user: UserPrincipal, id: Long, url: String, access: String?): RssDocument {
         val source = active(user, id)
         val target = plainUrl(url)
-        val content = source.ruleContent?.takeIf(String::isNotBlank) ?: return RssDocument(null, target)
+        if (source.ruleContent.isNullOrBlank() && source.ruleVideo.isNullOrBlank()) return RssDocument(null, target)
         checkedUrl(user, id, "article", target, access)
         return runEngine(user.id, 30_000) {
-            val res = requestUrl(source, target).getStrResponseAwait()
-            if (!res.isSuccessful()) throw BadRequestException("下载失败: HTTP ${res.code()}")
-            val rule = AnalyzeRule(source = source).setCoroutineContext(coroutineContext).setContent(res.body, res.url)
-            rule.setRedirectUrl(res.url)
-            RssDocument(cleanRssHtml(rule.getString(content), res.url), target)
+            val (rule, pageUrl) = articleRules(source, target)
+            val raw = source.ruleContent?.takeIf(String::isNotBlank)?.let { rule.getString(it) }
+            val video = RssVideo.articleHint(source.ruleVideo, raw?.let(Jsoup::parseBodyFragment))
+            RssDocument(raw?.let { cleanRssHtml(it, pageUrl) }, target, video = video)
         }
     }
+
+    suspend fun video(user: UserPrincipal, id: Long, selection: RssVideoSelection): RssVideoStream {
+        val source = active(user, id)
+        if (selection.episode !in 1..RssVideo.MAX_EPISODES) throw BadRequestException("订阅视频集数无效")
+        val article = checkedUrl(user, id, "article", selection.url, selection.access)
+        val selector = source.ruleVideo?.takeIf(String::isNotBlank)
+        val targets = runEngine(user.id, 30_000) {
+            val (rule, pageUrl) = articleRules(source, article)
+            if (selector != null) RssVideo.targets(rule, selector, pageUrl)
+            else RssVideo.embeddedTargets(Jsoup.parseBodyFragment(rule.getString(source.ruleContent)), pageUrl)
+        }
+        if (targets.isEmpty()) throw BadRequestException(if (selector == null) "此订阅源需要配置媒体规则" else "订阅源未返回可播放的视频")
+        val target = targets.getOrNull(selection.episode - 1) ?: throw BadRequestException("订阅视频集数无效")
+        val expiresAt = java.time.Instant.now().epochSecond + 7200
+        val src = if (selection.direct) target.toString() else videoPath(user, id, target.toString(), expiresAt, null)
+        return RssVideoStream(src, targets.size, RssVideo.isHls(target))
+    }
+
+    suspend fun openVideo(user: UserPrincipal, id: Long, target: String, proof: String?, expiresAt: Long, range: String?, token: String?): AudioService.Upstream {
+        active(user, id)
+        if (expiresAt <= java.time.Instant.now().epochSecond) throw ForbiddenException("订阅视频地址已过期")
+        val url = checkedUrl(user, id, "video:$expiresAt", target, proof).toHttpUrlOrNull()?.takeIf(RssVideo::validTarget)
+            ?: throw BadRequestException("链接无效")
+        return RssVideo.open(url, range) { videoPath(user, id, it.toString(), expiresAt, token) }
+    }
+
+    private suspend fun articleRules(source: RssSource, target: String): Pair<AnalyzeRule, String> {
+        val res = requestUrl(source, target).getStrResponseAwait()
+        if (!res.isSuccessful()) throw BadRequestException("下载失败: HTTP ${res.code()}")
+        return AnalyzeRule(source = source).setCoroutineContext(coroutineContext).setContent(res.body, res.url).apply {
+            setRedirectUrl(res.url)
+        } to res.url
+    }
+
+    private fun videoPath(user: UserPrincipal, id: Long, url: String, expiresAt: Long, token: String?): String =
+        okhttp3.HttpUrl.Builder().scheme("http").host("localhost").encodedPath("/api/rss/$id/video")
+            .addQueryParameter("u", url).addQueryParameter("expires", expiresAt.toString())
+            .addQueryParameter("sig", sign(user, id, "video:$expiresAt", url))
+            .apply { if (token != null) addQueryParameter("token", token) }.build().let { "${it.encodedPath}?${it.encodedQuery}" }
 
     suspend fun single(user: UserPrincipal, id: Long, category: Int): RssDocument {
         val source = active(user, id)

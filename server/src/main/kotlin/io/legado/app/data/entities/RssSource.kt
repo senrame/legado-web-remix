@@ -15,6 +15,7 @@ data class RssSource(
     val ruleImage: String? = null,
     val ruleNextPage: String? = null,
     val ruleContent: String? = null,
+    val ruleVideo: String? = null,
     val startHtml: String? = null,
     val customOrder: Int = 0,
     override var concurrentRate: String? = null,

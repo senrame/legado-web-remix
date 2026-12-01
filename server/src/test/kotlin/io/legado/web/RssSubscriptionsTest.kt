@@ -1,7 +1,9 @@
 package io.legado.web
 
 import com.google.gson.JsonParser
+import io.legado.app.model.analyzeRule.AnalyzeRule
 import io.legado.web.auth.ForbiddenException
+import io.legado.web.auth.BadRequestException
 import io.legado.web.auth.NotFoundException
 import io.legado.web.auth.UserPrincipal
 import io.legado.web.config.DbSettings
@@ -9,6 +11,8 @@ import io.legado.web.db.DatabaseFactory
 import io.legado.web.service.RssService
 import io.legado.web.service.SourceConfigService
 import io.legado.web.service.RssUpdate
+import io.legado.web.service.RssVideo
+import io.legado.web.service.RssVideoSelection
 import io.legado.web.service.SettingService
 import io.legado.web.service.SourceService
 import io.legado.web.service.UserService
@@ -20,8 +24,59 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import org.jsoup.Jsoup
 
 class RssSubscriptionsTest {
+    @Test
+    fun onlyTakesMediaAddressesDeclaredByVideoElements() {
+        val base = "https://example.org/article"
+        val html = Jsoup.parseBodyFragment("""<a href="/unrelated.m3u8">Link</a>
+            <script>const src = '/hidden.m3u8'</script>
+            <video onclick="play()"><source src="/episode.m3u8"><source src="/fallback.mp4"></video>
+            <video src="/other.mp4"></video><video src="javascript:bad()"></video>""")
+        assertEquals(listOf("https://example.org/episode.m3u8", "https://example.org/other.mp4"),
+            RssVideo.embeddedTargets(html, base).map { it.toString() })
+    }
+
+    @Test
+    fun mediaRuleResolvesRelativeHlsAndPreservesEpisodeOrder() {
+        val page = "https://example.org/shows/article"
+        val detail = """<main>
+            <a class="episode" href="../streams/z.m3u8?quality=hd">First</a>
+            <a class="episode" href="javascript:bad()">Not media</a>
+            <a class="episode" href="">Empty</a>
+            <a class="episode" href="../streams/z.m3u8?quality=hd#duplicate">Duplicate</a>
+            <a class="episode" href="http://example.org/unsafe.m3u8">Insecure</a>
+            <a class="episode" href="https://media.example.org/a.m3u8">Second</a>
+            <a href="/other.m3u8">Not an episode</a></main>"""
+        val rule = AnalyzeRule().setContent(detail, page)
+        assertEquals(listOf("https://example.org/streams/z.m3u8?quality=hd", "https://media.example.org/a.m3u8"),
+            RssVideo.targets(rule, "@css:a.episode@href", page).map { it.toString() })
+    }
+
+    @Test
+    fun rejectsUnsignedPlaybackAndUnpublishedSourcesBeforeResolvingMedia() = runBlocking {
+        val file = Files.createTempFile("rss-video-", ".db").toFile().apply { deleteOnExit() }
+        DatabaseFactory.init(DbSettings("sqlite", "jdbc:sqlite:${file.absolutePath}", "", "", 1))
+        val settings = SettingService()
+        val rss = RssService(SourceService(settings, UserService(settings)), "rss-video-test")
+        val admin = UserPrincipal(1, "admin", "admin")
+        val reader = UserPrincipal(2, "reader", "user")
+        rss.import(admin, """{"sourceName":"Test video","sourceUrl":"https://example.org/feed","ruleVideo":"@css:a.episode@href"}""")
+        val id = rss.list(admin).single().id
+        val selection = RssVideoSelection("https://example.org/video/123/", "invalid-proof", 2)
+        for (direct in listOf(false, true)) {
+            val request = selection.copy(direct = direct)
+            assertFailsWith<NotFoundException> { rss.video(reader, id, request) }
+            assertFailsWith<BadRequestException> { rss.video(admin, id, request.copy(episode = 501)) }
+            assertFailsWith<ForbiddenException> { rss.video(admin, id, request) }
+        }
+        assertFailsWith<ForbiddenException> {
+            rss.openVideo(admin, id, "https://example.org/video.m3u8", "invalid-proof", Long.MAX_VALUE, null, null)
+        }
+        Unit
+    }
+
     @Test
     fun parsesRssAndAtomAndCleansEmbeddedMarkup() {
         val base = "https://news.example.org/feeds/main.xml"

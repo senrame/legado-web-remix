@@ -12,6 +12,7 @@ import { t } from '@/i18n'
 import ResponsiveDialog from '@/components/ResponsiveDialog.vue'
 import SourceConfigModal from '@/components/SourceConfigModal.vue'
 import RssDebug from '@/components/RssDebug.vue'
+import RssVideoPlayer from '@/components/RssVideoPlayer.vue'
 
 const auth = useAuthStore()
 const message = useMessage()
@@ -377,10 +378,13 @@ function frameLoaded(event: Event) {
     <n-spin :show="loading">
       <template v-if="displayed">
         <a v-if="safeHref(displayed.url)" :href="safeHref(displayed.url)" target="_blank" rel="noopener noreferrer">{{ t('在新标签页打开') }}</a>
+        <rss-video-player v-if="reading?.article.access && displayed.url && displayed.video" :key="`${reading.sourceId}:${displayed.url}`"
+          :source-id="reading.sourceId" :url="displayed.url" :access="reading.article.access" />
         <div v-if="displayed.imports?.length" class="rss-actions">
           <n-button v-for="item in displayed.imports" :key="item.url" @click="reviewImport(item.url)">{{ item.label || t('导入链接') }}</n-button>
         </div>
-        <iframe v-if="frameHtml" :key="frameHtml" :title="reading?.article.title ?? selected?.name" sandbox="allow-same-origin" referrerpolicy="no-referrer" :srcdoc="frameHtml" @load="frameLoaded" />
+        <iframe v-if="frameHtml" :key="frameHtml" :class="{ 'rss-video-description': displayed.video }" :title="reading?.article.title ?? selected?.name"
+          sandbox="allow-same-origin" referrerpolicy="no-referrer" :srcdoc="frameHtml" @load="frameLoaded" />
         <iframe v-else-if="selected?.single && safeHref(displayed.url)" :title="selected.name" :src="safeHref(displayed.url)"
           sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" />
       </template>
@@ -415,6 +419,7 @@ function frameLoaded(event: Event) {
         <div v-for="item in sources" :key="item.id" class="rss-actions rss-source">
           <strong>{{ item.name }}</strong>
           <span v-if="item.shared" class="muted">{{ t('公开') }}</span>
+          <small v-if="item.video" class="muted">{{ item.video === 'CONFIGURED' ? t('已配置媒体规则') : t('疑似需要媒体适配') }}</small>
           <n-button v-if="item.editable" :disabled="managing" size="small" @click="setEnabled(item)">{{ item.enabled ? t('禁用') : t('启用') }}</n-button>
           <n-button v-if="item.editable" :disabled="managing" size="small" @click="edit(item.id)">{{ t('编辑') }}</n-button>
           <n-button v-if="item.enabled && item.editable" :disabled="managing" size="small" @click="debug(item)">{{ t('调试') }}</n-button>
@@ -471,6 +476,7 @@ function frameLoaded(event: Event) {
 .rss-article img { width: 48px; height: 48px; object-fit: cover; border-radius: 4px; }
 .rss-title { flex: 1 1 120px; min-width: 0; white-space: normal; text-align: start; justify-content: start; overflow-wrap: anywhere; }
 .rss iframe { display: block; width: 100%; height: 65dvh; min-height: 240px; margin-top: 8px; border: 1px solid var(--border); border-radius: 8px; }
+.rss iframe.rss-video-description { height: 160px; min-height: 0; }
 .rss-file { max-width: 100%; }
 .rss-file input { max-width: 100%; }
 .rss-source { padding-block: 6px; overflow-wrap: anywhere; }

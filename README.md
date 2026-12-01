@@ -127,9 +127,14 @@ Docker Compose 可在同目录 `.env` 中设置 `LEGADO_SEARCH_CACHE_TTL_MINUTES
 - Chromium 访问的主页面返回 HTTP 401、403 或 418 时提示切换到 Cloak。用户确认后记住当前精确域名并重试，普通用户写入个人列表，管理员写入全局列表。200 验证页、429、5xx、子资源错误、DNS 和连接超时均不触发切换。Cloak 的自动网页与人工验证共用单任务队列，完成或取消会等旧上下文关闭后再释放名额；Chromium 不等待该队列。自动与人工操作复用浏览器连接；实际 Cloak 许可证会话计数仍需在部署环境验证。
 - `startBrowser` / `startBrowserAwait` 等打开的网页：默认下载网页在弹窗中显示；系统设置中开启“使用远程浏览器”后，在服务器的浏览器里打开并把画面实时传到弹窗中操作（同一时间只打开一个）
 - `java.toast` 在登录、按钮操作、发现页中以提示弹出；`getReadBookConfig` / `getThemeConfig` 返回默认值；`refreshBookInfo` / `refreshBookToc` / `refreshContent` 暂不自动刷新页面
-- rar / 7z 解压不支持（zip 支持）；RSS 源暂未实现；在线朗读引擎的登录界面（loginUi）暂不支持；PDF 只显示页面图像，不能选中文字、朗读
+- rar / 7z 解压不支持（zip 支持）；在线朗读引擎的登录界面（loginUi）暂不支持；PDF 只显示页面图像，不能选中文字、朗读
 - 书源直接调用 Android 类（`Packages.android.*`）的写法无法运行（常用的 `android.util.Base64` 已提供兼容实现）
 
+### 订阅源视频规则
+
+订阅源 JSON 可以声明网页版扩展字段 `ruleVideo`，使用现有的 Legado 规则语法从文章响应提取播放地址。例如，`"ruleVideo": "@css:a.episode@href"` 会按页面顺序读取剧集链接。相对地址按文章最终地址解析，结果须为 HTTPS 且路径以 `.m3u8` 或 `.mp4` 结尾；不支持返回地址携带自定义请求头。管理页可查看本地预检提示，并在调试器中选择实际文章测试已保存的媒体规则。
+
+点「解析并播放」才在线获取媒体地址。没有 `ruleVideo` 时，只读取正文已有的 `<video src>` / `<video><source src>`，不会执行内嵌播放器脚本。播放发生媒体错误后会自动重新取流一次，仍失败可手动重试。播放器默认由服务端签名转发；「浏览器直连」要求站点支持跨域读取，失败可手动切回转发。
 
 ## 许可证
 

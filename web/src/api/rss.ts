@@ -1,4 +1,4 @@
-import { http } from './http'
+import { http, request } from './http'
 import type { Subscription } from './types'
 
 export interface RssSource {
@@ -10,6 +10,7 @@ export interface RssSource {
   shared: boolean
   editable: boolean
   hasLogin: boolean
+  video?: RssVideoHint | null
 }
 
 export interface RssArticle {
@@ -24,7 +25,13 @@ export interface RssArticle {
   access: string | null
 }
 
-export interface RssDocument { html: string | null; url: string | null; imports?: { label: string; url: string }[] }
+export type RssVideoHint = 'CONFIGURED' | 'CANDIDATE'
+export interface RssDocument {
+  html: string | null
+  url: string | null
+  imports?: { label: string; url: string }[]
+  video?: RssVideoHint | null
+}
 export interface RssPage { articles: RssArticle[]; next: string | null; nextAccess: string | null; nextPage: number | null }
 export interface RssFavorite { sourceId: number; article: RssArticle }
 
@@ -43,6 +50,8 @@ export const rssApi = {
   }),
   single: (id: number, category: number) => http.get<RssDocument>(`/api/rss/${id}/single?category=${category}`),
   article: (id: number, url: string, access: string | null) => http.post<RssDocument>(`/api/rss/${id}/article`, { url, access }),
+  video: (id: number, selection: { url: string; access: string; episode: number; direct: boolean }, signal?: AbortSignal) =>
+    request<{ src: string; episodes: number; hls: boolean }>('POST', `/api/rss/${id}/video`, selection, { signal }),
   state: (id: number, article: RssArticle, read: boolean, starred: boolean) => http.put(`/api/rss/${id}/state`, { article, read, starred }),
   favorites: () => http.get<RssFavorite[]>('/api/rss/favorites'),
   subscriptions: () => http.get<Subscription[]>('/api/rss/subscriptions'),

@@ -24,10 +24,21 @@ import kotlin.coroutines.coroutineContext
  * 音频书源的播放：正文是音频地址（可带 `,{"headers":…}` 参数），由服务器带上书源的请求头、Cookie 转发，
  * 支持 Range（拖动进度）。m3u8 播放列表中的分片地址改写为经过本服务转发的地址（带签名，只能转发列表中出现过的地址）。
  */
-private const val MAX_PLAYLIST_BYTES = 4 * 1024 * 1024
+internal const val MAX_PLAYLIST_BYTES = 4 * 1024 * 1024
 private val inlinePlaylistPrefix = Regex("^data:(?:application/(?:vnd\\.apple\\.mpegurl|x-mpegurl)|audio/(?:mpegurl|x-mpegurl)|/[^,;]*\\.m3u8\\?);base64,", RegexOption.IGNORE_CASE)
 
 internal fun isInlinePlaylist(url: String): Boolean = inlinePlaylistPrefix.containsMatchIn(url)
+
+private val uriAttr = Regex("""URI="([^"]+)"""")
+
+internal fun rewriteHlsPlaylist(text: String, proxy: (String) -> String): String = text.lineSequence().joinToString("\n") { line ->
+    val trimmed = line.trim()
+    when {
+        trimmed.isEmpty() -> line
+        trimmed.startsWith("#") -> uriAttr.replace(line) { match -> "URI=\"${proxy(match.groupValues[1])}\"" }
+        else -> proxy(trimmed)
+    }
+}
 
 internal fun decodeInlinePlaylist(url: String): String {
     val prefix = inlinePlaylistPrefix.find(url) ?: throw BadRequestException("播放列表格式无效")
@@ -167,8 +178,6 @@ class AudioService(private val shelfService: ShelfService) {
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
 
-    private val uriAttr = Regex("""URI="([^"]+)"""")
-
     private fun proxiedPlaylist(
         text: String, base: okhttp3.HttpUrl?, headers: Map<String, String>,
         userId: Long, bookId: Long, index: Int, token: String?,
@@ -183,15 +192,6 @@ class AudioService(private val shelfService: ShelfService) {
             val spec = if (headers.isEmpty()) abs.toString() else "$abs," + compactGson.toJson(mapOf("headers" to headers))
             return "/api/shelf/$bookId/audio/$index?u=${enc(spec)}&sig=${sign(userId, bookId, index, spec)}" + (token?.let { "&token=${enc(it)}" } ?: "")
         }
-        return text.lineSequence().joinToString("\n") { line ->
-            val t = line.trim()
-            when {
-                t.isEmpty() -> line
-                t.startsWith("#") -> uriAttr.replace(line) { m ->
-                    "URI=\"${proxy(m.groupValues[1])}\""
-                }
-                else -> proxy(t)
-            }
-        }
+        return rewriteHlsPlaylist(text, ::proxy)
     }
 }

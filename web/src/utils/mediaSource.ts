@@ -15,11 +15,32 @@ export async function attachChapterMedia(
 ): Promise<() => void> {
   const info = await audioApi.info(bookId, index, refresh)
   const src = audioApi.src(bookId, index, refresh)
-  if (info.hls && !el.canPlayType('application/vnd.apple.mpegurl')) {
+  return attachMedia(el, src, { hls: info.hls, onFatalError })
+}
+
+interface MediaOptions {
+  readonly hls: boolean
+  readonly onFatalError: () => void
+  readonly signal?: AbortSignal
+  readonly direct?: boolean
+}
+
+export async function attachMedia(
+  el: HTMLMediaElement,
+  src: string,
+  { hls: hlsStream, onFatalError, signal, direct = false }: MediaOptions,
+): Promise<() => void> {
+  signal?.throwIfAborted()
+  if (hlsStream && !el.canPlayType('application/vnd.apple.mpegurl')) {
     const { default: Hls } = await import('hls.js')
+    signal?.throwIfAborted()
     if (!Hls.isSupported()) throw new Error(t('当前浏览器不支持播放 m3u8'))
     const hls = new Hls({
-      xhrSetup: (xhr: XMLHttpRequest) => xhr.setRequestHeader('Authorization', `Bearer ${getToken()}`),
+      xhrSetup: (xhr, url) => {
+        if (!direct && new URL(url, location.href).origin === location.origin) {
+          xhr.setRequestHeader('Authorization', `Bearer ${getToken()}`)
+        }
+      },
     })
     hls.on(Hls.Events.ERROR, (_: unknown, data: { fatal?: boolean }) => {
       if (data.fatal) onFatalError()
