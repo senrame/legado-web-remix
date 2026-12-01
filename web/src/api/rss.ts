@@ -1,4 +1,5 @@
 import { http } from './http'
+import type { Subscription } from './types'
 
 export interface RssSource {
   id: number
@@ -44,4 +45,11 @@ export const rssApi = {
   article: (id: number, url: string, access: string | null) => http.post<RssDocument>(`/api/rss/${id}/article`, { url, access }),
   state: (id: number, article: RssArticle, read: boolean, starred: boolean) => http.put(`/api/rss/${id}/state`, { article, read, starred }),
   favorites: () => http.get<RssFavorite[]>('/api/rss/favorites'),
+  subscriptions: () => http.get<Subscription[]>('/api/rss/subscriptions'),
+  addSubscription: (name: string, url: string, autoUpdate: boolean) =>
+    http.post('/api/rss/subscriptions', { name, url, autoUpdate }),
+  saveSubscription: (id: number, name: string, url: string, autoUpdate: boolean) =>
+    http.put(`/api/rss/subscriptions/${id}`, { name, url, autoUpdate }),
+  refreshSubscription: (id: number) => http.post(`/api/rss/subscriptions/${id}/refresh`),
+  removeSubscription: (id: number) => http.del(`/api/rss/subscriptions/${id}`),
 }

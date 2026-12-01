@@ -4,6 +4,7 @@ import { NButton, NCheckbox, NEmpty, NInput, NPopconfirm, NSelect, NSpin, useMes
 import { sourceApi, subscriptionApi } from '@/api'
 import { proxyImage } from '@/api/http'
 import { rssApi, type RssArticle, type RssDocument, type RssFavorite, type RssPage, type RssSource } from '@/api/rss'
+import type { Subscription } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
 import { safeHref } from '@/utils/safeUrl'
 import { splitSourceGroups } from '@/utils/sourceGroups'
@@ -33,8 +34,15 @@ const input = ref('')
 const importLink = ref('')
 const feedName = ref('')
 const feedUrl = ref('')
+const linkManager = ref(false)
+const links = ref<Subscription[]>([])
+const linkId = ref<number | null>(null)
+const linkName = ref('')
+const linkUrl = ref('')
+const autoUpdate = ref(true)
 const loginId = ref<number | null>(null)
 const loginShow = ref(false)
+const canManageLinks = computed(() => auth.isAdmin || auth.me?.canAddSource === true)
 let requestId = 0
 
 const selected = computed(() => sources.value.find((item) => item.id === source.value))
@@ -189,6 +197,49 @@ function remove(id: number) {
   return manageAction(async () => {
     await rssApi.remove(id)
     if (editId.value === id) clearEditor()
+  })
+}
+
+function editLink(item?: Subscription) {
+  linkId.value = item?.id ?? null
+  linkName.value = item?.name ?? ''
+  linkUrl.value = item?.url ?? ''
+  autoUpdate.value = item?.autoUpdate ?? true
+}
+
+function openLinks() {
+  return manageAction(async () => {
+    links.value = await rssApi.subscriptions()
+    editLink()
+    manage.value = false
+    linkManager.value = true
+  }, false)
+}
+
+function linkAction(action: () => Promise<unknown>) {
+  return manageAction(async () => {
+    try { await action() } finally { links.value = await rssApi.subscriptions() }
+  })
+}
+
+function saveLink() {
+  return linkAction(async () => {
+    const url = safeHref(linkUrl.value.trim())
+    if (!url) throw new Error(t('链接无效'))
+    if (linkId.value === null) await rssApi.addSubscription(linkName.value.trim(), url, autoUpdate.value)
+    else await rssApi.saveSubscription(linkId.value, linkName.value.trim(), url, autoUpdate.value)
+    editLink()
+  })
+}
+
+function refreshLink(id: number) {
+  return linkAction(() => rssApi.refreshSubscription(id))
+}
+
+function removeLink(id: number) {
+  return linkAction(async () => {
+    await rssApi.removeSubscription(id)
+    if (linkId.value === id) editLink()
   })
 }
 
@@ -350,6 +401,7 @@ function frameLoaded(event: Event) {
         <div class="rss-actions">
           <label class="rss-file">{{ t('选择文件') }} <input type="file" accept=".json,application/json" @change="readFile"></label>
           <n-button :disabled="managing" @click="exportSources">{{ t('导出') }}</n-button>
+          <n-button v-if="canManageLinks" :disabled="managing" @click="openLinks">{{ t('管理订阅源更新链接') }}</n-button>
         </div>
         <div v-for="item in sources" :key="item.id" class="rss-actions rss-source">
           <strong>{{ item.name }}</strong>
@@ -369,6 +421,31 @@ function frameLoaded(event: Event) {
         </div>
       </div>
     </responsive-dialog>
+    <responsive-dialog v-model:show="linkManager" :title="t('管理订阅源更新链接')">
+      <div class="rss">
+        <label for="rss-update-name">{{ t('名称') }}</label>
+        <n-input v-model:value="linkName" :input-props="{ id: 'rss-update-name' }" />
+        <label for="rss-update-url">{{ t('订阅链接') }}</label>
+        <n-input v-model:value="linkUrl" :input-props="{ id: 'rss-update-url', inputmode: 'url' }" placeholder="https://…/rssSources.json" />
+        <div class="rss-actions">
+          <n-checkbox v-model:checked="autoUpdate">{{ t('自动更新') }}</n-checkbox>
+          <n-button v-if="linkId !== null" @click="editLink()">{{ t('取消') }}</n-button>
+          <n-button type="primary" :loading="managing" :disabled="!linkUrl.trim()" @click="saveLink">{{ t('保存') }}</n-button>
+        </div>
+        <div v-for="item in links" :key="item.id" class="rss rss-source">
+          <strong>{{ item.name }}</strong>
+          <small v-if="item.lastResult" class="muted">{{ item.lastResult }}</small>
+          <div class="rss-actions">
+            <n-button :disabled="managing" size="small" @click="editLink(item)">{{ t('编辑') }}</n-button>
+            <n-button :disabled="managing" size="small" @click="refreshLink(item.id)">{{ t('刷新') }}</n-button>
+            <n-popconfirm @positive-click="removeLink(item.id)">
+              <template #trigger><n-button :disabled="managing" size="small">{{ t('删除订阅') }}</n-button></template>
+              {{ t('删除更新链接不会删除已导入的订阅源。') }}
+            </n-popconfirm>
+          </div>
+        </div>
+      </div>
+    </responsive-dialog>
     <source-config-modal v-if="loginId !== null" v-model:show="loginShow" :source-id="loginId" rss
       @update:show="(show) => { if (!show && source === loginId) loadCategory(category) }" />
   </section>
@@ -385,7 +462,7 @@ function frameLoaded(event: Event) {
 .rss iframe { display: block; width: 100%; height: 65dvh; min-height: 240px; margin-top: 8px; border: 1px solid var(--border); border-radius: 8px; }
 .rss-file { max-width: 100%; }
 .rss-file input { max-width: 100%; }
-.rss-source { padding-block: 6px; }
+.rss-source { padding-block: 6px; overflow-wrap: anywhere; }
 .rss :deep(button.n-button) { min-height: 36px; }
 @media (pointer: coarse) { .rss :deep(button.n-button) { min-height: 44px; } }
 </style>

@@ -143,9 +143,17 @@ class RssService(private val sources: SourceService, secret: String) {
         Unit
     }
 
-    suspend fun import(user: UserPrincipal, text: String): Int {
+    suspend fun import(user: UserPrincipal, text: String): Int = importEntries(user, text, scheduled = false).let { it.added + it.updated }
+
+    internal suspend fun refreshSubscription(user: UserPrincipal, text: String): ImportResult = importEntries(user, text, scheduled = true)
+
+    private suspend fun importEntries(user: UserPrincipal, text: String, scheduled: Boolean): ImportResult {
         if (text.length > 4_194_304) throw BadRequestException("订阅源文件过大")
-        val root = JsonParser.parseString(text.removePrefix("\uFEFF"))
+        val root = try {
+            JsonParser.parseString(text.removePrefix("\uFEFF"))
+        } catch (_: com.google.gson.JsonParseException) {
+            throw BadRequestException("订阅源 JSON 格式错误")
+        }
         val entries = when {
             root.isJsonObject -> listOf(root.asJsonObject)
             root.isJsonArray && root.asJsonArray.all { it.isJsonObject } -> root.asJsonArray.map { it.asJsonObject }
@@ -153,8 +161,19 @@ class RssService(private val sources: SourceService, secret: String) {
         }
         if (entries.size !in 1..500) throw BadRequestException("订阅源数量必须在 1 到 500 之间")
         val validated = entries.map { validate(user, it, false) { sources.canAddSource(user) } to it }
-        dbQuery { validated.forEach { (source, config) -> writeImport(user, source, config, false) } }
-        return entries.size
+        return dbQuery {
+            val existing = RssSources.selectAll().where { RssSources.ownerId eq user.id }.associateBy { it[RssSources.key] }
+            var added = 0
+            var updated = 0
+            for ((source, config) in validated.distinctBy { it.first.sourceUrl }) {
+                val row = existing[rssKey(source.sourceUrl)]
+                if (scheduled && row?.get(RssSources.public) == true) continue
+                if (scheduled && row != null) config.addProperty("enabled", row.config().source().enabled)
+                writeImport(user, source, config, false)
+                if (row == null) added++ else updated++
+            }
+            ImportResult(added, updated, 0, emptyList())
+        }
     }
 
     suspend fun importUrl(user: UserPrincipal, url: String): Int = import(user, sources.fetchText(plainUrl(url)))

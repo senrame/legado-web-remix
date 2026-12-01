@@ -45,7 +45,7 @@ import io.legado.web.db.DatabaseFactory
 import io.legado.web.db.DbEngineStore
 import io.legado.web.routes.longCallRoutes
 import io.legado.web.routes.aiRoutes
-import io.legado.web.routes.ttsSubscriptionRoutes
+import io.legado.web.routes.privateSubscriptionRoutes
 import io.legado.web.routes.opdsRoutes
 import io.legado.web.routes.mediaRoutes
 import io.legado.web.routes.continuousTtsRoutes
@@ -170,6 +170,7 @@ fun Application.module() {
     val ttsSubscriptions = SubscriptionService(sourceService, SubscriptionImport.Tts(ttsService))
     val aiModels = io.legado.web.service.ai.AiModelService()
     val rssService = io.legado.web.service.RssService(sourceService, appSettings.engineSecret)
+    val rssSubscriptions = SubscriptionService(sourceService, SubscriptionImport.Rss(rssService))
     val backupService = BackupService(sourceService, shelfService, replaceService, dictRuleService, txtTocRuleService, ttsService, aiModels, rssService)
     val aiRepair = io.legado.web.service.ai.AiRepairService(sourceService, aiModels, settingService)
     val webDavService = WebDavService(backupService, userService, scope)
@@ -300,7 +301,7 @@ fun Application.module() {
         authRoutes(userService, jwtService, settingService, captchaService, updateService)
         longCallRoutes()
         aiRoutes(aiModels, aiRepair)
-        ttsSubscriptionRoutes(ttsSubscriptions)
+        privateSubscriptionRoutes("/api/tts/subscriptions", ttsSubscriptions)
         sourceRoutes(sourceService, configService, searchService, subscriptionService, io.legado.web.service.SourceCheckService(sourceService, settingService))
         shelfRoutes(shelfService, searchService, replaceService, proxyService, configService, reviewService, localBookService)
         openApiRoutes(apiKeyService, shelfService, readingStatsService, progressEvents)
@@ -314,6 +315,7 @@ fun Application.module() {
             ruleRoutes(dictRuleService, txtTocRuleService, sourceService, replaceService)
         ruleSubscriptionRoutes(ruleSubscriptions)
         rssRoutes(rssService, sourceService, ttsService, configService)
+        privateSubscriptionRoutes("/api/rss/subscriptions", rssSubscriptions)
         browserRoutes(browserBridge, progressEvents)
         siteAccountRoutes(siteAccountService)
         route("/openapi/{...}") {
@@ -339,6 +341,7 @@ fun Application.module() {
         while (true) {
             runCatching { subscriptionService.refreshAll() }.onFailure { log.warn("订阅刷新失败", it) }
             runCatching { ttsSubscriptions.refreshAll() }.onFailure { log.warn("TTS 订阅刷新失败", it) }
+            runCatching { rssSubscriptions.refreshAll() }.onFailure { log.warn("订阅源刷新失败", it) }
             ruleSubscriptions.values.forEach { service -> runCatching { service.refreshAll() }.onFailure { log.warn("规则订阅刷新失败", it) } }
             runCatching { shelfService.cleanupTemporary() }
             runCatching { engineStore.cleanExpired() }

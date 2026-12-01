@@ -137,6 +137,7 @@ class BackupService(
     companion object {
         private const val MAX_ENTRY_SIZE = 64L * 1024 * 1024
         private const val MAX_POS = 10000
+        private val subscriptionKinds = SubscriptionKind.entries.map { it.stored }.toSet()
 
         /** 导出的 id 加上这个基数，避免覆盖 App 中已有的记录（App 的 id 一般是毫秒时间戳） */
         private const val ID_BASE = 1_600_000_000_000L
@@ -440,7 +441,7 @@ class BackupService(
                     require(data != null)
                     data.engines.forEach { require(it.name.isNotBlank() && (it.http != null || it.provider != null)) }
                     data.models.forEach { require(it.name.isNotBlank() && it.model.isNotBlank() && it.apiKey.isNotBlank()) }
-                    data.subscriptions.forEach { require(it.kind in setOf("source", "tts", "replace", "dict", "txtToc") && (it.url.startsWith("https://") || it.url.startsWith("http://"))) }
+                    data.subscriptions.forEach { require(it.kind in subscriptionKinds && (it.url.startsWith("https://") || it.url.startsWith("http://"))) }
                 } else {
                     val array = com.google.gson.JsonParser.parseString(text)
                     require(array.isJsonArray && array.asJsonArray.all { it.isJsonObject })
@@ -514,7 +515,7 @@ class BackupService(
             aiModels.applyRestore(user, plan.models)
             if (plan.canAddSource) dbQuery {
                 data.subscriptions.forEach { sub ->
-                    if (sub.kind !in setOf("source", "tts", "replace", "dict", "txtToc")) throw BadRequestException("订阅类型无效")
+                    if (sub.kind !in subscriptionKinds) throw BadRequestException("订阅类型无效")
                     val existing = SourceSubscriptions.selectAll().where { (SourceSubscriptions.ownerId eq user.id) and (SourceSubscriptions.kind eq sub.kind) and (SourceSubscriptions.url eq sub.url) }.firstOrNull()
                     if (existing == null) SourceSubscriptions.insert {
                         it[ownerId] = user.id; it[kind] = sub.kind; it[name] = sub.name.take(255); it[url] = sub.url.take(2048)

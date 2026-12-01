@@ -9,9 +9,9 @@ import io.legado.web.auth.AUTH_JWT
 import io.legado.web.auth.user
 import io.legado.web.service.SubscriptionService
 
-fun Route.ttsSubscriptionRoutes(service: SubscriptionService) {
+fun Route.privateSubscriptionRoutes(path: String, service: SubscriptionService) {
     authenticate(AUTH_JWT) {
-        route("/api/tts/subscriptions") {
+        route(path) {
             get { call.respond(service.list(call.user)) }
             post {
                 val req = call.receive<SubscriptionRequest>()

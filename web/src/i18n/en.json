@@ -16,6 +16,8 @@
   "书源发现": "Book discovery",
   "订阅源": "Feeds",
   "订阅源登录": "Feed sign-in",
+  "管理订阅源更新链接": "Manage feed update links",
+  "删除更新链接不会删除已导入的订阅源。": "Removing this link keeps the feeds already imported.",
   "订阅源：还原 {0} 个源、{1} 条文章状态，跳过 {2} 个源": "Feeds: restored {0} sources and {1} article states; skipped {2} sources",
   "添加 RSS / Atom": "Add RSS / Atom feed",
   "暂不支持 RAR、7z 压缩包，请改用 zip，或解压后上传": "RAR and 7z archives are not supported. Use ZIP or extract the books before uploading.",

@@ -79,6 +79,30 @@ class RssSubscriptionsTest {
     }
 
     @Test
+    fun linkedRefreshPreservesPublicRulesDisabledStateAndFavorites() = runBlocking {
+        val file = Files.createTempFile("rss-refresh-", ".db").toFile().apply { deleteOnExit() }
+        DatabaseFactory.init(DbSettings("sqlite", "jdbc:sqlite:${file.absolutePath}", "", "", 1))
+        val settings = SettingService()
+        val rss = RssService(SourceService(settings, UserService(settings)), "rss-refresh-test")
+        val admin = UserPrincipal(1, "admin", "admin")
+        val reader = UserPrincipal(2, "reader", "user")
+        val public = """{"sourceName":"Public","sourceUrl":"https://example.org/public"}"""
+        val private = """{"sourceName":"Private","sourceUrl":"https://example.org/private","enabled":false}"""
+        rss.save(admin, null, JsonParser.parseString(public).asJsonObject, true)
+        rss.import(admin, private)
+        val id = rss.list(admin).single { !it.shared }.id
+        val article = parseStandardRss("<rss><channel><item><title>Story</title></item></channel></rss>", "https://example.org").single()
+        rss.updateState(admin, id, RssUpdate(article, read = true, starred = true))
+        val result = rss.refreshSubscription(admin, "[${public.replace("Public", "Remote public")},${private.replace("Private", "Updated").replace("false", "true")}]")
+        assertEquals(0, result.added)
+        assertEquals(1, result.updated)
+        assertEquals("Public", rss.list(reader).single().name)
+        assertEquals("Updated", rss.list(admin).single { it.id == id }.name)
+        assertFalse(rss.list(admin).single { it.id == id }.enabled)
+        assertEquals(id, rss.favorites(admin).single().sourceId)
+    }
+
+    @Test
     fun publicFeedLoginInformationUsesBothAccountAndSourceIdentity() = runBlocking {
         val file = Files.createTempFile("rss-login-", ".db").toFile().apply { deleteOnExit() }
         DatabaseFactory.init(DbSettings("sqlite", "jdbc:sqlite:${file.absolutePath}", "", "", 1))

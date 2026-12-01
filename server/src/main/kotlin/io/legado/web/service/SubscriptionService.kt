@@ -40,13 +40,14 @@ data class SubscriptionDto(
 data class SubscriptionRequest(val name: String = "", val url: String = "", val isPublic: Boolean = false, val autoUpdate: Boolean = true)
 
 enum class SubscriptionKind(val stored: String) {
-    SOURCE("source"), TTS("tts"), REPLACE("replace"), DICT("dict"), TXT_TOC("txtToc"),
+    SOURCE("source"), TTS("tts"), REPLACE("replace"), DICT("dict"), TXT_TOC("txtToc"), RSS("rss"),
 }
 
 sealed interface SubscriptionImport {
     val kind: SubscriptionKind
     data object Source : SubscriptionImport { override val kind = SubscriptionKind.SOURCE }
     class Tts(val service: TtsService) : SubscriptionImport { override val kind = SubscriptionKind.TTS }
+    class Rss(val service: RssService) : SubscriptionImport { override val kind = SubscriptionKind.RSS }
     class Rules(override val kind: SubscriptionKind, val import: suspend (UserPrincipal, String) -> Int) : SubscriptionImport {
         init { require(kind in setOf(SubscriptionKind.REPLACE, SubscriptionKind.DICT, SubscriptionKind.TXT_TOC)) }
     }
@@ -149,6 +150,7 @@ class SubscriptionService(private val sourceService: SourceService, private val 
         val result = refreshLocks.computeIfAbsent(id) { Mutex() }.withLock { try {
             // 以订阅所有者身份导入
             when (val strategy = importer) {
+                is SubscriptionImport.Rss -> strategy.service.refreshSubscription(principal, sourceService.fetchText(row[SourceSubscriptions.url]))
                 is SubscriptionImport.Rules -> ImportResult(strategy.import(principal, sourceService.fetchText(row[SourceSubscriptions.url])), 0, 0, emptyList())
                 is SubscriptionImport.Tts -> {
                 val imported = strategy.service.import(principal, sourceService.fetchText(row[SourceSubscriptions.url]))
