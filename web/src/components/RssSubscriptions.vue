@@ -11,6 +11,7 @@ import { splitSourceGroups } from '@/utils/sourceGroups'
 import { t } from '@/i18n'
 import ResponsiveDialog from '@/components/ResponsiveDialog.vue'
 import SourceConfigModal from '@/components/SourceConfigModal.vue'
+import RssDebug from '@/components/RssDebug.vue'
 
 const auth = useAuthStore()
 const message = useMessage()
@@ -40,6 +41,8 @@ const linkId = ref<number | null>(null)
 const linkName = ref('')
 const linkUrl = ref('')
 const autoUpdate = ref(true)
+const debugSource = ref<RssSource | null>(null)
+const debugShow = ref(false)
 const loginId = ref<number | null>(null)
 const loginShow = ref(false)
 const canManageLinks = computed(() => auth.isAdmin || auth.me?.canAddSource === true)
@@ -243,6 +246,12 @@ function removeLink(id: number) {
   })
 }
 
+function debug(item: RssSource) {
+  manage.value = false
+  debugSource.value = item
+  debugShow.value = true
+}
+
 function openLogin(id: number) {
   loginId.value = id
   loginShow.value = true
@@ -408,6 +417,7 @@ function frameLoaded(event: Event) {
           <span v-if="item.shared" class="muted">{{ t('公开') }}</span>
           <n-button v-if="item.editable" :disabled="managing" size="small" @click="setEnabled(item)">{{ item.enabled ? t('禁用') : t('启用') }}</n-button>
           <n-button v-if="item.editable" :disabled="managing" size="small" @click="edit(item.id)">{{ t('编辑') }}</n-button>
+          <n-button v-if="item.enabled && item.editable" :disabled="managing" size="small" @click="debug(item)">{{ t('调试') }}</n-button>
           <n-popconfirm v-if="item.editable" @positive-click="remove(item.id)">
             <template #trigger><n-button :disabled="managing" size="small">{{ t('删除') }}</n-button></template>
             {{ t('确认删除？') }}
@@ -446,6 +456,7 @@ function frameLoaded(event: Event) {
         </div>
       </div>
     </responsive-dialog>
+    <rss-debug v-if="debugShow && debugSource" v-model:show="debugShow" :source="debugSource" />
     <source-config-modal v-if="loginId !== null" v-model:show="loginShow" :source-id="loginId" rss
       @update:show="(show) => { if (!show && source === loginId) loadCategory(category) }" />
   </section>
