@@ -137,8 +137,7 @@ class SourceConfigService(private val sourceService: SourceService) {
     /** 书源登录、变量设置用的执行上下文：没有远程浏览器时允许下载网页交给前端显示 */
     private fun loginContext(user: UserPrincipal) = EngineContext(user.id).apply { allowPageFallback = true }
 
-    suspend fun loginConfig(user: UserPrincipal, sourceId: Long): LoginConfig {
-        val src = sourceService.get(user, sourceId).source
+    suspend fun loginConfig(user: UserPrincipal, sourceId: Long, src: BaseSource): LoginConfig {
         return runEngine(user.id, 60_000, ctx = loginContext(user)) {
             val loginUrl = src.loginUrl
             val loginInfo = src.getLoginInfoMap() ?: emptyMap()
@@ -163,7 +162,7 @@ class SourceConfigService(private val sourceService: SourceService) {
                 loginUrl = loginUrl?.takeIf { it.isAbsUrl() },
                 loginHeader = src.getLoginHeader(),
                 variable = src.getVariable(),
-                variableComment = src.variableComment,
+                variableComment = (src as? BookSource)?.variableComment,
                 renderError = renderError,
                 remoteBrowser = remoteBrowser(),
             )
@@ -174,8 +173,7 @@ class SourceConfigService(private val sourceService: SourceService) {
      * 登录地址是网址：在远程浏览器中打开登录页（新标签页由前端直接打开），等用户操作完成；
      * 网页里的 Cookie 由打开网页的流程保存。远程浏览器连不上时只提示，不改用其他方式
      */
-    suspend fun webLogin(user: UserPrincipal, sourceId: Long): ActionResult {
-        val src = sourceService.get(user, sourceId).source
+    suspend fun webLogin(user: UserPrincipal, src: BaseSource): ActionResult {
         val url = src.loginUrl?.takeIf { it.isAbsUrl() } ?: throw BadRequestException("登录地址不是网址")
         // 不允许改用本页显示：不弹选择，直接用远程浏览器
         val ctx = EngineContext(user.id)
@@ -217,8 +215,7 @@ class SourceConfigService(private val sourceService: SourceService) {
     /**
      * v1：保存登录信息并执行书源的 login() 函数
      */
-    suspend fun login(user: UserPrincipal, sourceId: Long, info: Map<String, String>): ActionResult {
-        val src = sourceService.get(user, sourceId).source
+    suspend fun login(user: UserPrincipal, src: BaseSource, info: Map<String, String>): ActionResult {
         val ctx = loginContext(user)
         val r = runEngine(user.id, 120_000, ctx = ctx) {
             if (info.isEmpty()) {
@@ -254,8 +251,7 @@ class SourceConfigService(private val sourceService: SourceService) {
     }
 
     /** v1：保存登录界面中填写的内容（与已保存的合并），不执行 login 函数 */
-    suspend fun saveLoginInfo(user: UserPrincipal, sourceId: Long, info: Map<String, String>) {
-        val src = sourceService.get(user, sourceId).source
+    suspend fun saveLoginInfo(user: UserPrincipal, src: BaseSource, info: Map<String, String>) {
         runEngine(user.id, 30_000) {
             val merged = (src.getLoginInfoMap() ?: emptyMap()) + info
             if (!src.putLoginInfo(GSON.toJson(merged))) throw BadRequestException("保存失败")
@@ -267,15 +263,14 @@ class SourceConfigService(private val sourceService: SourceService) {
      */
     suspend fun runAction(
         user: UserPrincipal,
-        sourceId: Long,
+        src: BaseSource,
         action: String,
         info: Map<String, String>,
         isLongClick: Boolean = false,
     ): ActionResult {
-        val src = sourceService.get(user, sourceId).source
         if (action.isAbsUrl()) return ActionResult(true, null, action, openUrls = listOf(action))
         val ctx = loginContext(user)
-        val trusted = sourceService.canAddSource(user)
+        val trusted = src is BookSource && sourceService.canAddSource(user)
         val r = runEngine(user.id, 120_000, ctx = ctx) {
             try {
                 val loginJs = src.getLoginJs() ?: ""
@@ -349,8 +344,7 @@ class SourceConfigService(private val sourceService: SourceService) {
      * 手动设置 Cookie：网页版无法读取用户浏览器里的 Cookie，需要“在网页中登录”的书源由用户粘贴 Cookie。
      * url 为空时使用 loginUrl（网址）或书源地址；保存后与书源请求共用（cookie.getKey / 请求自动携带）。
      */
-    suspend fun setCookie(user: UserPrincipal, sourceId: Long, url: String?, cookie: String): CookieInfo {
-        val src = sourceService.get(user, sourceId).source
+    suspend fun setCookie(user: UserPrincipal, src: BaseSource, url: String?, cookie: String): CookieInfo {
         val target = cookieTarget(src, url)
         val value = normalizeCookieInput(cookie) ?: throw BadRequestException("Cookie 格式不正确，应为 name=value; name2=value2")
         return EngineContext.with(EngineContext(user.id)) {
@@ -359,26 +353,24 @@ class SourceConfigService(private val sourceService: SourceService) {
         }
     }
 
-    suspend fun getCookie(user: UserPrincipal, sourceId: Long, url: String?): CookieInfo {
-        val src = sourceService.get(user, sourceId).source
+    suspend fun getCookie(user: UserPrincipal, src: BaseSource, url: String?): CookieInfo {
         val target = cookieTarget(src, url)
         return EngineContext.with(EngineContext(user.id)) {
             CookieInfo(target, NetworkUtils.getSubDomain(target), CookieStore.getCookie(target))
         }
     }
 
-    private fun cookieTarget(src: BookSource, url: String?): String {
+    private fun cookieTarget(src: BaseSource, url: String?): String {
         val u = url?.trim()?.takeIf { it.isNotEmpty() }
             ?: src.loginUrl?.trim()?.takeIf { it.isAbsUrl() }
-            ?: src.bookSourceUrl
+            ?: src.getSiteUrl()
         val clean = u.substringBefore(',').substringBefore('#').trim()
         if (!clean.startsWith("http", true)) throw BadRequestException("无法确定 Cookie 所属的网站")
         return clean
     }
 
     /** v2：渲染界面 */
-    suspend fun loginV2Render(user: UserPrincipal, sourceId: Long, state: String?): LoginV2Render {
-        val src = sourceService.get(user, sourceId).source
+    suspend fun loginV2Render(user: UserPrincipal, src: BaseSource, state: String?): LoginV2Render {
         return runEngine(user.id, 60_000, ctx = loginContext(user)) { renderV2(src, state?.ifBlank { null } ?: "{}") }
     }
 
@@ -391,12 +383,11 @@ class SourceConfigService(private val sourceService: SourceService) {
     /** v2：执行动作 */
     suspend fun loginV2Action(
         user: UserPrincipal,
-        sourceId: Long,
+        src: BaseSource,
         action: String,
         state: String?,
         form: Map<String, String>,
     ): LoginV2ActionResult {
-        val src = sourceService.get(user, sourceId).source
         val ctx = loginContext(user)
         val stateJson = state?.ifBlank { null } ?: "{}"
         return runEngine(user.id, 120_000, ctx = ctx) {
@@ -425,16 +416,14 @@ class SourceConfigService(private val sourceService: SourceService) {
         }
     }
 
-    suspend fun logout(user: UserPrincipal, sourceId: Long) {
-        val src = sourceService.get(user, sourceId).source
+    suspend fun logout(user: UserPrincipal, src: BaseSource) {
         runEngine(user.id, ctx = loginContext(user)) {
             src.removeLoginInfo()
             src.removeLoginHeader()
         }
     }
 
-    suspend fun setVariable(user: UserPrincipal, sourceId: Long, variable: String?) {
-        val src = sourceService.get(user, sourceId).source
+    suspend fun setVariable(user: UserPrincipal, src: BaseSource, variable: String?) {
         runEngine(user.id, ctx = loginContext(user)) { src.setVariable(variable?.ifEmpty { null }) }
     }
 

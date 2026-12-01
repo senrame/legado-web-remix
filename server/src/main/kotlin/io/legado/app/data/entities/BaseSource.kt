@@ -96,6 +96,8 @@ interface BaseSource : JsExtensions {
 
     fun getKey(): String
 
+    fun getSiteUrl(): String = getKey()
+
     override fun getSource(): BaseSource? {
         return this
     }
@@ -238,14 +240,14 @@ interface BaseSource : JsExtensions {
         val headerMap = GSON.fromJsonObject<Map<String, String>>(header).getOrNull()
         val cookie = headerMap?.get("Cookie") ?: headerMap?.get("cookie")
         cookie?.let {
-            CookieStore.replaceCookie(getKey(), it)
+            CookieStore.replaceCookie(getSiteUrl(), it)
         }
         CacheManager.put("loginHeader_${getKey()}", header)
     }
 
     fun removeLoginHeader() {
         CacheManager.delete("loginHeader_${getKey()}")
-        CookieStore.removeCookie(getKey())
+        CookieStore.removeCookie(getSiteUrl())
     }
 
     /**
@@ -417,7 +419,7 @@ interface BaseSource : JsExtensions {
             bindings["java"] = this
             bindings["source"] = this
             bindings["sourceApi"] = this
-            bindings["baseUrl"] = getKey()
+            bindings["baseUrl"] = getSiteUrl()
             bindings["cookie"] = CookieStore
             bindings["cache"] = CacheManager
             bindings.apply(bindingsConfig)

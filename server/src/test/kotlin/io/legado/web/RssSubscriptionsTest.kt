@@ -7,6 +7,7 @@ import io.legado.web.auth.UserPrincipal
 import io.legado.web.config.DbSettings
 import io.legado.web.db.DatabaseFactory
 import io.legado.web.service.RssService
+import io.legado.web.service.SourceConfigService
 import io.legado.web.service.RssUpdate
 import io.legado.web.service.SettingService
 import io.legado.web.service.SourceService
@@ -75,5 +76,30 @@ class RssSubscriptionsTest {
         assertEquals(emptyList(), service.favorites(third))
         service.remove(admin, shared)
         assertEquals(emptyList(), service.favorites(reader))
+    }
+
+    @Test
+    fun publicFeedLoginInformationUsesBothAccountAndSourceIdentity() = runBlocking {
+        val file = Files.createTempFile("rss-login-", ".db").toFile().apply { deleteOnExit() }
+        DatabaseFactory.init(DbSettings("sqlite", "jdbc:sqlite:${file.absolutePath}", "", "", 1))
+        val settings = SettingService()
+        val sources = SourceService(settings, UserService(settings))
+        val rss = RssService(sources, "rss-login-test")
+        val login = SourceConfigService(sources)
+        val publisher = UserPrincipal(1, "publisher", "admin")
+        val reader = UserPrincipal(2, "reader", "admin")
+        val form = """[{"name":"account","type":"text"}]"""
+        val config = JsonParser.parseString("""{"sourceName":"Feed","sourceUrl":"https://example.org/feed"}""").asJsonObject
+        config.addProperty("loginUi", form)
+        rss.save(publisher, null, config.deepCopy(), true)
+        rss.save(reader, null, config.deepCopy(), false)
+        val shared = rss.list(reader).single { it.shared }.id
+        val own = rss.list(reader).single { it.editable }.id
+        val source = rss.loginSource(reader, shared)
+        login.saveLoginInfo(reader, source, mapOf("account" to "reader-value"))
+        assertEquals("account", login.loginConfig(reader, shared, source).loginUi.single().name)
+        assertEquals(mapOf("account" to "reader-value"), login.loginConfig(reader, shared, source).loginInfo)
+        assertEquals("", login.loginConfig(reader, own, rss.loginSource(reader, own)).loginInfo["account"].orEmpty())
+        assertEquals("", login.loginConfig(publisher, shared, rss.loginSource(publisher, shared)).loginInfo["account"].orEmpty())
     }
 }

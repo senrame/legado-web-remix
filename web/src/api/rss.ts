@@ -8,6 +8,7 @@ export interface RssSource {
   single: boolean
   shared: boolean
   editable: boolean
+  hasLogin: boolean
 }
 
 export interface RssArticle {

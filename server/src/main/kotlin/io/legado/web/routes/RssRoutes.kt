@@ -17,13 +17,15 @@ import io.legado.web.service.RssEdit
 import io.legado.web.service.RssService
 import io.legado.web.service.RssUpdate
 import io.legado.web.service.SourceService
+import io.legado.web.service.SourceConfigService
 import io.legado.web.service.TtsService
 
 private data class RssPageRequest(val category: Int = 0, val next: String? = null, val access: String? = null, val page: Int = 1)
 private data class RssArticleRequest(val url: String = "", val access: String? = null)
 
-fun Route.rssRoutes(service: RssService, sources: SourceService, tts: TtsService) = authenticate(AUTH_JWT) {
+fun Route.rssRoutes(service: RssService, sources: SourceService, tts: TtsService, login: SourceConfigService) = authenticate(AUTH_JWT) {
     route("/api/rss") {
+        sourceLoginRoutes(login, service::loginSource)
         get { call.respond(service.list(call.user)) }
         get("/favorites") { call.respond(service.favorites(call.user)) }
         get("/export") { call.respond(service.export(call.user)) }

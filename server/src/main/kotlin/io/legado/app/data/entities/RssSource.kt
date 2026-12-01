@@ -24,6 +24,10 @@ data class RssSource(
     override var enabledCookieJar: Boolean? = true,
     override var jsLib: String? = null,
 ) : BaseSource {
+    @Transient
+    internal var runtimeId: Long? = null
+
     override fun getTag(): String = sourceName
-    override fun getKey(): String = "rss:$sourceUrl"
+    override fun getSiteUrl(): String = sourceUrl
+    override fun getKey(): String = runtimeId?.let { "rss:$it:$sourceUrl" } ?: "rss:$sourceUrl"
 }

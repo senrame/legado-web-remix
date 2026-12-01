@@ -9,6 +9,7 @@ import { safeHref } from '@/utils/safeUrl'
 import { splitSourceGroups } from '@/utils/sourceGroups'
 import { t } from '@/i18n'
 import ResponsiveDialog from '@/components/ResponsiveDialog.vue'
+import SourceConfigModal from '@/components/SourceConfigModal.vue'
 
 const auth = useAuthStore()
 const message = useMessage()
@@ -32,6 +33,8 @@ const input = ref('')
 const importLink = ref('')
 const feedName = ref('')
 const feedUrl = ref('')
+const loginId = ref<number | null>(null)
+const loginShow = ref(false)
 let requestId = 0
 
 const selected = computed(() => sources.value.find((item) => item.id === source.value))
@@ -189,6 +192,11 @@ function remove(id: number) {
   })
 }
 
+function openLogin(id: number) {
+  loginId.value = id
+  loginShow.value = true
+}
+
 function setEnabled(item: RssSource) {
   return manageAction(async () => {
     const { config, shared } = await rssApi.edit(item.id)
@@ -297,6 +305,7 @@ function frameLoaded(event: Event) {
       <n-select :value="source" :options="sourceOptions" filterable :placeholder="t('选择订阅源')" @update:value="selectSource" />
       <n-button :type="favorites ? 'primary' : 'default'" @click="showFavorites">{{ t('收藏') }}</n-button>
       <n-button @click="manage = true">{{ t('管理订阅源') }}</n-button>
+      <n-button v-if="selected?.hasLogin" @click="openLogin(selected.id)">{{ t('订阅源登录') }}</n-button>
     </div>
     <n-select v-if="categoryOptions.length > 1 && !reading" :value="category" :options="categoryOptions" :placeholder="t('分类')" @update:value="loadCategory" />
     <div v-if="reading" class="rss-actions">
@@ -360,6 +369,8 @@ function frameLoaded(event: Event) {
         </div>
       </div>
     </responsive-dialog>
+    <source-config-modal v-if="loginId !== null" v-model:show="loginShow" :source-id="loginId" rss
+      @update:show="(show) => { if (!show && source === loginId) loadCategory(category) }" />
   </section>
 </template>
 

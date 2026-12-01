@@ -37,7 +37,7 @@ internal fun rssKey(value: String): String =
     MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
 
 data class RssSummary(val id: Long, val name: String, val group: String?, val enabled: Boolean,
-    val single: Boolean, val shared: Boolean, val editable: Boolean)
+    val single: Boolean, val shared: Boolean, val editable: Boolean, val hasLogin: Boolean)
 data class RssCategory(val name: String, val url: String)
 data class RssPage(val articles: List<RssArticle>, val next: String?, val nextAccess: String?, val nextPage: Int?)
 data class RssImportLink(val label: String, val url: String)
@@ -59,14 +59,19 @@ class RssService(private val sources: SourceService, secret: String) {
         }.firstOrNull() ?: throw NotFoundException("订阅源不存在")
 
     private suspend fun active(user: UserPrincipal, id: Long): RssSource = dbQuery {
-        find(user, id).config().source().takeIf { it.enabled } ?: throw NotFoundException("订阅源不存在")
+        find(user, id).config().source().takeIf { it.enabled }?.also { it.runtimeId = id }
+            ?: throw NotFoundException("订阅源不存在")
+    }
+
+    internal suspend fun loginSource(user: UserPrincipal, id: Long): RssSource = active(user, id).also {
+        if (!it.hasLogin()) throw NotFoundException("订阅源没有设置登录界面")
     }
 
     suspend fun list(user: UserPrincipal): List<RssSummary> = dbQuery {
         RssSources.selectAll().where { visible(user) }.map { row ->
             val source = row.config().source()
             source.customOrder to RssSummary(row[RssSources.id].value, source.sourceName, source.sourceGroup,
-                source.enabled, source.singleUrl, row[RssSources.public], row[RssSources.ownerId] == user.id)
+                source.enabled, source.singleUrl, row[RssSources.public], row[RssSources.ownerId] == user.id, source.hasLogin())
         }.sortedWith(compareBy({ it.first }, { it.second.id })).map { it.second }
     }
 
@@ -188,8 +193,7 @@ class RssService(private val sources: SourceService, secret: String) {
         val result = runEngine(user.id, 30_000) {
             val start = categoryList(source).getOrNull(category)?.url ?: throw BadRequestException("订阅分类不存在")
             val url = next?.let { checkedUrl(user, id, "page:$category:$page", it, access) } ?: start
-            val res = AnalyzeUrl(url, page = page, baseUrl = source.sourceUrl, source = source,
-                coroutineContext = coroutineContext, hasLoginHeader = false).getStrResponseAwait()
+            val res = requestUrl(source, url, page).getStrResponseAwait()
             if (!res.isSuccessful()) throw BadRequestException("下载失败: HTTP ${res.code()}")
             val body = res.body.orEmpty()
             val (articles, nextUrl) = if (source.ruleArticles.isNullOrBlank()) parseStandardRss(body, res.url) to null
@@ -220,7 +224,7 @@ class RssService(private val sources: SourceService, secret: String) {
         val content = source.ruleContent?.takeIf(String::isNotBlank) ?: return RssDocument(null, target)
         checkedUrl(user, id, "article", target, access)
         return runEngine(user.id, 30_000) {
-            val res = AnalyzeUrl(target, source = source, coroutineContext = coroutineContext, hasLoginHeader = false).getStrResponseAwait()
+            val res = requestUrl(source, target).getStrResponseAwait()
             if (!res.isSuccessful()) throw BadRequestException("下载失败: HTTP ${res.code()}")
             val rule = AnalyzeRule(source = source).setCoroutineContext(coroutineContext).setContent(res.body, res.url)
             rule.setRedirectUrl(res.url)
@@ -284,6 +288,19 @@ class RssService(private val sources: SourceService, secret: String) {
     private fun plainUrl(url: String): String = url.trim().toHttpUrlOrNull()?.toString()
         ?.takeUnless { io.legado.web.security.ScriptUrls.hasScript(url) || url.contains(",{") }
         ?: throw BadRequestException("链接无效")
+
+    private suspend fun requestUrl(source: RssSource, rule: String, page: Int? = null): AnalyzeUrl =
+        AnalyzeUrl(rule, page = page, baseUrl = source.sourceUrl, source = source,
+            coroutineContext = coroutineContext, hasLoginHeader = false).apply {
+            // OkHttp clears Authorization on a cross-origin redirect. Other login headers
+            // stay in the source context for rules that explicitly need them.
+            if ('{' in rule || io.legado.web.security.ScriptUrls.hasScript(rule)) return@apply
+            val origin = source.sourceUrl.toHttpUrlOrNull() ?: return@apply
+            val target = url.toHttpUrlOrNull() ?: return@apply
+            if (origin.scheme != target.scheme || origin.host != target.host || origin.port != target.port) return@apply
+            val auth = source.getLoginHeaderMap()?.entries?.firstOrNull { it.key.equals("Authorization", true) } ?: return@apply
+            if (headerMap.keys.none { it.equals("Authorization", true) }) headerMap["Authorization"] = auth.value
+        }
 
     private fun sign(user: UserPrincipal, id: Long, scope: String, url: String): String {
         val mac = Mac.getInstance("HmacSHA256").apply { init(signingKey) }

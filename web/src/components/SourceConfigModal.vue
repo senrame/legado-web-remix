@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import {
   NAlert, NButton, NEmpty, NInput, NModal, NSelect, NSpace, NSpin, NSwitch, NTabs, NTabPane, useMessage,
 } from 'naive-ui'
-import { sourceApi } from '@/api'
+import { sourceApi, sourceLoginApi } from '@/api'
 import type { LoginConfig, LoginV2Render, RowUi } from '@/api/types'
 import { useScriptEffects } from '@/utils/effects'
 import CookieHelp from '@/components/CookieHelp.vue'
@@ -11,7 +11,9 @@ import { flexItemStyle } from '@/utils/flex'
 import { safeHref } from '@/utils/safeUrl'
 import { t } from '@/i18n'
 
-const props = defineProps<{ show: boolean; sourceId: number | null }>()
+const props = defineProps<{ show: boolean; sourceId: number | null; rss?: boolean }>()
+const rssLogin = sourceLoginApi('/api/rss')
+const api = computed(() => props.rss ? rssLogin : sourceApi)
 const emit = defineEmits<{ (e: 'update:show', v: boolean): void }>()
 const message = useMessage()
 const effects = useScriptEffects()
@@ -43,7 +45,7 @@ async function load() {
   effects.openLinks.value = []
   resetForm()
   try {
-    const c = await sourceApi.loginConfig(props.sourceId)
+    const c = await api.value.loginConfig(props.sourceId)
     config.value = c
     variable.value = c.variable
     cookieInfo.value = null
@@ -61,7 +63,7 @@ async function load() {
   }
 }
 
-watch(() => [props.show, props.sourceId], () => props.show && load())
+watch(() => [props.show, props.sourceId], () => props.show && load(), { immediate: true })
 
 onBeforeUnmount(() => timer && clearInterval(timer))
 
@@ -120,7 +122,7 @@ async function doLogin() {
   if (!props.sourceId) return
   saving.value = true
   try {
-    const r = await sourceApi.login(props.sourceId, v1Data())
+    const r = await api.value.login(props.sourceId, v1Data())
     await applyV1(r)
     r.ok ? message.success(r.message || t('已保存')) : message.error(r.message || t('登录失败'))
   } catch (e: any) {
@@ -134,7 +136,7 @@ async function runV1Action(row: RowUi, isLongClick = false) {
   if (!props.sourceId || !row.action) return
   running.value = row.name
   try {
-    const r = await sourceApi.action(props.sourceId, row.action, v1Data(), isLongClick)
+    const r = await api.value.action(props.sourceId, row.action, v1Data(), isLongClick)
     await applyV1(r)
     // 与 App 相同：按钮函数的返回值不使用（提示由 java.toast 给出，打开网页用 java.openUrl / startBrowser）
     if (!r.ok) return message.error(r.message || t('执行失败'))
@@ -165,7 +167,7 @@ function onRelease(row: RowUi) {
 
 async function renderV2(state: string | null) {
   if (!props.sourceId) return
-  const r = await sourceApi.loginV2Render(props.sourceId, state)
+  const r = await api.value.loginV2Render(props.sourceId, state)
   applyV2Render(r)
 }
 
@@ -193,7 +195,7 @@ async function dispatchV2(row: RowUi) {
   running.value = row.action
   v2Errors.value = {}
   try {
-    const r = await sourceApi.loginV2Action(props.sourceId, row.action, v2.value?.state ?? null, v2Form())
+    const r = await api.value.loginV2Action(props.sourceId, row.action, v2.value?.state ?? null, v2Form())
     await effects.apply(r.effects)
     if (!r.ok) return message.error(r.message || t('执行失败'))
     v2Errors.value = r.errors || {}
@@ -257,8 +259,10 @@ watch(form, () => {
   if (fillingForm || loading.value || config.value?.mode !== 'v1' || !props.sourceId) return
   if (saveTimer) clearTimeout(saveTimer)
   const id = props.sourceId
+  const data = v1Data()
+  const targetApi = api.value
   saveTimer = setTimeout(() => {
-    sourceApi.saveLoginInfo(id, v1Data()).catch((e: any) => message.error(e.message))
+    targetApi.saveLoginInfo(id, data).catch((e: unknown) => message.error(e instanceof Error ? e.message : t('执行失败')))
   }, 600)
 })
 
@@ -272,7 +276,7 @@ const cookieSaving = ref(false)
 async function loadCookie() {
   if (props.sourceId == null) return
   try {
-    cookieInfo.value = await sourceApi.getCookie(props.sourceId, cookieUrl.value || undefined)
+    cookieInfo.value = await api.value.getCookie(props.sourceId, cookieUrl.value || undefined)
     if (!cookieUrl.value) cookieUrl.value = cookieInfo.value.url
   } catch (e: any) {
     message.error(e.message)
@@ -288,7 +292,7 @@ async function webLogin() {
   webLogging.value = true
   try {
     const before = cookieInfo.value?.cookie || ''
-    const r = await sourceApi.webLogin(props.sourceId)
+    const r = await api.value.webLogin(props.sourceId)
     await effects.apply(r)
     if (!r.ok && r.message) message.error(r.message)
     await loadCookie()
@@ -310,7 +314,7 @@ async function saveCookie() {
   if (!cookieText.value.trim()) return message.warning(t('请先粘贴 Cookie'))
   cookieSaving.value = true
   try {
-    cookieInfo.value = await sourceApi.setCookie(props.sourceId, cookieText.value, cookieUrl.value || undefined)
+    cookieInfo.value = await api.value.setCookie(props.sourceId, cookieText.value, cookieUrl.value || undefined)
     cookieText.value = ''
     message.success(t('已保存到 {0}', [cookieInfo.value.domain]))
   } catch (e: any) {
@@ -322,7 +326,7 @@ async function saveCookie() {
 
 async function saveVariable() {
   if (!props.sourceId) return
-  await sourceApi.setVariable(props.sourceId, variable.value)
+  await api.value.setVariable(props.sourceId, variable.value)
   message.success(t('变量已保存'))
 }
 
@@ -332,7 +336,7 @@ async function saveVariable() {
   <n-modal
     :show="show"
     preset="card"
-    :title="config ? t('书源设置 · {0}', [config.sourceName]) : t('书源设置')"
+    :title="rss ? t('订阅源登录') : config ? t('书源设置 · {0}', [config.sourceName]) : t('书源设置')"
     style="max-width: 600px"
     @update:show="(v: boolean) => emit('update:show', v)"
   >

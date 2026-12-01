@@ -161,52 +161,7 @@ fun Route.sourceRoutes(
             }
 
             // ---- 书源登录 / 配置（按用户保存） ----
-            get("/{id}/login") {
-                call.respond(configService.loginConfig(call.user, call.longParam("id")))
-            }
-            post("/{id}/login") {
-                val body = call.receive<LoginRequestBody>()
-                call.respondLong { configService.login(call.user, call.longParam("id"), body.info) }
-            }
-            // 登录地址是网址：在远程浏览器中打开登录页，等用户操作完成
-            post("/{id}/web-login") {
-                call.respondLong { configService.webLogin(call.user, call.longParam("id")) }
-            }
-            // 只保存登录界面中填写的内容（不执行 login 函数）
-            post("/{id}/login-info") {
-                val body = call.receive<LoginRequestBody>()
-                configService.saveLoginInfo(call.user, call.longParam("id"), body.info)
-                call.respond(OkResponse())
-            }
-            post("/{id}/action") {
-                val body = call.receive<ActionRequestBody>()
-                call.respondLong { configService.runAction(call.user, call.longParam("id"), body.action, body.info, body.isLongClick) }
-            }
-            // 登录界面 v2（{"version":2}）
-            post("/{id}/login/v2/render") {
-                val body = call.receive<LoginV2RenderBody>()
-                call.respondLong { configService.loginV2Render(call.user, call.longParam("id"), body.state) }
-            }
-            post("/{id}/login/v2/action") {
-                val body = call.receive<LoginV2ActionBody>()
-                call.respondLong { configService.loginV2Action(call.user, call.longParam("id"), body.action, body.state, body.form) }
-            }
-            delete("/{id}/login") {
-                configService.logout(call.user, call.longParam("id"))
-                call.respond(OkResponse())
-            }
-            /** 手动设置书源网站的 Cookie（网页版无法读取浏览器里的 Cookie） */
-            get("/{id}/cookie") {
-                call.respond(configService.getCookie(call.user, call.longParam("id"), call.request.queryParameters["url"]))
-            }
-            post("/{id}/cookie") {
-                val body = call.receive<CookieBody>()
-                call.respond(configService.setCookie(call.user, call.longParam("id"), body.url, body.cookie))
-            }
-            put("/{id}/variable") {
-                configService.setVariable(call.user, call.longParam("id"), call.receive<VariableBody>().variable)
-                call.respond(OkResponse())
-            }
+            sourceLoginRoutes(configService) { user, id -> sourceService.get(user, id).source }
 
             // ---- 发现 ----
             get("/{id}/explore") {

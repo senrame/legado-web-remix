@@ -207,28 +207,7 @@ export const sourceApi = {
     if (scope) params.set('scope', scope)
     return `/api/sources/export${params.size ? `?${params}` : ''}`
   },
-  loginConfig: (id: number) => http.get<LoginConfig>(`/api/sources/${id}/login`),
-  login: (id: number, info: Record<string, string>) =>
-    sourceMutated(http.post<ActionResult>(`/api/sources/${id}/login`, { info })),
-  /** 登录地址是网址：在远程浏览器中打开登录页，等用户操作完成后返回 */
-  webLogin: (id: number) => sourceMutated(http.post<ActionResult>(`/api/sources/${id}/web-login`, {})),
-  /** 只保存登录界面中填写的内容 */
-  saveLoginInfo: (id: number, info: Record<string, string>) =>
-    sourceMutated(http.post(`/api/sources/${id}/login-info`, { info })),
-  action: (id: number, action: string, info: Record<string, string>, isLongClick = false) =>
-    sourceMutated(http.post<ActionResult>(`/api/sources/${id}/action`, { action, info, isLongClick })),
-  loginV2Render: (id: number, state?: string | null) =>
-    http.post<LoginV2Render>(`/api/sources/${id}/login/v2/render`, { state }),
-  loginV2Action: (id: number, action: string, state: string | null, form: Record<string, string>) =>
-    sourceMutated(http.post<LoginV2ActionResult>(`/api/sources/${id}/login/v2/action`, { action, state, form })),
-  logout: (id: number) => sourceMutated(http.del(`/api/sources/${id}/login`)),
-  setVariable: (id: number, variable: string) =>
-    sourceMutated(http.put(`/api/sources/${id}/variable`, { variable })),
-  /** 手动设置 / 查看书源网站的 Cookie（url 为空时用登录地址或书源地址） */
-  getCookie: (id: number, url?: string) =>
-    http.get<{ url: string; domain: string; cookie: string }>(`/api/sources/${id}/cookie${url ? `?url=${encodeURIComponent(url)}` : ''}`),
-  setCookie: (id: number, cookie: string, url?: string) =>
-    sourceMutated(http.post<{ url: string; domain: string; cookie: string }>(`/api/sources/${id}/cookie`, { cookie, url })),
+  ...sourceLoginApi('/api/sources', sourceMutated),
   exploreKinds: (id: number, refresh = false) =>
     http.get<{ kinds: ExploreKind[]; infoMap: Record<string, string> }>(`/api/sources/${id}/explore${refresh ? "?refresh=true" : ""}`),
   exploreAction: (id: number, body: { title: string; value?: string | null; action?: string | null }) =>
@@ -240,6 +219,33 @@ export const sourceApi = {
     onLog: (item: { state: number; msg: string }) => void,
     signal?: AbortSignal,
   ) => streamNdjson('POST', '/api/sources/debug', body, onLog, signal),
+}
+
+export function sourceLoginApi(base: string, changed = <T>(request: Promise<T>) => request) {
+  return {
+  loginConfig: (id: number) => http.get<LoginConfig>(`${base}/${id}/login`),
+  login: (id: number, info: Record<string, string>) =>
+    changed(http.post<ActionResult>(`${base}/${id}/login`, { info })),
+  /** 登录地址是网址：在远程浏览器中打开登录页，等用户操作完成后返回 */
+  webLogin: (id: number) => changed(http.post<ActionResult>(`${base}/${id}/web-login`, {})),
+  /** 只保存登录界面中填写的内容 */
+  saveLoginInfo: (id: number, info: Record<string, string>) =>
+    changed(http.post(`${base}/${id}/login-info`, { info })),
+  action: (id: number, action: string, info: Record<string, string>, isLongClick = false) =>
+    changed(http.post<ActionResult>(`${base}/${id}/action`, { action, info, isLongClick })),
+  loginV2Render: (id: number, state?: string | null) =>
+    http.post<LoginV2Render>(`${base}/${id}/login/v2/render`, { state }),
+  loginV2Action: (id: number, action: string, state: string | null, form: Record<string, string>) =>
+    changed(http.post<LoginV2ActionResult>(`${base}/${id}/login/v2/action`, { action, state, form })),
+  logout: (id: number) => changed(http.del(`${base}/${id}/login`)),
+  setVariable: (id: number, variable: string) =>
+    changed(http.put(`${base}/${id}/variable`, { variable })),
+  /** 手动设置 / 查看书源网站的 Cookie（url 为空时用登录地址或书源地址） */
+  getCookie: (id: number, url?: string) =>
+    http.get<{ url: string; domain: string; cookie: string }>(`${base}/${id}/cookie${url ? `?url=${encodeURIComponent(url)}` : ''}`),
+  setCookie: (id: number, cookie: string, url?: string) =>
+    changed(http.post<{ url: string; domain: string; cookie: string }>(`${base}/${id}/cookie`, { cookie, url })),
+  }
 }
 
 export const subscriptionApi = {

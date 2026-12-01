@@ -313,7 +313,7 @@ fun Application.module() {
         readingStatsRoutes(readingStatsService)
             ruleRoutes(dictRuleService, txtTocRuleService, sourceService, replaceService)
         ruleSubscriptionRoutes(ruleSubscriptions)
-        rssRoutes(rssService, sourceService, ttsService)
+        rssRoutes(rssService, sourceService, ttsService, configService)
         browserRoutes(browserBridge, progressEvents)
         siteAccountRoutes(siteAccountService)
         route("/openapi/{...}") {
