@@ -44,10 +44,11 @@ object LongCalls {
 
     private val jobs = ConcurrentHashMap<String, Job>()
 
-    suspend fun respond(call: ApplicationCall, block: suspend () -> Any) {
+    suspend fun respond(call: ApplicationCall, onComplete: (() -> Unit)?, block: suspend () -> Any) {
         val userId = call.user.id
         val tab = currentCoroutineContext()[ClientTab] ?: EmptyCoroutineContext
         val deferred = scope.async(tab) { block() }
+        if (onComplete != null) deferred.invokeOnCompletion { onComplete() }
         val done = try {
             withTimeoutOrNull(FIRST_WAIT_MS) { deferred.join() } != null
         } catch (e: CancellationException) {
@@ -89,7 +90,8 @@ object LongCalls {
 }
 
 /** 见 [LongCalls] */
-suspend fun ApplicationCall.respondLong(block: suspend () -> Any) = LongCalls.respond(this, block)
+suspend fun ApplicationCall.respondLong(onComplete: (() -> Unit)? = null, block: suspend () -> Any) =
+    LongCalls.respond(this, onComplete, block)
 
 fun Route.longCallRoutes() {
     authenticate(AUTH_JWT) {

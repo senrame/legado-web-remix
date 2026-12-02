@@ -11,9 +11,11 @@ import io.legado.web.db.UserPrefs
 import io.legado.web.db.dbQuery
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.selectAll
@@ -21,6 +23,7 @@ import org.jetbrains.exposed.v1.jdbc.upsert
 import org.jetbrains.exposed.v1.jdbc.update
 import org.slf4j.LoggerFactory
 import java.security.MessageDigest
+import java.nio.file.Path
 import java.security.SecureRandom
 import java.time.LocalDate
 import java.util.Base64
@@ -97,7 +100,6 @@ class WebDavService(
     companion object {
         const val DEFAULT_URL = "https://dav.jianguoyun.com/dav/"
         private const val KEY = "_webdav"
-        private const val MAX_BACKUP = 100L * 1024 * 1024
         private const val DAY = 24L * 3600 * 1000
         private const val MAX_PROGRESS = 64L * 1024
         private const val PROGRESS_DIR = "bookProgress/"
@@ -228,19 +230,21 @@ class WebDavService(
             .sortedWith(compareByDescending<WebDavFile> { it.lastModified }.thenByDescending { it.name })
     }
 
-    private suspend fun downloadBackup(user: UserPrincipal, name: String): ByteArray {
+    private suspend fun downloadBackup(user: UserPrincipal, name: String, archive: Path) {
         if (!name.startsWith("backup") || name.contains('/') || name.contains('\\') || name.contains("..")) {
             throw BadRequestException("备份文件名无效")
         }
         val (client, root) = connect(user, requireConfig(user))
-        val bytes = client.download(root + java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20"), MAX_BACKUP)
-        return bytes
+        client.download(root + java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20"), archive, BackupService.MAX_ARCHIVE_SIZE)
     }
 
-    suspend fun preview(user: UserPrincipal, name: String) = backupService.preview(downloadBackup(user, name))
+    suspend fun preview(user: UserPrincipal, name: String) = withBackupArchive { archive ->
+        downloadBackup(user, name, archive)
+        withContext(Dispatchers.IO) { backupService.preview(archive) }
+    }
 
     suspend fun restore(user: UserPrincipal, name: String, parts: BackupService.Parts): BackupService.ImportSummary =
-        backupService.import(user, parts) { downloadBackup(user, name) }
+        backupService.importArchive(user, parts) { archive -> downloadBackup(user, name, archive) }
 
     // ---------------- 阅读进度同步（bookProgress/{书名}_{作者}.json，与 App 互通） ----------------
 

@@ -31,6 +31,9 @@ import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -135,6 +138,7 @@ class BackupService(
     )
 
     companion object {
+        internal const val MAX_ARCHIVE_SIZE = 100L * 1024 * 1024
         private const val MAX_ENTRY_SIZE = 64L * 1024 * 1024
         private const val MAX_POS = 10000
         private val subscriptionKinds = SubscriptionKind.entries.map { it.stored }.toSet()
@@ -377,13 +381,27 @@ class BackupService(
     suspend fun import(user: UserPrincipal, zipBytes: ByteArray, parts: Parts): ImportSummary = import(user, parts) { zipBytes }
 
     internal suspend fun import(user: UserPrincipal, parts: Parts, load: suspend () -> ByteArray): ImportSummary =
-        rssService.importQueue.run(user.id) { importNow(user, load(), parts) }
+        rssService.importQueue.run(user.id) {
+            val bytes = load()
+            importNow(user, parts) { ByteArrayInputStream(bytes) }
+        }
 
-    private suspend fun importNow(user: UserPrincipal, zipBytes: ByteArray, parts: Parts): ImportSummary {
+    internal suspend fun import(user: UserPrincipal, archive: Path, parts: Parts): ImportSummary =
+        rssService.importQueue.run(user.id) { importNow(user, parts) { Files.newInputStream(archive) } }
+
+    internal suspend fun importArchive(user: UserPrincipal, parts: Parts, download: suspend (Path) -> Unit): ImportSummary =
+        rssService.importQueue.run(user.id) {
+            withBackupArchive { archive ->
+                download(archive)
+                importNow(user, parts) { Files.newInputStream(archive) }
+            }
+        }
+
+    private suspend fun importNow(user: UserPrincipal, parts: Parts, openArchive: () -> InputStream): ImportSummary {
         var stage = "backup.zip"
         return try {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                val files = try { readZip(zipBytes) } catch (e: Exception) {
+                val files = try { readZip(openArchive) } catch (e: Exception) {
                     logger.warn("Restore validation failed: category=archive, stage=backup.zip")
                     return@withContext ImportSummary(failures = listOf(RestoreFailure("backup.zip", "备份压缩包无效")), committed = false)
                 }
@@ -558,18 +576,18 @@ class BackupService(
     data class IntegrationSub(val kind: String, val name: String, val url: String, val autoUpdate: Boolean)
     data class Integrations(val engines: List<TtsService.BackupEngine>, val models: List<io.legado.web.service.ai.AiModelInput>, val subscriptions: List<IntegrationSub>)
     data class Preview(val books: List<PreviewItem>, val sources: List<PreviewItem>)
-    fun preview(bytes: ByteArray): Preview {
-        val files = readZip(bytes)
+    internal fun preview(archive: Path): Preview {
+        val files = readZip { Files.newInputStream(archive) }
         return Preview(
             files["bookshelf.json"]?.let { GSON.fromJsonArray<Book>(it).getOrThrow().map { b -> PreviewItem(b.bookUrl, b.name) } }.orEmpty(),
             files["bookSource.json"]?.let { GSON.fromJsonArray<BookSource>(it).getOrThrow().map { s -> PreviewItem(s.bookSourceUrl, s.bookSourceName) } }.orEmpty(),
         )
     }
 
-    private fun readZip(bytes: ByteArray): Map<String, String> {
+    private fun readZip(openArchive: () -> InputStream): Map<String, String> {
         val result = mutableMapOf<String, String>()
         try {
-            ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
+            ZipInputStream(openArchive().buffered()).use { zip ->
                 while (true) {
                     val entry = zip.nextEntry ?: break
                     // App 的备份文件都在根目录；兼容被再次打包进一层文件夹的情况

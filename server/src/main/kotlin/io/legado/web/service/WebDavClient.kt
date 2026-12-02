@@ -15,6 +15,9 @@ import org.jsoup.nodes.Element
 import org.jsoup.parser.Parser
 import java.net.URI
 import java.net.URLDecoder
+import java.nio.file.Path
+import okio.buffer
+import okio.sink
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
@@ -134,8 +137,23 @@ class WebDavClient(
         exec(req) { if (!it.isSuccessful) it.fail("上传") }
     }
 
-    suspend fun download(url: String, maxSize: Long): ByteArray =
-        downloadOrNull(url, maxSize) ?: throw BadRequestException("路径不存在（下载）")
+    internal suspend fun download(url: String, destination: Path, maxSize: Long) {
+        exec(request(url).get().build()) { res ->
+            if (!res.isSuccessful) res.fail("下载")
+            if (res.body.contentLength() > maxSize) throw BadRequestException("文件过大")
+            destination.sink().buffer().use { output ->
+                val input = res.body.source()
+                var remaining = maxSize
+                while (remaining > 0) {
+                    val count = input.read(output.buffer, minOf(64 * 1024L, remaining))
+                    if (count < 0) return@use
+                    output.emitCompleteSegments()
+                    remaining -= count
+                }
+                if (!input.exhausted()) throw BadRequestException("文件过大")
+            }
+        }
+    }
 
     suspend fun downloadOrNull(url: String, maxSize: Long): ByteArray? {
         val req = request(url).get().build()
