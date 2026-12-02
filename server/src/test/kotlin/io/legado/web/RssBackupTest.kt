@@ -23,6 +23,44 @@ import kotlin.test.*
 
 class RssBackupTest {
     @Test
+    fun rejectsExpandedByteLimitEvenWhenTheOversizedEntryIsNotRestored() = runBlocking {
+        val fixture = Fixture()
+        val user = UserPrincipal(31, "reader", "user")
+        val source = """[{"sourceName":"Daily","sourceUrl":"https://example.org/feed"}]"""
+        val archive = ByteArrayOutputStream().also { output ->
+            ZipOutputStream(output).use { zip ->
+                zip.putNextEntry(ZipEntry("rssSources.json"))
+                zip.write(source.encodeToByteArray())
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("extra.bin"))
+                val chunk = ByteArray(1024 * 1024)
+                repeat(256) { zip.write(chunk) }
+                zip.closeEntry()
+            }
+        }.toByteArray()
+
+        val result = fixture.backup.import(user, archive, BackupService.Parts())
+
+        assertFalse(result.committed)
+        assertFalse(result.rolledBack)
+        assertTrue(fixture.rss.list(user).isEmpty())
+    }
+
+    @Test
+    fun rejectsArchiveWithTooManyIgnoredEntriesBeforeRestoringKnownFiles() = runBlocking {
+        val fixture = Fixture()
+        val user = UserPrincipal(31, "reader", "user")
+        val entries = (1..1024).map { "extra/$it.txt" to "" } +
+            ("rssSources.json" to """[{"sourceName":"Daily","sourceUrl":"https://example.org/feed"}]""")
+
+        val result = fixture.backup.import(user, zip(*entries.toTypedArray()), BackupService.Parts())
+
+        assertFalse(result.committed)
+        assertFalse(result.rolledBack)
+        assertTrue(fixture.rss.list(user).isEmpty())
+    }
+
+    @Test
     fun rssImportsWaitForSameUsersRestoreButNotForAnotherUsersRestore() = runBlocking {
         val fixture = Fixture()
         val owner = UserPrincipal(10, "owner", "admin")

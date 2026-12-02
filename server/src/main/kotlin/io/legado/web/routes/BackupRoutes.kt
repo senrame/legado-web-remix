@@ -35,7 +35,10 @@ data class RemoteProgressResponse(val progress: WebDavService.RemoteProgress?)
 
 /** 导入结果里的警告按界面语言翻译 */
 private fun BackupService.ImportSummary.localized(lang: Messages.Lang) =
-    copy(warnings = warnings.map { Messages.translate(it, lang) }.toMutableList())
+    copy(
+        warnings = warnings.map { Messages.translate(it, lang) }.toMutableList(),
+        failures = failures.map { it.copy(reason = Messages.translate(it.reason, lang)) },
+    )
 
 private fun Parameters.parts(password: String = "") = BackupService.Parts(
     books = this["books"] != "false",

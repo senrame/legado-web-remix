@@ -37,6 +37,8 @@ import java.nio.file.Path
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * 与阅读 App（LegadoTeam/legado）备份互通。
@@ -140,6 +142,9 @@ class BackupService(
     companion object {
         internal const val MAX_ARCHIVE_SIZE = 100L * 1024 * 1024
         private const val MAX_ENTRY_SIZE = 64L * 1024 * 1024
+        private const val MAX_EXPANDED_ARCHIVE_SIZE = 256L * 1024 * 1024
+        private const val MAX_ARCHIVE_ENTRIES = 1024
+        private const val ARCHIVE_EXCEEDS_LIMIT = "备份解压后超过大小或文件数量上限"
         private const val MAX_POS = 10000
         private val subscriptionKinds = SubscriptionKind.entries.map { it.stored }.toSet()
 
@@ -401,7 +406,13 @@ class BackupService(
         var stage = "backup.zip"
         return try {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                val files = try { readZip(openArchive) } catch (e: Exception) {
+                val files = try {
+                    readZip(openArchive = openArchive)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: BackupArchiveLimitException) {
+                    return@withContext ImportSummary(failures = listOf(RestoreFailure("backup.zip", ARCHIVE_EXCEEDS_LIMIT)), committed = false)
+                } catch (e: Exception) {
                     logger.warn("Restore validation failed: category=archive, stage=backup.zip")
                     return@withContext ImportSummary(failures = listOf(RestoreFailure("backup.zip", "备份压缩包无效")), committed = false)
                 }
@@ -576,40 +587,55 @@ class BackupService(
     data class IntegrationSub(val kind: String, val name: String, val url: String, val autoUpdate: Boolean)
     data class Integrations(val engines: List<TtsService.BackupEngine>, val models: List<io.legado.web.service.ai.AiModelInput>, val subscriptions: List<IntegrationSub>)
     data class Preview(val books: List<PreviewItem>, val sources: List<PreviewItem>)
-    internal fun preview(archive: Path): Preview {
-        val files = readZip { Files.newInputStream(archive) }
+    internal suspend fun preview(archive: Path): Preview {
+        val files = try {
+            readZip(wanted = setOf("bookshelf.json", "bookSource.json")) { Files.newInputStream(archive) }
+        } catch (e: BackupArchiveLimitException) {
+            throw BadRequestException(ARCHIVE_EXCEEDS_LIMIT)
+        }
         return Preview(
             files["bookshelf.json"]?.let { GSON.fromJsonArray<Book>(it).getOrThrow().map { b -> PreviewItem(b.bookUrl, b.name) } }.orEmpty(),
             files["bookSource.json"]?.let { GSON.fromJsonArray<BookSource>(it).getOrThrow().map { s -> PreviewItem(s.bookSourceUrl, s.bookSourceName) } }.orEmpty(),
         )
     }
 
-    private fun readZip(openArchive: () -> InputStream): Map<String, String> {
+    private class BackupArchiveLimitException : RuntimeException()
+
+    private suspend fun readZip(wanted: Set<String> = WANTED, openArchive: () -> InputStream): Map<String, String> {
         val result = mutableMapOf<String, String>()
+        val context = currentCoroutineContext()
         try {
             ZipInputStream(openArchive().buffered()).use { zip ->
+                val chunk = ByteArray(64 * 1024)
+                var entries = 0
+                var expanded = 0L
                 while (true) {
+                    context.ensureActive()
                     val entry = zip.nextEntry ?: break
+                    if (++entries > MAX_ARCHIVE_ENTRIES) throw BackupArchiveLimitException()
                     // App 的备份文件都在根目录；兼容被再次打包进一层文件夹的情况
                     val name = entry.name.substringAfterLast('/')
-                    if (entry.isDirectory || name !in WANTED || name in result) continue
-                    val buf = ByteArrayOutputStream()
-                    val chunk = ByteArray(64 * 1024)
+                    val buf = if (!entry.isDirectory && name in wanted && name !in result) ByteArrayOutputStream() else null
                     var total = 0L
                     while (true) {
-                        val n = zip.read(chunk)
+                        context.ensureActive()
+                        val remaining = MAX_EXPANDED_ARCHIVE_SIZE - expanded
+                        val n = zip.read(chunk, 0, minOf(chunk.size.toLong(), remaining + 1).toInt())
                         if (n < 0) break
                         total += n
-                        if (total > MAX_ENTRY_SIZE) throw BadRequestException("$name 过大")
-                        buf.write(chunk, 0, n)
+                        expanded += n
+                        if (expanded > MAX_EXPANDED_ARCHIVE_SIZE || (name in WANTED && !entry.isDirectory && total > MAX_ENTRY_SIZE)) {
+                            throw BackupArchiveLimitException()
+                        }
+                        buf?.write(chunk, 0, n)
                     }
-                    result[name] = buf.toString(Charsets.UTF_8)
+                    if (buf != null) result[name] = buf.toString(Charsets.UTF_8)
                 }
             }
-        } catch (e: BadRequestException) {
-            throw e
-        } catch (e: Exception) {
-            throw BadRequestException("无法读取备份文件：${e.message}")
+        } catch (_: java.io.IOException) {
+            throw BadRequestException("备份压缩包无效")
+        } catch (_: IllegalArgumentException) {
+            throw BadRequestException("备份压缩包无效")
         }
         return result
     }
