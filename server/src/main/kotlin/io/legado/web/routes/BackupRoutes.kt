@@ -19,8 +19,7 @@ import io.legado.web.auth.BadRequestException
 import io.legado.web.auth.user
 import io.legado.web.i18n.Messages
 import io.legado.web.service.BackupService
-import io.legado.web.service.createBackupArchive
-import io.legado.web.service.deleteBackupArchive
+import io.legado.web.service.BackupArchive
 import io.legado.web.service.WebDavService
 import io.ktor.server.request.receive
 import io.ktor.server.routing.delete
@@ -77,11 +76,11 @@ fun Route.backupRoutes(backupService: BackupService, webDavService: WebDavServic
             val oversized = "备份文件过大（最大 100MB）"
             if ((call.request.contentLength() ?: 0L) > max) throw BadRequestException(oversized)
             val channel = call.receiveChannel()
-            val archive = createBackupArchive()
+            val archive = BackupArchive.create()
             var submitted = false
             try {
                 withContext(Dispatchers.IO) {
-                    Files.newOutputStream(archive).use { output ->
+                    Files.newOutputStream(archive.path).use { output ->
                         val bytes = ByteArray(64 * 1024)
                         var total = 0L
                         while (true) {
@@ -95,11 +94,11 @@ fun Route.backupRoutes(backupService: BackupService, webDavService: WebDavServic
                     }
                 }
                 submitted = true
-                call.respondLong(onComplete = { deleteBackupArchive(archive) }) {
-                    backupService.import(user, archive, parts).localized(language)
+                call.respondLong(onComplete = archive::close) {
+                    backupService.import(user, archive.path, parts).localized(language)
                 }
             } finally {
-                if (!submitted) deleteBackupArchive(archive)
+                if (!submitted) archive.close()
             }
         }
 

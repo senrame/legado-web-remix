@@ -70,6 +70,7 @@
   "这不是文本文件": "This isn't a text file",
   "这不是文本文件（包含二进制内容）": "This isn't a text file (it contains binary content)",
   "备份文件过大（最大 100MB）": "Backup file too large (max 100 MB)",
+  "备份临时存储繁忙，请稍后重试": "Temporary backup storage is busy. Try again later.",
   "备份解压后超过大小或文件数量上限": "The extracted backup exceeds the size or file count limit.",
   "备份压缩包无效": "Invalid backup archive",
   "没有收到文件": "No file received",
