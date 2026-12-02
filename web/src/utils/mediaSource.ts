@@ -1,6 +1,18 @@
 import { audioApi } from '@/api'
-import { getToken } from '@/api/http'
 import { t } from '@/i18n'
+
+interface ChapterMediaOptions {
+  readonly bookId: number
+  readonly index: number
+  readonly refresh: boolean
+  readonly onFatalError: () => void
+  readonly signal: AbortSignal
+}
+
+export interface ChapterPlayback {
+  readonly release: () => void
+  readonly expiresAt: number
+}
 
 /**
  * 给 audio / video 元素加载章节的媒体（经服务器转发）。
@@ -8,42 +20,33 @@ import { t } from '@/i18n'
  */
 export async function attachChapterMedia(
   el: HTMLMediaElement,
-  bookId: number,
-  index: number,
-  refresh: boolean,
-  onFatalError: () => void,
-): Promise<() => void> {
-  const info = await audioApi.info(bookId, index, refresh)
-  const src = audioApi.src(bookId, index, refresh)
-  return attachMedia(el, src, { hls: info.hls, onFatalError })
+  { bookId, index, refresh, onFatalError, signal }: ChapterMediaOptions,
+): Promise<ChapterPlayback> {
+  const { hls, src, expiresIn } = await audioApi.playback(bookId, index, refresh, signal)
+  const expiresAt = Date.now() + expiresIn * 1000
+  const release = await attachMedia(el, src, { hls, onFatalError, signal })
+  return { release, expiresAt }
 }
 
 interface MediaOptions {
   readonly hls: boolean
   readonly onFatalError: () => void
   readonly signal?: AbortSignal
-  readonly sendAuthorization?: boolean
 }
 
 export async function attachMedia(
   el: HTMLMediaElement,
   src: string,
-  { hls: hlsStream, onFatalError, signal, sendAuthorization = true }: MediaOptions,
+  { hls: hlsStream, onFatalError, signal }: MediaOptions,
 ): Promise<() => void> {
   signal?.throwIfAborted()
   if (hlsStream && !el.canPlayType('application/vnd.apple.mpegurl')) {
     const { default: Hls } = await import('hls.js')
     signal?.throwIfAborted()
     if (!Hls.isSupported()) throw new Error(t('当前浏览器不支持播放 m3u8'))
-    const hls = new Hls({
-      xhrSetup: (xhr, url) => {
-        if (sendAuthorization && new URL(url, location.href).origin === location.origin) {
-          xhr.setRequestHeader('Authorization', `Bearer ${getToken()}`)
-        }
-      },
-    })
+    const hls = new Hls()
     hls.on(Hls.Events.ERROR, (_: unknown, data: { fatal?: boolean }) => {
-      if (data.fatal) onFatalError()
+      if (data.fatal && !signal?.aborted) onFatalError()
     })
     hls.loadSource(src)
     hls.attachMedia(el)

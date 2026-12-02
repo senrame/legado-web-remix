@@ -9,7 +9,7 @@ import {
 import { audioApi, shelfApi } from '@/api'
 import { getToken, proxyImage } from '@/api/http'
 import type { Book, Chapter } from '@/api/types'
-import { attachChapterMedia } from '@/utils/mediaSource'
+import { attachChapterMedia, type ChapterPlayback } from '@/utils/mediaSource'
 import { t } from '@/i18n'
 
 defineOptions({ name: 'VideoView' })
@@ -32,7 +32,8 @@ const muted = ref(false)
 const position = ref(0)
 const duration = ref(0)
 const video = ref<HTMLVideoElement | null>(null)
-let release: (() => void) | null = null
+let media: ChapterPlayback | undefined
+let mediaLoad: AbortController | undefined
 let retried = false
 let pendingSeek = 0
 
@@ -89,7 +90,8 @@ onBeforeUnmount(() => {
   saveProgress(true)
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('beforeunload', onBeforeUnload)
-  release?.()
+  mediaLoad?.abort()
+  media?.release()
   video.value?.pause()
 })
 
@@ -104,16 +106,22 @@ async function load(i: number, startMs = 0, refresh = false) {
   position.value = startMs / 1000
   duration.value = 0
   pendingSeek = startMs / 1000
-  release?.()
-  release = null
+  mediaLoad?.abort()
+  const controller = new AbortController()
+  mediaLoad = controller
+  media?.release()
+  media = undefined
   el.pause()
   try {
-    const r = await attachChapterMedia(el, bookId.value, eps.value[i].index, refresh, onVideoError)
-    if (cur.value !== i) return r()
-    release = r
-  } catch (e: any) {
+    const playback = await attachChapterMedia(el, {
+      bookId: bookId.value, index: eps.value[i].index, refresh, onFatalError: onVideoError, signal: controller.signal,
+    })
+    if (controller.signal.aborted) return playback.release()
+    media = playback
+  } catch (cause) {
+    if (controller.signal.aborted) return
     buffering.value = false
-    error.value = e.message
+    error.value = cause instanceof Error ? cause.message : t('执行失败')
   }
 }
 
@@ -142,9 +150,11 @@ function prefetchNext() {
 }
 
 function onVideoError() {
+  if (!media || mediaLoad?.signal.aborted) return
+  const ticketExpired = media.expiresAt <= Date.now()
   // 视频地址可能过期：重新从书源获取一次
-  if (!retried) {
-    load(cur.value, Math.round((video.value?.currentTime || position.value) * 1000), true)
+  if (ticketExpired || !retried) {
+    load(cur.value, Math.round((video.value?.currentTime || position.value) * 1000), !ticketExpired)
     return
   }
   buffering.value = false

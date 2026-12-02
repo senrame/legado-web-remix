@@ -7,9 +7,10 @@ import {
   ArrowBackOutline, ListOutline, PlayCircle, PauseCircle, PlaySkipBack, PlaySkipForward, TimerOutline, SpeedometerOutline,
 } from '@vicons/ionicons5'
 import BookCover from '@/components/BookCover.vue'
-import { audioApi, shelfApi } from '@/api'
+import { shelfApi } from '@/api'
 import { getToken, proxyImage } from '@/api/http'
 import type { Book, Chapter } from '@/api/types'
+import { attachChapterMedia, type ChapterPlayback } from '@/utils/mediaSource'
 import { t } from '@/i18n'
 
 defineOptions({ name: 'AudioView' })
@@ -31,7 +32,8 @@ const duration = ref(0)
 /** 拖动进度条时暂停界面更新 */
 const seeking = ref(false)
 const audio = ref<HTMLAudioElement | null>(null)
-let hls: any = null
+let media: ChapterPlayback | undefined
+let mediaLoad: AbortController | undefined
 /** 本集是否已经用刷新后的地址重试过 */
 let retried = false
 
@@ -83,17 +85,11 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('beforeunload', onBeforeUnload)
   if (sleepTimer) clearInterval(sleepTimer)
-  destroyHls()
+  mediaLoad?.abort()
+  media?.release()
   audio.value?.pause()
   if ('mediaSession' in navigator) navigator.mediaSession.metadata = null
 })
-
-function destroyHls() {
-  if (hls) {
-    hls.destroy()
-    hls = null
-  }
-}
 
 /** 加载第 index 集，从 startMs 开始；autoplay 为 true 时加载后自动播放 */
 async function load(index: number, startMs = 0, autoplay = true, refresh = false) {
@@ -106,33 +102,25 @@ async function load(index: number, startMs = 0, autoplay = true, refresh = false
   buffering.value = true
   position.value = startMs / 1000
   duration.value = 0
-  destroyHls()
+  mediaLoad?.abort()
+  const controller = new AbortController()
+  mediaLoad = controller
+  media?.release()
+  media = undefined
   el.pause()
   pendingSeek = startMs / 1000
   pendingPlay = autoplay
   updateMediaSession()
   try {
-    const info = await audioApi.info(bookId.value, index, refresh)
-    if (cur.value !== index) return
-    const src = audioApi.src(bookId.value, index, refresh)
-    if (info.hls && !el.canPlayType('application/vnd.apple.mpegurl')) {
-      const { default: Hls } = await import('hls.js')
-      if (!Hls.isSupported()) throw new Error(t('当前浏览器不支持播放 m3u8'))
-      hls = new Hls({
-        xhrSetup: (xhr: XMLHttpRequest) => xhr.setRequestHeader('Authorization', `Bearer ${getToken()}`),
-      })
-      hls.on(Hls.Events.ERROR, (_: any, data: any) => {
-        if (data.fatal) onAudioError()
-      })
-      hls.loadSource(src)
-      hls.attachMedia(el)
-    } else {
-      el.src = src
-      el.load()
-    }
-  } catch (e: any) {
+    const playback = await attachChapterMedia(el, {
+      bookId: bookId.value, index, refresh, onFatalError: onAudioError, signal: controller.signal,
+    })
+    if (controller.signal.aborted) return playback.release()
+    media = playback
+  } catch (cause) {
+    if (controller.signal.aborted) return
     buffering.value = false
-    error.value = e.message
+    error.value = cause instanceof Error ? cause.message : t('执行失败')
   }
 }
 
@@ -150,9 +138,11 @@ function onLoadedMetadata() {
 }
 
 function onAudioError() {
+  if (!media || mediaLoad?.signal.aborted) return
+  const ticketExpired = media.expiresAt <= Date.now()
   // 音频地址可能过期：重新从书源获取一次
-  if (!retried) {
-    load(cur.value, Math.round((audio.value?.currentTime || position.value) * 1000), playing.value || pendingPlay, true)
+  if (ticketExpired || !retried) {
+    load(cur.value, Math.round((audio.value?.currentTime || position.value) * 1000), playing.value || pendingPlay, !ticketExpired)
     return
   }
   buffering.value = false

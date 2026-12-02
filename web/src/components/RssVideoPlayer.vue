@@ -62,7 +62,7 @@ watch([episode, attempts, direct, reparse], async ([current, attempt, useDirect,
     signal.throwIfAborted()
     episodes.value = count
     const target = new URL(src, location.href)
-    const detach = await attachMedia(el, target.href, { hls, onFatalError: playbackError, signal, sendAuthorization: false })
+    const detach = await attachMedia(el, target.href, { hls, onFatalError: playbackError, signal })
     if (signal.aborted) return detach()
     release = detach
     await el.play().catch((cause: unknown) => {

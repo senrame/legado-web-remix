@@ -490,11 +490,10 @@ export interface BackupImportSummary {
 export const audioApi = {
   info: (id: number, index: number, refresh = false) =>
     http.get<{ hls: boolean }>(`/api/shelf/${id}/audio/${index}/info${refresh ? '?refresh=1' : ''}`),
-  src: (id: number, index: number, refresh = false) => {
-    const q = new URLSearchParams({ token: getToken() })
-    if (refresh) q.set('refresh', '1')
-    return `/api/shelf/${id}/audio/${index}?${q}`
-  },
+  playback: (id: number, index: number, refresh: boolean, signal: AbortSignal) =>
+    http.get<{ readonly hls: boolean; readonly src: string; readonly expiresIn: number }>(
+      `/api/shelf/${id}/audio/${index}/info?ticket=1${refresh ? '&refresh=1' : ''}`, signal,
+    ),
 }
 
 /** 在线朗读引擎（App 的 httpTTS） */
