@@ -1,10 +1,14 @@
 package io.legado.web.routes
 
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.BadContentTypeFormatException
 import io.ktor.server.auth.authenticate
+import io.ktor.server.request.contentCharset
+import io.ktor.server.request.contentLength
 import io.ktor.server.request.header
 import io.ktor.server.request.receive
-import io.ktor.server.request.receiveText
+import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
@@ -12,9 +16,13 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
+import io.ktor.utils.io.core.readText
+import io.ktor.utils.io.readBuffer
+import io.legado.web.ErrorResponse
 import io.legado.web.auth.AUTH_JWT
 import io.legado.web.auth.BadRequestException
 import io.legado.web.auth.user
+import io.legado.web.i18n.Messages
 import io.legado.web.service.RssEdit
 import io.legado.web.service.RssService
 import io.legado.web.service.RssUpdate
@@ -25,6 +33,8 @@ import io.legado.web.service.TtsService
 
 private data class RssPageRequest(val category: Int = 0, val next: String? = null, val access: String? = null, val page: Int = 1)
 private data class RssArticleRequest(val url: String = "", val access: String? = null)
+// Keep the existing 4 Mi UTF-16 code-unit limit, even for multibyte JSON encodings.
+private const val MAX_RSS_IMPORT_BYTES = 16L * 1024 * 1024
 
 fun Route.rssRoutes(service: RssService, sources: SourceService, tts: TtsService, login: SourceConfigService) = authenticate(AUTH_JWT) {
     route("/api/rss") {
@@ -34,7 +44,20 @@ fun Route.rssRoutes(service: RssService, sources: SourceService, tts: TtsService
         get("/export") { call.respond(service.export(call.user)) }
         post("/import") {
             val user = call.user
-            val text = call.receiveText()
+            val tooLarge = ErrorResponse(Messages.translate(call, "订阅源文件过大"))
+            if ((call.request.contentLength() ?: 0) > MAX_RSS_IMPORT_BYTES) {
+                return@post call.respond(HttpStatusCode.PayloadTooLarge, tooLarge)
+            }
+            val charset = try {
+                call.request.contentCharset() ?: Charsets.UTF_8
+            } catch (cause: BadContentTypeFormatException) {
+                throw io.ktor.server.plugins.BadRequestException("Illegal Content-Type format: ${call.request.headers[HttpHeaders.ContentType]}", cause)
+            }
+            val body = call.receiveChannel().readBuffer(MAX_RSS_IMPORT_BYTES + 1)
+            if (body.size > MAX_RSS_IMPORT_BYTES) {
+                return@post call.respond(HttpStatusCode.PayloadTooLarge, tooLarge)
+            }
+            val text = body.readText(charset)
             call.respondLong { CountResponse(service.import(user, text)) }
         }
         post("/import-url") {
