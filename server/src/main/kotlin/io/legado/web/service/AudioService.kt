@@ -95,8 +95,7 @@ class AudioService(private val shelfService: ShelfService) {
     }
 
     /**
-     * 打开上游音频。[segment]/[sig] 为 m3u8 改写后的分片地址；否则使用章节正文中的音频地址。
-     * 使用缓存的地址失败时（可能已过期）自动刷新一次。
+     * 旧播放器链接仍用登录令牌和分片签名，供已打开的页面和缓存客户端继续使用。
      */
     suspend fun open(
         user: UserPrincipal, bookId: Long, index: Int,
@@ -106,13 +105,25 @@ class AudioService(private val shelfService: ShelfService) {
     ): Upstream {
         if (segment != null) {
             if (sig == null || !verify(user.id, bookId, index, segment, sig)) throw BadRequestException("地址签名无效，请重新打开")
-            return fetch(user, bookId, index, segment, range, token)
         }
+        return openMedia(user, ChapterMedia(bookId, index), range, refresh, segment) { spec ->
+            "/api/shelf/$bookId/audio/$index?u=${enc(spec)}&sig=${sign(user.id, bookId, index, spec)}" +
+                (token?.let { "&token=${enc(it)}" } ?: "")
+        }
+    }
+
+    /** segment 已由调用方校验签名；章节地址失效时自动刷新一次。 */
+    internal suspend fun openMedia(
+        user: UserPrincipal, chapter: ChapterMedia, range: String?, refresh: Boolean, segment: String?,
+        segmentUrl: (String) -> String,
+    ): Upstream {
+        if (segment != null) return fetch(user, chapter, segment, range, segmentUrl)
+        val (bookId, index) = chapter
         // 同一集的请求排队发往上游：浏览器播放时会连续发出多个请求（首次加载、拖动进度的 Range 请求、出错重试），
         // 有的书源地址是后台“边请求边解密 / 转码”的接口（如大灰狼短剧），并发请求会让后台同时跑多个任务而失败
         return lockFor("${user.id}:$bookId:$index").withLock {
             val first = try {
-                Result.success(fetch(user, bookId, index, audioUrl(user, bookId, index, refresh), range, token))
+                Result.success(fetch(user, chapter, audioUrl(user, bookId, index, refresh), range, segmentUrl))
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -126,7 +137,7 @@ class AudioService(private val shelfService: ShelfService) {
                 response.close()
             }
             if (refresh) throw first.exceptionOrNull() ?: BadRequestException("音频加载失败")
-            fetch(user, bookId, index, audioUrl(user, bookId, index, true), range, token)
+            fetch(user, chapter, audioUrl(user, bookId, index, true), range, segmentUrl)
         }
     }
 
@@ -136,15 +147,15 @@ class AudioService(private val shelfService: ShelfService) {
         return locks.computeIfAbsent(key) { Mutex() }
     }
 
-    private suspend fun fetch(user: UserPrincipal, bookId: Long, index: Int, target: String, range: String?, token: String?): Upstream {
-        val (source, book, chapter) = shelfService.chapterContext(user, bookId, index)
+    private suspend fun fetch(user: UserPrincipal, media: ChapterMedia, target: String, range: String?, segmentUrl: (String) -> String): Upstream {
+        val (source, book, chapter) = shelfService.chapterContext(user, media.bookId, media.index)
         // 加载音频时不应弹出书源网页
         val ctx = EngineContext(user.id).apply { suppressUi = true }
         return runEngine(user.id, 60_000, ctx = ctx) {
             if (isInlinePlaylist(target)) {
                 val base = chapter.getAbsoluteURL().substringBefore(",{").toHttpUrlOrNull() ?: book.bookUrl.toHttpUrlOrNull()
                 return@runEngine Upstream.Playlist(proxiedPlaylist(
-                    decodeInlinePlaylist(target), base, emptyMap(), user.id, bookId, index, token,
+                    decodeInlinePlaylist(target), base, emptyMap(), segmentUrl,
                 ))
             }
             val analyzeUrl = AnalyzeUrl(
@@ -172,7 +183,7 @@ class AudioService(private val shelfService: ShelfService) {
                 }
             }
             val headers = analyzeUrl.headerMap.filterKeys { !it.equals("Cookie", true) && !it.equals("Range", true) }
-            Upstream.Playlist(proxiedPlaylist(text, finalUrl, headers, user.id, bookId, index, token))
+            Upstream.Playlist(proxiedPlaylist(text, finalUrl, headers, segmentUrl))
         }
     }
 
@@ -180,7 +191,7 @@ class AudioService(private val shelfService: ShelfService) {
 
     private fun proxiedPlaylist(
         text: String, base: okhttp3.HttpUrl?, headers: Map<String, String>,
-        userId: Long, bookId: Long, index: Int, token: String?,
+        segmentUrl: (String) -> String,
     ): String {
         fun proxy(raw: String): String {
             val target = raw.trim()
@@ -190,7 +201,7 @@ class AudioService(private val shelfService: ShelfService) {
                 throw BadRequestException("播放列表包含不支持的地址")
             }
             val spec = if (headers.isEmpty()) abs.toString() else "$abs," + compactGson.toJson(mapOf("headers" to headers))
-            return "/api/shelf/$bookId/audio/$index?u=${enc(spec)}&sig=${sign(userId, bookId, index, spec)}" + (token?.let { "&token=${enc(it)}" } ?: "")
+            return segmentUrl(spec)
         }
         return rewriteHlsPlaylist(text, ::proxy)
     }

@@ -309,7 +309,7 @@ fun Application.module() {
         openApiRoutes(apiKeyService, shelfService, readingStatsService, progressEvents)
         opdsRoutes(apiKeyService, shelfService, localBookService)
         backupRoutes(backupService, webDavService)
-        mediaRoutes(audioService, ttsService, io.legado.web.service.FontService(appSettings.dataDir))
+        mediaRoutes(audioService, ttsService, io.legado.web.service.FontService(appSettings.dataDir), userService)
         continuousTtsRoutes(continuousSpeech)
         pwaIconRoutes(PwaIconService(appSettings.dataDir))
         bookmarkRoutes(bookmarkService)
