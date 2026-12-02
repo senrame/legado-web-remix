@@ -2,7 +2,6 @@
 import { computed, ref, watch } from 'vue'
 import { NButton, NCheckbox, NSelect } from 'naive-ui'
 import { rssApi } from '@/api/rss'
-import { getToken } from '@/api/http'
 import { t } from '@/i18n'
 import { attachMedia } from '@/utils/mediaSource'
 
@@ -63,10 +62,7 @@ watch([episode, attempts, direct, reparse], async ([current, attempt, useDirect,
     signal.throwIfAborted()
     episodes.value = count
     const target = new URL(src, location.href)
-    if (!useDirect && target.origin === location.origin && (!hls || el.canPlayType('application/vnd.apple.mpegurl'))) {
-      target.searchParams.set('token', getToken())
-    }
-    const detach = await attachMedia(el, target.href, { hls, onFatalError: playbackError, signal, direct: useDirect })
+    const detach = await attachMedia(el, target.href, { hls, onFatalError: playbackError, signal, sendAuthorization: false })
     if (signal.aborted) return detach()
     release = detach
     await el.play().catch((cause: unknown) => {

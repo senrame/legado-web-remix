@@ -4,6 +4,8 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.BadContentTypeFormatException
 import io.ktor.server.auth.authenticate
+import io.ktor.server.auth.jwt.JWTPrincipal
+import io.ktor.server.auth.principal
 import io.ktor.server.request.contentCharset
 import io.ktor.server.request.contentLength
 import io.ktor.server.request.header
@@ -21,15 +23,20 @@ import io.ktor.utils.io.readBuffer
 import io.legado.web.ErrorResponse
 import io.legado.web.auth.AUTH_JWT
 import io.legado.web.auth.BadRequestException
+import io.legado.web.auth.ForbiddenException
+import io.legado.web.auth.UnauthorizedException
 import io.legado.web.auth.user
 import io.legado.web.i18n.Messages
 import io.legado.web.service.RssEdit
+import io.legado.web.service.RssMediaSession
+import io.legado.web.service.RssMediaTicket
 import io.legado.web.service.RssService
 import io.legado.web.service.RssUpdate
 import io.legado.web.service.RssVideoSelection
 import io.legado.web.service.SourceService
 import io.legado.web.service.SourceConfigService
 import io.legado.web.service.TtsService
+import io.legado.web.service.UserService
 
 private data class RssPageRequest(val category: Int = 0, val next: String? = null, val access: String? = null, val page: Int = 1)
 private data class RssArticleRequest(val url: String = "", val access: String? = null)
@@ -90,7 +97,13 @@ fun Route.rssRoutes(service: RssService, sources: SourceService, tts: TtsService
             call.respond(service.article(call.user, call.longParam("id"), req.url, req.access))
         }
         post("/{id}/video") {
-            call.respond(service.video(call.user, call.longParam("id"), call.receive<RssVideoSelection>()))
+            val selection = call.receive<RssVideoSelection>()
+            val session = if (selection.mediaTicket && !selection.direct) {
+                val jwt = call.principal<JWTPrincipal>()?.payload ?: throw UnauthorizedException()
+                val expires = jwt.expiresAtAsInstant?.epochSecond ?: throw UnauthorizedException()
+                RssMediaSession(jwt.getClaim("ver").asInt() ?: 0, expires)
+            } else null
+            call.respond(service.video(call.user, call.longParam("id"), selection, session))
         }
         get("/{id}/video") {
             val q = call.request.queryParameters
@@ -101,5 +114,19 @@ fun Route.rssRoutes(service: RssService, sources: SourceService, tts: TtsService
             service.updateState(call.user, call.longParam("id"), call.receive<RssUpdate>())
             call.respond(OkResponse())
         }
+    }
+}
+
+internal fun Route.rssMediaRoutes(service: RssService, users: UserService) {
+    get("/api/rss/{id}/media") {
+        val q = call.request.queryParameters
+        val ticket = RssMediaTicket(
+            q["uid"]?.toLongOrNull() ?: throw ForbiddenException(),
+            q["ver"]?.toIntOrNull() ?: throw ForbiddenException(),
+            q["expires"]?.toLongOrNull() ?: throw ForbiddenException(),
+            q["u"] ?: throw ForbiddenException(),
+            q["sig"]?.takeIf { it.length == 43 } ?: throw ForbiddenException(),
+        )
+        call.respondMedia(service.openMedia(call.longParam("id"), ticket, call.request.header(HttpHeaders.Range), users))
     }
 }

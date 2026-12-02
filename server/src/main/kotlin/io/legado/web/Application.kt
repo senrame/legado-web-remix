@@ -1,6 +1,7 @@
 package io.legado.web
 import io.legado.web.routes.ruleSubscriptionRoutes
 import io.legado.web.routes.rssRoutes
+import io.legado.web.routes.rssMediaRoutes
 
 import com.google.gson.JsonSyntaxException
 import org.jetbrains.exposed.v1.core.and
@@ -316,6 +317,7 @@ fun Application.module() {
             ruleRoutes(dictRuleService, txtTocRuleService, sourceService, replaceService)
         ruleSubscriptionRoutes(ruleSubscriptions)
         rssRoutes(rssService, sourceService, ttsService, configService)
+        rssMediaRoutes(rssService, userService)
         privateSubscriptionRoutes("/api/rss/subscriptions", rssSubscriptions)
         browserRoutes(browserBridge, progressEvents)
         siteAccountRoutes(siteAccountService)

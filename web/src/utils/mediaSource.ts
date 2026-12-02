@@ -22,13 +22,13 @@ interface MediaOptions {
   readonly hls: boolean
   readonly onFatalError: () => void
   readonly signal?: AbortSignal
-  readonly direct?: boolean
+  readonly sendAuthorization?: boolean
 }
 
 export async function attachMedia(
   el: HTMLMediaElement,
   src: string,
-  { hls: hlsStream, onFatalError, signal, direct = false }: MediaOptions,
+  { hls: hlsStream, onFatalError, signal, sendAuthorization = true }: MediaOptions,
 ): Promise<() => void> {
   signal?.throwIfAborted()
   if (hlsStream && !el.canPlayType('application/vnd.apple.mpegurl')) {
@@ -37,7 +37,7 @@ export async function attachMedia(
     if (!Hls.isSupported()) throw new Error(t('当前浏览器不支持播放 m3u8'))
     const hls = new Hls({
       xhrSetup: (xhr, url) => {
-        if (!direct && new URL(url, location.href).origin === location.origin) {
+        if (sendAuthorization && new URL(url, location.href).origin === location.origin) {
           xhr.setRequestHeader('Authorization', `Bearer ${getToken()}`)
         }
       },

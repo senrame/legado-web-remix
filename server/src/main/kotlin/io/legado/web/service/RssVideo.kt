@@ -18,8 +18,11 @@ import java.util.concurrent.TimeUnit
 enum class RssVideoHint { CONFIGURED, CANDIDATE }
 data class RssVideoSelection(
     val url: String = "", val access: String? = null, val episode: Int = 1, val direct: Boolean = false,
+    val mediaTicket: Boolean = false,
 )
 data class RssVideoStream(val src: String, val episodes: Int, val hls: Boolean)
+data class RssMediaSession(val version: Int, val expiresAt: Long)
+internal data class RssMediaTicket(val userId: Long, val version: Int, val expiresAt: Long, val target: String, val proof: String)
 
 internal object RssVideo {
     const val MAX_EPISODES = 500
