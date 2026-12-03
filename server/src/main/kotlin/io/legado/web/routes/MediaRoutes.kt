@@ -102,7 +102,6 @@ internal suspend fun io.ktor.server.application.ApplicationCall.respondMedia(ups
 /**
  * - GET  /api/shelf/{id}/audio/{index}/info?ticket=1   播放信息及章节播放票据
  * - GET  /api/shelf/{id}/audio/{index}/media          通过票据播放章节或 HLS 资源（支持 Range）
- * - GET  /api/shelf/{id}/audio/{index}?token=&refresh=  音频（经服务器转发，支持 Range）；m3u8 分片地址带 u、sig
  * - /api/tts/…  在线朗读引擎：列表、新建、编辑、导入、导出、删除、试听、合成语音
  */
 fun Route.mediaRoutes(audioService: AudioService, ttsService: TtsService, fontService: FontService, users: UserService) {
@@ -131,16 +130,6 @@ fun Route.mediaRoutes(audioService: AudioService, ttsService: TtsService, fontSe
                 call.respond(info + mapOf("src" to tickets.url(chapter, session, refresh), "expiresIn" to session.expiresAt - Instant.now().epochSecond))
             } else call.respond(info)
         }
-        get("/api/shelf/{id}/audio/{index}") {
-            val q = call.request.queryParameters
-            val token = q["token"] ?: call.request.header(HttpHeaders.Authorization)?.removePrefix("Bearer ")?.trim()
-            val up = audioService.open(
-                call.user, call.longParam("id"), call.intParam("index"),
-                call.request.header(HttpHeaders.Range), q["refresh"] == "1", q["u"], q["sig"], token,
-            )
-            call.respondMedia(up)
-        }
-
         get("/api/tts") { call.respond(ttsService.list(call.user)) }
         get("/api/tts/export") { call.respond(ttsService.export(call.user)) }
         post("/api/tts/import") { call.respond(ttsService.import(call.user, call.receiveText())) }

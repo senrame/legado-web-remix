@@ -11,13 +11,8 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Response
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
-import java.security.MessageDigest
-import java.security.SecureRandom
 import java.util.Base64
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -63,18 +58,6 @@ class AudioService(private val shelfService: ShelfService) {
         data class Playlist(val text: String) : Upstream
     }
 
-    private val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
-
-    private fun sign(userId: Long, bookId: Long, index: Int, target: String): String {
-        val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(key, "HmacSHA256"))
-        val digest = mac.doFinal("$userId|$bookId|$index|$target".toByteArray())
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(digest.copyOf(18))
-    }
-
-    private fun verify(userId: Long, bookId: Long, index: Int, target: String, sig: String): Boolean =
-        MessageDigest.isEqual(sign(userId, bookId, index, target).toByteArray(), sig.toByteArray())
-
     /** 正文中的音频地址（取第一行非空内容） */
     private suspend fun audioUrl(user: UserPrincipal, bookId: Long, index: Int, refresh: Boolean): String {
         val raw = shelfService.rawContent(user, bookId, index, refresh)
@@ -92,24 +75,6 @@ class AudioService(private val shelfService: ShelfService) {
         val url = audioUrl(user, bookId, index, refresh)
         val path = url.substringBefore(",{").substringBefore('?').lowercase()
         return mapOf("hls" to (isInlinePlaylist(url) || path.endsWith(".m3u8")))
-    }
-
-    /**
-     * 旧播放器链接仍用登录令牌和分片签名，供已打开的页面和缓存客户端继续使用。
-     */
-    suspend fun open(
-        user: UserPrincipal, bookId: Long, index: Int,
-        range: String?, refresh: Boolean, segment: String?, sig: String?,
-        /** 改写 m3u8 时附加到分片地址上的登录凭据（Safari 原生播放 m3u8 无法添加请求头） */
-        token: String?,
-    ): Upstream {
-        if (segment != null) {
-            if (sig == null || !verify(user.id, bookId, index, segment, sig)) throw BadRequestException("地址签名无效，请重新打开")
-        }
-        return openMedia(user, ChapterMedia(bookId, index), range, refresh, segment) { spec ->
-            "/api/shelf/$bookId/audio/$index?u=${enc(spec)}&sig=${sign(user.id, bookId, index, spec)}" +
-                (token?.let { "&token=${enc(it)}" } ?: "")
-        }
     }
 
     /** segment 已由调用方校验签名；章节地址失效时自动刷新一次。 */
@@ -186,8 +151,6 @@ class AudioService(private val shelfService: ShelfService) {
             Upstream.Playlist(proxiedPlaylist(text, finalUrl, headers, segmentUrl))
         }
     }
-
-    private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
 
     private fun proxiedPlaylist(
         text: String, base: okhttp3.HttpUrl?, headers: Map<String, String>,

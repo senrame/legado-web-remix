@@ -34,7 +34,7 @@ import kotlin.test.assertTrue
 
 class ChapterMediaTicketTest {
     @Test
-    fun signedChapterAndHlsChildrenPlayWithoutLoginAndKeepLegacyRangeRequestsWorking() {
+    fun signedChapterAndHlsChildrenPlayWithoutLoginAndLegacyRouteIsGone() {
         val dir = Files.createTempDirectory("chapter-media-ticket-").toFile()
         val upstream = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val base = "http://127.0.0.1:${upstream.address.port}"
@@ -133,10 +133,8 @@ class ChapterMediaTicketTest {
                 assertEquals("0123456789", playlist(keyUrl))
                 assertRange(segmentUrl)
                 assertRange(mp4["src"].asString)
-                val oldMaster = playlist("$root/0?token=$token")
-                val oldChild = playlist(oldMaster.lineSequence().first { it.startsWith('/') })
-                assertRange(oldChild.lineSequence().first { it.startsWith('/') })
-                assertRange("$root/1?token=$token")
+                assertEquals(HttpStatusCode.NotFound, client.get("$root/0?token=$token").status)
+                assertEquals(HttpStatusCode.NotFound, client.get("$root/1") { bearerAuth(checkNotNull(token)) }.status)
                 assertEquals(HttpStatusCode.Forbidden, client.get(masterUrl.replace("/audio/0/", "/audio/1/")).status)
                 assertEquals(HttpStatusCode.Forbidden, client.get(masterUrl.replace("/shelf/$bookId/", "/shelf/${bookId + 1}/")).status)
                 assertEquals(HttpStatusCode.Forbidden, client.get("$masterUrl&refresh=1").status)
