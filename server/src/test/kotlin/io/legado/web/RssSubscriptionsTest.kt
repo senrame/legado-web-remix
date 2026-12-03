@@ -12,6 +12,8 @@ import io.legado.web.service.RssService
 import io.legado.web.service.SourceConfigService
 import io.legado.web.service.RssUpdate
 import io.legado.web.service.RssVideo
+import io.legado.web.service.RssMediaSession
+import io.legado.web.service.RssMediaTicket
 import io.legado.web.service.RssVideoSelection
 import io.legado.web.service.SettingService
 import io.legado.web.service.SourceService
@@ -85,14 +87,16 @@ class RssSubscriptionsTest {
         rss.import(admin, """{"sourceName":"Test video","sourceUrl":"https://example.org/feed","ruleVideo":"@css:a.episode@href"}""")
         val id = rss.list(admin).single().id
         val selection = RssVideoSelection("https://example.org/video/123/", "invalid-proof", 2)
+        val session = RssMediaSession(0, Long.MAX_VALUE)
         for (direct in listOf(false, true)) {
             val request = selection.copy(direct = direct)
-            assertFailsWith<NotFoundException> { rss.video(reader, id, request) }
-            assertFailsWith<BadRequestException> { rss.video(admin, id, request.copy(episode = 501)) }
-            assertFailsWith<ForbiddenException> { rss.video(admin, id, request) }
+            assertFailsWith<NotFoundException> { rss.video(reader, id, request, session) }
+            assertFailsWith<BadRequestException> { rss.video(admin, id, request.copy(episode = 501), session) }
+            assertFailsWith<ForbiddenException> { rss.video(admin, id, request, session) }
         }
         assertFailsWith<ForbiddenException> {
-            rss.openVideo(admin, id, "https://example.org/video.m3u8", "invalid-proof", Long.MAX_VALUE, null, null)
+            val ticket = RssMediaTicket(admin.id, session.version, session.expiresAt, "https://example.org/video.m3u8", "invalid-proof")
+            rss.openMedia(id, ticket, null, UserService(settings))
         }
         Unit
     }

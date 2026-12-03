@@ -63,9 +63,10 @@ class RssMediaTicketTest {
                 val id = JsonParser.parseString(sources.bodyAsText()).asJsonArray.single().asJsonObject["id"].asLong
                 val article = json("/api/rss/$id/page", emptyMap<String, String>()).asJsonObject["articles"]
                     .asJsonArray.single().asJsonObject
-                val selection = mapOf("url" to article["link"].asString, "access" to article["access"].asString, "mediaTicket" to true)
+                val selection = mapOf("url" to article["link"].asString, "access" to article["access"].asString)
                 val src = json("/api/rss/$id/video", selection).asJsonObject["src"].asString
                 val proxyUrl = "http://localhost$src".toHttpUrl()
+                assertEquals("/api/rss/$id/media", proxyUrl.encodedPath)
                 assertFalse(src.contains(checkNotNull(token)))
                 assertEquals(null, proxyUrl.queryParameter("token"))
 
@@ -74,6 +75,8 @@ class RssMediaTicketTest {
                 val modified = proxyUrl.newBuilder().setQueryParameter("u", "https://127.0.0.2/other.mp4").build()
                 assertEquals(HttpStatusCode.Forbidden, client.get("${modified.encodedPath}?${modified.encodedQuery}").status)
                 assertFalse(client.get("/api/auth/me?${proxyUrl.encodedQuery}").status.isSuccess())
+                val legacy = client.get("/api/rss/$id/video?token=$token&${proxyUrl.encodedQuery}")
+                assertEquals(HttpStatusCode.NotFound, legacy.status)
 
                 json("/api/auth/password", mapOf("oldPassword" to "test-password", "newPassword" to "new-test-password"))
                 assertEquals(HttpStatusCode.Forbidden, client.get(src).status)

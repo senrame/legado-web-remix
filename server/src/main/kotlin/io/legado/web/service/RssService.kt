@@ -274,7 +274,7 @@ class RssService(private val sources: SourceService, secret: String) {
         }
     }
 
-    suspend fun video(user: UserPrincipal, id: Long, selection: RssVideoSelection, session: RssMediaSession? = null): RssVideoStream {
+    suspend fun video(user: UserPrincipal, id: Long, selection: RssVideoSelection, session: RssMediaSession): RssVideoStream {
         val source = active(user, id)
         if (selection.episode !in 1..RssVideo.MAX_EPISODES) throw BadRequestException("订阅视频集数无效")
         val article = checkedUrl(user, id, "article", selection.url, selection.access)
@@ -302,17 +302,9 @@ class RssService(private val sources: SourceService, secret: String) {
             val selected = RssVideo.legacyTarget(base, playback.url) ?: throw BadRequestException("未能解析旧版订阅播放器")
             selected to playback.episodes
         }
-        val expiresAt = minOf(Instant.now().epochSecond + 7200, session?.expiresAt ?: Long.MAX_VALUE)
-        val src = if (selection.direct) target.toString() else videoPath(user, id, target.toString(), expiresAt, null, session?.version)
+        val expiresAt = minOf(Instant.now().epochSecond + 7200, session.expiresAt)
+        val src = if (selection.direct) target.toString() else videoPath(user, id, target.toString(), expiresAt, session.version)
         return RssVideoStream(src, count, RssVideo.isHls(target))
-    }
-
-    suspend fun openVideo(user: UserPrincipal, id: Long, target: String, proof: String?, expiresAt: Long, range: String?, token: String?): AudioService.Upstream {
-        active(user, id)
-        if (expiresAt <= Instant.now().epochSecond) throw ForbiddenException("订阅视频地址已过期")
-        val url = checkedUrl(user, id, videoScope(expiresAt, null), target, proof).toHttpUrlOrNull()?.takeIf(RssVideo::validTarget)
-            ?: throw BadRequestException("链接无效")
-        return RssVideo.open(url, range) { videoPath(user, id, it.toString(), expiresAt, token, null) }
     }
 
     internal suspend fun openMedia(id: Long, ticket: RssMediaTicket, range: String?, users: UserService): AudioService.Upstream {
@@ -324,7 +316,7 @@ class RssService(private val sources: SourceService, secret: String) {
         val account = users.findActive(userId)?.takeIf { it.tokenVersion == version } ?: throw ForbiddenException()
         val user = UserPrincipal(account.id, account.username, account.role)
         active(user, id)
-        return RssVideo.open(url, range) { videoPath(user, id, it.toString(), expiresAt, null, version) }
+        return RssVideo.open(url, range) { videoPath(user, id, it.toString(), expiresAt, version) }
     }
 
     private suspend fun articleRules(source: RssSource, target: String): Pair<AnalyzeRule, String> {
@@ -335,20 +327,14 @@ class RssService(private val sources: SourceService, secret: String) {
         } to res.url
     }
 
-    private fun videoScope(expiresAt: Long, version: Int?): String =
-        if (version == null) "video:$expiresAt" else "media:$version:$expiresAt"
+    private fun videoScope(expiresAt: Long, version: Int): String = "media:$version:$expiresAt"
 
-    private fun videoPath(user: UserPrincipal, id: Long, url: String, expiresAt: Long, token: String?, version: Int?): String =
-        okhttp3.HttpUrl.Builder().scheme("http").host("localhost").encodedPath("/api/rss/$id/${if (version == null) "video" else "media"}")
+    private fun videoPath(user: UserPrincipal, id: Long, url: String, expiresAt: Long, version: Int): String =
+        okhttp3.HttpUrl.Builder().scheme("http").host("localhost").encodedPath("/api/rss/$id/media")
             .addQueryParameter("u", url).addQueryParameter("expires", expiresAt.toString())
             .addQueryParameter("sig", sign(user.id, id, videoScope(expiresAt, version), url))
-            .apply {
-                if (version != null) {
-                    addQueryParameter("uid", user.id.toString())
-                    addQueryParameter("ver", version.toString())
-                }
-                else if (token != null) addQueryParameter("token", token)
-            }.build().let { "${it.encodedPath}?${it.encodedQuery}" }
+            .addQueryParameter("uid", user.id.toString()).addQueryParameter("ver", version.toString())
+            .build().let { "${it.encodedPath}?${it.encodedQuery}" }
 
     suspend fun single(user: UserPrincipal, id: Long, category: Int): RssDocument {
         val source = active(user, id)

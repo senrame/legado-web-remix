@@ -51,7 +51,7 @@ export const rssApi = {
   single: (id: number, category: number) => http.get<RssDocument>(`/api/rss/${id}/single?category=${category}`),
   article: (id: number, url: string, access: string | null) => http.post<RssDocument>(`/api/rss/${id}/article`, { url, access }),
   video: (id: number, selection: { url: string; access: string; episode: number; direct: boolean }, signal?: AbortSignal) =>
-    request<{ src: string; episodes: number; hls: boolean }>('POST', `/api/rss/${id}/video`, { ...selection, mediaTicket: true }, { signal }),
+    request<{ src: string; episodes: number; hls: boolean }>('POST', `/api/rss/${id}/video`, selection, { signal }),
   state: (id: number, article: RssArticle, read: boolean, starred: boolean) => http.put(`/api/rss/${id}/state`, { article, read, starred }),
   favorites: () => http.get<RssFavorite[]>('/api/rss/favorites'),
   subscriptions: () => http.get<Subscription[]>('/api/rss/subscriptions'),

@@ -98,17 +98,10 @@ fun Route.rssRoutes(service: RssService, sources: SourceService, tts: TtsService
         }
         post("/{id}/video") {
             val selection = call.receive<RssVideoSelection>()
-            val session = if (selection.mediaTicket && !selection.direct) {
-                val jwt = call.principal<JWTPrincipal>()?.payload ?: throw UnauthorizedException()
-                val expires = jwt.expiresAtAsInstant?.epochSecond ?: throw UnauthorizedException()
-                RssMediaSession(jwt.getClaim("ver").asInt() ?: 0, expires)
-            } else null
+            val jwt = call.principal<JWTPrincipal>()?.payload ?: throw UnauthorizedException()
+            val expires = jwt.expiresAtAsInstant?.epochSecond ?: throw UnauthorizedException()
+            val session = RssMediaSession(jwt.getClaim("ver").asInt() ?: 0, expires)
             call.respond(service.video(call.user, call.longParam("id"), selection, session))
-        }
-        get("/{id}/video") {
-            val q = call.request.queryParameters
-            call.respondMedia(service.openVideo(call.user, call.longParam("id"), q["u"].orEmpty(), q["sig"],
-                q["expires"]?.toLongOrNull() ?: 0, call.request.header(HttpHeaders.Range), q["token"]))
         }
         put("/{id}/state") {
             service.updateState(call.user, call.longParam("id"), call.receive<RssUpdate>())
