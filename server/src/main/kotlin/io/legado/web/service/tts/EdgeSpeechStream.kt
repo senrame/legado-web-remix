@@ -15,6 +15,7 @@ import java.io.EOFException
 import java.net.SocketException
 
 internal class SpeechConnectionInterrupted(message: String) : NoStackTraceException(message)
+internal class EdgeSpeechEmpty : NoStackTraceException("Edge 朗读没有返回音频")
 
 internal class EdgeSpeechStream(
     private val client: OkHttpClient,
@@ -35,7 +36,7 @@ internal class EdgeSpeechStream(
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (text.substringBefore("\r\n\r\n").lineSequence().any { it.trim() == "Path:turn.end" }) {
                     webSocket.close(1000, null)
-                    if (total == 0) close(NoStackTraceException("Edge 朗读没有返回音频")) else close()
+                    if (total == 0) close(EdgeSpeechEmpty()) else close()
                 }
             }
 
@@ -48,6 +49,7 @@ internal class EdgeSpeechStream(
                 if (head.lines().none { it.trim() == "Path:audio" }) return
                 if (head.lines().none { it.trim().equals("Content-Type:audio/mpeg", true) }) return
                 val audio = data.copyOfRange(2 + headerLen, data.size)
+                if (audio.isEmpty()) return
                 total += audio.size
                 if (total > 10 * 1024 * 1024) {
                     close(NoStackTraceException("Edge 朗读返回的音频过大：$total 字节"))

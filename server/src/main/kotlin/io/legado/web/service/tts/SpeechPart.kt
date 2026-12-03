@@ -6,6 +6,10 @@ import org.jsoup.Jsoup
 data class SpeechPart(val para: Int, val chunk: Int, val text: String, val fraction: Double = 0.0, val endFraction: Double = 1.0)
 
 object SpeechText {
+    private val word = Regex("[\\p{L}\\p{N}]")
+
+    internal fun hasWords(text: String): Boolean = word.containsMatchIn(text)
+
     fun validate(parts: List<SpeechPart>) {
         if (parts.isEmpty() || parts.size > 2000 || parts.sumOf { it.text.length } > 100000 || parts.any {
             it.text.isBlank() || it.text.length > 1000 || it.para < -1 || it.chunk < 0 ||
@@ -56,6 +60,6 @@ object SpeechText {
             }
         }
         if (buffer.isNotBlank()) result.add(buffer)
-        return result.map(String::trim).filter { Regex("[\\p{L}\\p{N}]").containsMatchIn(it) }
+        return result.map(String::trim).filter(::hasWords)
     }
 }

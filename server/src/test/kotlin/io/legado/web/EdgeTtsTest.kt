@@ -1,12 +1,50 @@
 package io.legado.web
 
+import io.legado.web.service.tts.EdgeSpeechEmpty
 import io.legado.web.service.tts.EdgeTts
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class EdgeTtsTest {
+    @Test
+    fun retriesTheSameSsmlOnceWhenEdgeReturnsNoAudioForWords() = runBlocking {
+        val requests = mutableListOf<String>()
+        val audio = byteArrayOf(1, 2, 3)
+        val chunks = EdgeTts.synthesizeStream("下一段。", EdgeTts.DEFAULT_VOICE, 10) { ssml ->
+            flow {
+                requests += ssml
+                if (requests.size == 1) throw EdgeSpeechEmpty()
+                emit(audio)
+            }
+        }.toList()
+        assertEquals(2, requests.size)
+        assertEquals(requests.first(), requests.last())
+        assertTrue("下一段。" in requests.first())
+        assertContentEquals(audio, chunks.single())
+    }
+
+    @Test
+    fun retriesPersistentEmptyWordsOnceAndLeavesSilentSeparatorsToTheCaller() = runBlocking {
+        for ((text, attempts) in listOf("正文" to 2, "……" to 1)) {
+            var sent = 0
+            assertFailsWith<EdgeSpeechEmpty> {
+                EdgeTts.synthesizeStream(text, EdgeTts.DEFAULT_VOICE, 10) {
+                    flow {
+                        sent++
+                        throw EdgeSpeechEmpty()
+                    }
+                }.toList()
+            }
+            assertEquals(attempts, sent)
+        }
+    }
 
     /** 期望值由 edge-tts 的 drm.generate_sec_ms_gec_v2 生成 */
     @Test

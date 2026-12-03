@@ -3,11 +3,13 @@ package io.legado.web.service.tts
 import com.google.gson.JsonParser
 import io.legado.app.exception.NoStackTraceException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -21,8 +23,6 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 /**
  * 微软 Edge 在线朗读（与 github.com/rany2/edge-tts 相同的协议），服务器直接连接微软，不需要额外部署服务。
@@ -103,23 +103,32 @@ object EdgeTts {
         return out.toByteArray()
     }
 
-    fun synthesizeStream(text: String, voice: String, speed: Int, pitch: Int = 0, volume: Int = 0): Flow<ByteArray> = kotlinx.coroutines.flow.flow {
+    internal fun synthesizeStream(
+        text: String, voice: String, speed: Int, pitch: Int = 0, volume: Int = 0,
+        requestPart: (String) -> Flow<ByteArray> = ::stream,
+    ): Flow<ByteArray> = flow {
         val fullVoice = fullVoiceName(voice) ?: throw NoStackTraceException("Edge 音色名称不正确：$voice")
         val rate = ((speed.coerceIn(1, 50) - 10) * 10).coerceIn(-90, 200)
+        val hasWords = SpeechText.hasWords(text)
         var total = 0
         for (part in splitText(clean(text))) {
             val ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>" +
                 "<voice name='$fullVoice'><prosody pitch='${signed(pitch)}Hz' rate='${signed(rate)}%' volume='${signed(volume)}%'>" +
                 part + "</prosody></voice></speak>"
-            try {
-                stream(ssml).collect { total += it.size; emit(it) }
-            } catch (e: SkewException) {
-                // 服务器时间与本机相差较大时 403：按服务器时间校正后重试一次
-                stream(ssml).collect { total += it.size; emit(it) }
-            }
+            flow { emitAll(requestPart(ssml)) }.retryWhen { cause, attempt ->
+                if (attempt != 0L) return@retryWhen false
+                when {
+                    cause is SkewException -> true
+                    cause is EdgeSpeechEmpty && hasWords -> {
+                        delay(500)
+                        true
+                    }
+                    else -> false
+                }
+            }.collect { total += it.size; emit(it) }
             if (total > MAX_AUDIO) throw NoStackTraceException("Edge 朗读返回的音频过大")
         }
-        if (total == 0) throw NoStackTraceException("Edge 朗读没有返回音频")
+        if (total == 0) throw EdgeSpeechEmpty()
     }
 
     private class SkewException : Exception()

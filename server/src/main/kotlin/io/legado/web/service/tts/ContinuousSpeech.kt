@@ -11,6 +11,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import java.io.EOFException
@@ -121,7 +122,13 @@ class ContinuousSpeech(private val shelf: ShelfService, private val tts: TtsServ
                     pace(session)
                     val start = session.seconds
                     val sequence = ++session.sequence
-                    tts.stream(user, session.request.engineId, part.text, session.request.voice, session.request.speed).collect { bytes ->
+                    var receivedAudio = false
+                    var silentEdgePart = false
+                    tts.stream(user, session.request.engineId, part.text, session.request.voice, session.request.speed).catch { error ->
+                        if (error !is EdgeSpeechEmpty || receivedAudio || SpeechText.hasWords(part.text)) throw error
+                        silentEdgePart = true
+                    }.collect { bytes ->
+                        receivedAudio = true
                         parser.feed(bytes) { frame ->
                             pace(session)
                             synchronized(session) {
@@ -134,6 +141,7 @@ class ContinuousSpeech(private val shelf: ShelfService, private val tts: TtsServ
                             synchronized(session) { if (session.started == 0L) session.started = System.nanoTime() }
                         }
                     }
+                    if (silentEdgePart) continue
                     parser.endPart()
                     synchronized(session) {
                         val cue = session.cues.removeLast()
