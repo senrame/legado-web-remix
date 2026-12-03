@@ -2,11 +2,13 @@ package io.legado.web.routes
 
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
 import io.ktor.server.auth.authenticate
 import io.ktor.server.http.HttpRequestLifecycle
 import io.ktor.server.request.receive
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondBytesWriter
 import io.ktor.server.response.respondTextWriter
 import io.ktor.server.routing.Route
@@ -24,6 +26,10 @@ import io.legado.web.service.tts.ContinuousSpeech
 import kotlinx.coroutines.delay
 
 data class SpeechPauseRequest(val paused: Boolean)
+
+// ID3v2.3 TSSE tag. Its fixed prefix lets a media probe complete without opening the one-shot stream.
+private val continuousMp3Tag = "ID3\u0003\u0000\u0000\u0000\u0000\u0000\u0015TSSE\u0000\u0000\u0000\u000B\u0000\u0000\u0000Legado Web"
+    .toByteArray(Charsets.US_ASCII)
 
 fun Route.continuousTtsRoutes(speech: ContinuousSpeech) {
     val gson = Gson()
@@ -61,9 +67,21 @@ fun Route.continuousTtsRoutes(speech: ContinuousSpeech) {
                     call.response.header(HttpHeaders.CacheControl, "private, no-store")
                     call.response.header("X-Content-Type-Options", "nosniff")
                     call.response.header("X-Accel-Buffering", "no")
-                    call.response.header(HttpHeaders.AcceptRanges, "none")
-                    call.respondBytesWriter(ContentType.Audio.MPEG) {
-                        speech.audio(user, id) { writeFully(it); flush() }
+                    if (call.request.headers[HttpHeaders.Range] == "bytes=0-1") {
+                        call.response.header(HttpHeaders.ContentRange, "bytes 0-1/*")
+                        call.respondBytes(continuousMp3Tag.copyOf(2), ContentType.Audio.MPEG, HttpStatusCode.PartialContent)
+                    } else {
+                        call.respondBytesWriter(ContentType.Audio.MPEG) {
+                            var firstFrame = true
+                            speech.audio(user, id) { frame ->
+                                if (firstFrame) {
+                                    writeFully(continuousMp3Tag)
+                                    firstFrame = false
+                                }
+                                writeFully(frame)
+                                flush()
+                            }
+                        }
                     }
                 }
             }

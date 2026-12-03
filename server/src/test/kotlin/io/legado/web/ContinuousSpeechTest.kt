@@ -25,9 +25,13 @@ import kotlin.test.*
 import com.auth0.jwt.JWT
 import com.auth0.jwt.algorithms.Algorithm
 import com.google.gson.JsonParser
+import io.ktor.client.call.body
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.get
+import io.ktor.client.request.header
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
 import io.ktor.server.auth.Authentication
 import io.ktor.server.auth.jwt.JWTPrincipal
@@ -116,14 +120,13 @@ class ContinuousSpeechTest {
     }
 
     @Test
-    fun progressEventsAreCompleteJsonValuesOnSingleLines() = runBlocking {
+    fun probedAudioStillStreamsWithCompleteProgressEvents() = runBlocking {
         fixture { service, user, request, server ->
             server.createContext("/speech") { exchange ->
                 exchange.sendResponseHeaders(200, 144)
                 exchange.responseBody.use { it.write(frame()) }
             }
             val id = service.create(user, request)
-            service.audio(user, id) {}
             val algorithm = Algorithm.HMAC256("continuous-test")
             val token = JWT.create().withSubject(user.id.toString()).sign(algorithm)
             testApplication {
@@ -136,6 +139,25 @@ class ContinuousSpeechTest {
                     }
                     routing { continuousTtsRoutes(service) }
                 }
+                val audioPath = "/api/tts/continuous/$id/audio"
+                val probe = client.get(audioPath) {
+                    bearerAuth(token)
+                    header(HttpHeaders.Range, "bytes=0-1")
+                }
+                assertEquals(HttpStatusCode.PartialContent, probe.status)
+                assertEquals("bytes 0-1/*", probe.headers[HttpHeaders.ContentRange])
+                val prefix = probe.body<ByteArray>()
+                assertEquals(2, prefix.size)
+
+                val stream = client.get(audioPath) {
+                    bearerAuth(token)
+                    header(HttpHeaders.Range, "bytes=0-")
+                }
+                assertEquals(HttpStatusCode.OK, stream.status)
+                val bytes = stream.body<ByteArray>()
+                assertContentEquals(prefix, bytes.copyOf(2))
+                assertContentEquals(frame() + frame() + frame(), bytes.takeLast(432).toByteArray())
+
                 val events = client.get("/api/tts/continuous/$id/events") { bearerAuth(token) }
                     .bodyAsText().trim().lines().map { JsonParser.parseString(it).asJsonObject }
                 assertEquals(1, events.size)
