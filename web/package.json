@@ -32,5 +32,10 @@
     "vite": "^8.3.4",
     "vite-plugin-pwa": "^2.0.0",
     "vue-tsc": "^3.3.13"
+  },
+  "overrides": {
+    "workbox-build": {
+      "glob": "^14.0.7"
+    }
   }
 }
