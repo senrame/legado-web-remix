@@ -329,6 +329,7 @@ async function open(b: SearchBook) {
       <n-select
         :value="sourceId"
         :options="sourceOptions"
+        :virtual-scroll="false"
         filterable
         :placeholder="t('选择书源')"
         class="source-select"
