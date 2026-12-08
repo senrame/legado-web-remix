@@ -8,7 +8,7 @@
  */
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import type { Book } from '@/api/types'
-import { getToken, NetworkError } from '@/api/http'
+import { requestArrayBuffer } from '@/api/http'
 import { getOfflineFile } from '@/offline/db'
 import { t } from '@/i18n'
 
@@ -135,25 +135,25 @@ export function forgetBookPdf(bookId: number) {
   p.then(closePdf, () => {})
 }
 
+/** 退出登录或切换账号时释放所有已缓存的 PDF 文档 */
+export function forgetAllBookPdfs() {
+  ratios.clear()
+  for (const p of docs.values()) p.then(closePdf, () => {})
+  docs.clear()
+}
+
 async function loadBookFile(bookId: number): Promise<Uint8Array> {
   const local = await getOfflineFile(bookId).catch(() => undefined)
   if (local) return new Uint8Array(await local.arrayBuffer())
   return new Uint8Array(await fetchBookFile(bookId))
 }
 
-/** 从服务器下载 PDF 原文件（离线下载时也用） */
-export async function fetchBookFile(bookId: number): Promise<ArrayBuffer> {
-  let res: Response
-  try {
-    res = await fetch(`/api/shelf/${bookId}/local/file`, { headers: { Authorization: `Bearer ${getToken()}` } })
-  } catch {
-    throw new NetworkError()
-  }
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.error || t('下载 PDF 失败（{0}）', [res.status]))
-  }
-  return res.arrayBuffer()
+/** 从服务器下载 PDF 原文件（离线下载时也用，复用统一请求层的 401 与网关错误处理） */
+export function fetchBookFile(bookId: number, signal?: AbortSignal): Promise<ArrayBuffer> {
+  return requestArrayBuffer('GET', `/api/shelf/${bookId}/local/file`, {
+    signal,
+    errorMessage: (status) => t('下载 PDF 失败（{0}）', [status]),
+  })
 }
 
 /** 页面的宽高比（高 / 宽），用于渲染前占位；按书缓存 */

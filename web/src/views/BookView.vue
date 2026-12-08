@@ -19,7 +19,7 @@ import { groupApi, shelfApi } from '@/api'
 import type { Book, BookGroup, Chapter, SearchBook } from '@/api/types'
 import { formatTime } from '@/utils/media'
 import { t } from '@/i18n'
-import { isPdfBook } from '@/utils/pdf'
+import { forgetBookPdf, isPdfBook } from '@/utils/pdf'
 
 const route = useRoute()
 const isMobile = useIsMobile()
@@ -118,9 +118,10 @@ async function onOffline(key: string) {
   }
   const range = key === "all" ? undefined : { start: b.durChapterIndex, count: Number(key) }
   try {
-    const promise = offline.download(b.id, range)
+    const promise = offline.download(b.id, range, b.name)
     message.info(t('开始离线下载，可以离开本页，下载会在后台继续'))
     const task = await promise
+    if (task.cancelled && !task.error) return
     await loadOfflineIndexes()
     if (task.error) message.warning(t('离线下载停止：{0}（已完成 {1} 章）', [task.error, task.done]))
     else if (task.failed) message.warning(t('离线下载完成 {0} 章，{1} 章失败，可以再次下载重试', [task.done, task.failed]))
@@ -245,8 +246,14 @@ async function onMore(key: string) {
         positiveText: t('删除'),
         negativeText: t('取消'),
         onPositiveClick: async () => {
-          await shelfApi.remove(b.id)
-          router.replace('/')
+          try {
+            await shelfApi.remove(b.id)
+            await offline.remove(b.id).catch(() => {})
+            forgetBookPdf(b.id)
+            router.replace('/')
+          } catch (e: any) {
+            message.error(e.message)
+          }
         },
       })
     }
@@ -366,8 +373,8 @@ function onChanged(nb: Book) {
         </div>
         </div>
           <div v-if="task?.running" class="offline-task">
-            <n-progress type="line" :percentage="task.total ? Math.round((task.done / task.total) * 100) : 100" :height="6" style="flex: 1" />
-            <span class="muted small">{{ t('离线下载 {0}/{1}', [task.done, task.total]) }}</span>
+            <n-progress type="line" :percentage="task.preparing ? 0 : task.total ? Math.round((task.done / task.total) * 100) : 100" :height="6" style="flex: 1" />
+            <span class="muted small">{{ task.preparing ? t('正在准备下载…') : t('离线下载 {0}/{1}', [task.done, task.total]) }}</span>
             <n-button size="tiny" quaternary @click="offline.cancel(book.id)">{{ t('取消') }}</n-button>
           </div>
           <n-alert v-if="offlineMode" type="info" :bordered="false">

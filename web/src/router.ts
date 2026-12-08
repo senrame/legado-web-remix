@@ -44,9 +44,10 @@ router.beforeEach(async (to) => {
     try {
       await auth.fetchMe()
     } catch (e) {
-      // 离线且没有缓存的用户信息：仍然放行，页面会显示本地的离线书籍
+      // 离线且没有缓存的用户信息：仍然放行非管理页面，显示本地的离线书籍
       if (!(e instanceof ApiError && e.status === 401)) {
         await useOfflineStore().init(null)
+        if (to.meta.admin && !auth.isAdmin) return { name: 'shelf' }
         return true
       }
       auth.logout()

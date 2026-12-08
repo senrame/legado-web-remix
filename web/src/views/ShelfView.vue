@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, h, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   NButton, NDropdown, NEmpty, NIcon, NInput, NModal, NSelect, NSpin, NTabs, NTab, NBadge, NTooltip,
@@ -17,7 +17,8 @@ import type { Book, BookGroup, LocalBookInfo } from '@/api/types'
 import { formatTime } from '@/utils/media'
 import { isNetworkError } from '@/api/http'
 import { useAuthStore } from '@/stores/auth'
-import { useOfflineStore } from '@/stores/offline'
+import { isOfflineSupported, useOfflineStore } from '@/stores/offline'
+import { forgetBookPdf } from '@/utils/pdf'
 import { t } from '@/i18n'
 
 defineOptions({ name: 'ShelfView' })
@@ -30,7 +31,8 @@ const books = ref<Book[]>([])
 const groups = ref<BookGroup[]>([])
 const loading = ref(false)
 const refreshing = ref(false)
-const userId = useAuthStore().user?.id
+const auth = useAuthStore()
+const userId = auth.user?.id
 const groupStorageKey = userId == null ? null : `legado_shelf_group_${userId}`
 let preferredGroup = -1
 if (groupStorageKey) {
@@ -217,11 +219,15 @@ async function batchRefresh() {
 }
 
 function batchDownload() {
-  const list = selectedBooks().filter((b) => !b.isAudio && !b.isVideo)
-  if (!list.length) return message.warning(t('音频、视频不能离线下载'))
+  const list = selectedBooks().filter(isOfflineSupported)
+  if (!list.length) return message.warning(t('所选书籍不支持离线下载'))
+  const startUid = auth.user?.id
   // 依次在后台下载，进度在“我的 → 离线阅读”中查看
   void (async () => {
-    for (const b of list) await offline.download(b.id).catch(() => {})
+    for (const b of list) {
+      if (!auth.loggedIn || auth.user?.id !== startUid) break
+      await offline.download(b.id, undefined, b.name).catch(() => {})
+    }
   })()
   message.success(t('已开始离线下载 {0} 本书，进度可以在“我的 → 离线阅读”中查看', [list.length]))
 }
@@ -239,6 +245,8 @@ function batchRemove() {
       for (const b of list) {
         try {
           await shelfApi.remove(b.id)
+          await offline.remove(b.id).catch(() => {})
+          forgetBookPdf(b.id)
           removed.add(b.id)
         } catch (e: any) {
           lastError = e.message
@@ -336,16 +344,39 @@ watch(
   },
 )
 
+let refreshLoadTimer: ReturnType<typeof setTimeout> | null = null
+let refreshResetTimer: ReturnType<typeof setTimeout> | null = null
+function clearRefreshTimers() {
+  if (refreshLoadTimer) {
+    clearTimeout(refreshLoadTimer)
+    refreshLoadTimer = null
+  }
+  if (refreshResetTimer) {
+    clearTimeout(refreshResetTimer)
+    refreshResetTimer = null
+  }
+  refreshing.value = false
+}
+onDeactivated(clearRefreshTimers)
+onBeforeUnmount(clearRefreshTimers)
+
 async function refreshAll() {
+  clearRefreshTimers()
   refreshing.value = true
   try {
     const r = await shelfApi.refreshAll()
     message.success(r.message)
-    setTimeout(load, 8000)
+    refreshLoadTimer = setTimeout(() => {
+      refreshLoadTimer = null
+      load()
+    }, 8000)
   } catch (e: any) {
     message.error(e.message)
   } finally {
-    setTimeout(() => (refreshing.value = false), 3000)
+    refreshResetTimer = setTimeout(() => {
+      refreshResetTimer = null
+      refreshing.value = false
+    }, 3000)
   }
 }
 
@@ -412,6 +443,8 @@ async function onMenu(key: string, b: Book) {
       onPositiveClick: async () => {
         try {
           await shelfApi.remove(b.id)
+          await offline.remove(b.id).catch(() => {})
+          forgetBookPdf(b.id)
           books.value = books.value.filter((x) => x.id !== b.id)
           if (b.isLocal) loadLocalInfo()
         } catch (e: any) {

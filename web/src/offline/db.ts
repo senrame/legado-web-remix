@@ -45,7 +45,7 @@ let dbPromise: Promise<IDBDatabase> | null = null
 
 function openDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise
-  dbPromise = new Promise((resolve, reject) => {
+  const opening = new Promise<IDBDatabase>((resolve, reject) => {
     if (typeof indexedDB === 'undefined') return reject(new Error(t('当前浏览器不支持离线存储')))
     const req = indexedDB.open(DB_NAME, DB_VERSION)
     req.onupgradeneeded = () => {
@@ -64,12 +64,25 @@ function openDb(): Promise<IDBDatabase> {
         db.createObjectStore('files', { keyPath: ['userId', 'bookId'] })
       }
     }
-    req.onsuccess = () => resolve(req.result)
+    req.onsuccess = () => {
+      const db = req.result
+      db.onversionchange = () => {
+        db.close()
+        if (dbPromise === opening) dbPromise = null
+      }
+      db.onclose = () => {
+        if (dbPromise === opening) dbPromise = null
+      }
+      resolve(db)
+    }
     req.onerror = () => reject(req.error)
     req.onblocked = () => reject(new Error(t('离线存储被其他页面占用，请关闭其他标签页后重试')))
   })
-  dbPromise.catch(() => (dbPromise = null))
-  return dbPromise
+  dbPromise = opening
+  opening.catch(() => {
+    if (dbPromise === opening) dbPromise = null
+  })
+  return opening
 }
 
 function promisify<T>(req: IDBRequest<T>): Promise<T> {
@@ -79,9 +92,20 @@ function promisify<T>(req: IDBRequest<T>): Promise<T> {
   })
 }
 
+async function openTx(names: string | string[], mode: IDBTransactionMode = 'readonly'): Promise<IDBTransaction> {
+  try {
+    return (await openDb()).transaction(names, mode)
+  } catch (e) {
+    if ((e as { name?: string } | null)?.name === 'InvalidStateError') {
+      dbPromise = null
+      return (await openDb()).transaction(names, mode)
+    }
+    throw e
+  }
+}
+
 async function store(name: string, mode: IDBTransactionMode = 'readonly') {
-  const db = await openDb()
-  return db.transaction(name, mode).objectStore(name)
+  return (await openTx(name, mode)).objectStore(name)
 }
 
 function txDone(tx: IDBTransaction): Promise<void> {
@@ -97,31 +121,31 @@ let currentUserId = 0
 export function setOfflineUser(id: number | null | undefined) {
   currentUserId = id ?? 0
 }
-const uid = () => currentUserId
+const uid = (userId?: number) => userId ?? currentUserId
 
 // ---------------- 书籍 ----------------
 
-export async function getOfflineBook(bookId: number): Promise<OfflineBook | undefined> {
-  return promisify((await store('books')).get([uid(), bookId]))
+export async function getOfflineBook(bookId: number, userId?: number): Promise<OfflineBook | undefined> {
+  return promisify((await store('books')).get([uid(userId), bookId]))
 }
 
-export async function listOfflineBooks(): Promise<OfflineBook[]> {
-  return promisify((await store('books')).index('byUser').getAll(uid()))
+export async function listOfflineBooks(userId?: number): Promise<OfflineBook[]> {
+  return promisify((await store('books')).index('byUser').getAll(uid(userId)))
 }
 
-export async function putOfflineBook(book: Book, chapters: Chapter[]) {
-  const rec: OfflineBook = { userId: uid(), bookId: book.id, book, chapters, savedAt: Date.now() }
+export async function putOfflineBook(book: Book, chapters: Chapter[], userId?: number) {
+  const rec: OfflineBook = { userId: uid(userId), bookId: book.id, book, chapters, savedAt: Date.now() }
   await promisify((await store('books', 'readwrite')).put(rec))
 }
 
 /** 删除一本书的全部离线数据（书籍信息、正文、本地进度） */
-export async function deleteOfflineBook(bookId: number) {
-  const db = await openDb()
-  const tx = db.transaction(['books', 'contents', 'progress', 'files'], 'readwrite')
-  tx.objectStore('books').delete([uid(), bookId])
-  tx.objectStore('progress').delete([uid(), bookId])
-  tx.objectStore('files').delete([uid(), bookId])
-  const range = IDBKeyRange.bound([uid(), bookId, -Infinity], [uid(), bookId, Infinity])
+export async function deleteOfflineBook(bookId: number, userId?: number) {
+  const owner = uid(userId)
+  const tx = await openTx(['books', 'contents', 'progress', 'files'], 'readwrite')
+  tx.objectStore('books').delete([owner, bookId])
+  tx.objectStore('progress').delete([owner, bookId])
+  tx.objectStore('files').delete([owner, bookId])
+  const range = IDBKeyRange.bound([owner, bookId, -Infinity], [owner, bookId, Infinity])
   tx.objectStore('contents').delete(range)
   await txDone(tx)
 }
@@ -134,42 +158,43 @@ export interface OfflineFile {
   blob: Blob
 }
 
-export async function getOfflineFile(bookId: number): Promise<Blob | undefined> {
-  const rec: OfflineFile | undefined = await promisify((await store('files')).get([uid(), bookId]))
+export async function getOfflineFile(bookId: number, userId?: number): Promise<Blob | undefined> {
+  const rec: OfflineFile | undefined = await promisify((await store('files')).get([uid(userId), bookId]))
   return rec?.blob
 }
 
-export async function putOfflineFile(bookId: number, blob: Blob) {
-  const rec: OfflineFile = { userId: uid(), bookId, blob }
+export async function putOfflineFile(bookId: number, blob: Blob, userId?: number) {
+  const rec: OfflineFile = { userId: uid(userId), bookId, blob }
   await promisify((await store('files', 'readwrite')).put(rec))
 }
 
 // ---------------- 正文 ----------------
 
-export async function getOfflineContent(bookId: number, index: number): Promise<OfflineContent | undefined> {
-  return promisify((await store('contents')).get([uid(), bookId, index]))
+export async function getOfflineContent(bookId: number, index: number, userId?: number): Promise<OfflineContent | undefined> {
+  return promisify((await store('contents')).get([uid(userId), bookId, index]))
 }
 
-export async function putOfflineContent(bookId: number, index: number, title: string, content: string) {
-  const rec: OfflineContent = { userId: uid(), bookId, index, title, content, size: content.length * 2 }
+export async function putOfflineContent(bookId: number, index: number, title: string, content: string, userId?: number) {
+  const rec: OfflineContent = { userId: uid(userId), bookId, index, title, content, size: content.length * 2 }
   await promisify((await store('contents', 'readwrite')).put(rec))
 }
 
 /** 已下载的章节序号 */
-export async function offlineContentIndexes(bookId: number): Promise<Set<number>> {
-  const keys = await promisify((await store('contents')).index('byBook').getAllKeys([uid(), bookId]))
+export async function offlineContentIndexes(bookId: number, userId?: number): Promise<Set<number>> {
+  const keys = await promisify((await store('contents')).index('byBook').getAllKeys([uid(userId), bookId]))
   return new Set(keys.map((k) => (k as [number, number, number])[2]))
 }
 
 /** 每本书已下载的章节数和大概占用（字节） */
-export async function offlineStats(): Promise<Map<number, { count: number; size: number }>> {
+export async function offlineStats(userId?: number): Promise<Map<number, { count: number; size: number }>> {
+  const owner = uid(userId)
   const result = new Map<number, { count: number; size: number }>()
   // PDF 等本地书的原文件也算在占用里
-  const files: OfflineFile[] = await promisify((await store('files')).getAll(IDBKeyRange.bound([uid(), -Infinity], [uid(), Infinity])))
+  const files: OfflineFile[] = await promisify((await store('files')).getAll(IDBKeyRange.bound([owner, -Infinity], [owner, Infinity])))
   for (const f of files) result.set(f.bookId, { count: 0, size: f.blob.size })
   const s = await store('contents')
   return new Promise((resolve, reject) => {
-    const req = s.openCursor(IDBKeyRange.bound([uid(), -Infinity, -Infinity], [uid(), Infinity, Infinity]))
+    const req = s.openCursor(IDBKeyRange.bound([owner, -Infinity, -Infinity], [owner, Infinity, Infinity]))
     req.onsuccess = () => {
       const cur = req.result
       if (!cur) return resolve(result)
@@ -186,22 +211,23 @@ export async function offlineStats(): Promise<Map<number, { count: number; size:
 
 // ---------------- 阅读进度 ----------------
 
-export async function getLocalProgress(bookId: number): Promise<LocalProgress | undefined> {
-  return promisify((await store('progress')).get([uid(), bookId]))
+export async function getLocalProgress(bookId: number, userId?: number): Promise<LocalProgress | undefined> {
+  return promisify((await store('progress')).get([uid(userId), bookId]))
 }
 
-export async function putLocalProgress(p: Omit<LocalProgress, 'userId'>) {
-  await promisify((await store('progress', 'readwrite')).put({ ...p, userId: uid() }))
+export async function putLocalProgress(p: Omit<LocalProgress, 'userId'>, userId?: number) {
+  await promisify((await store('progress', 'readwrite')).put({ ...p, userId: uid(userId) }))
 }
 
-export async function listDirtyProgress(): Promise<LocalProgress[]> {
-  const all: LocalProgress[] = await promisify((await store('progress')).index('byUser').getAll(uid()))
+export async function listDirtyProgress(userId?: number): Promise<LocalProgress[]> {
+  const all: LocalProgress[] = await promisify((await store('progress')).index('byUser').getAll(uid(userId)))
   return all.filter((p) => p.dirty)
 }
 
 /** 同步成功后清除 dirty（期间又有新进度时保留） */
-export async function markProgressSynced(bookId: number, time: number) {
+export async function markProgressSynced(bookId: number, time: number, userId?: number) {
+  const owner = uid(userId)
   const s = await store('progress', 'readwrite')
-  const cur: LocalProgress | undefined = await promisify(s.get([uid(), bookId]))
+  const cur: LocalProgress | undefined = await promisify(s.get([owner, bookId]))
   if (cur && cur.time === time && cur.dirty) await promisify(s.put({ ...cur, dirty: false }))
 }

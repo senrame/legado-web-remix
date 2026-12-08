@@ -326,7 +326,7 @@ export const shelfApi = {
   list: () => http.get<Book[]>('/api/shelf'),
   open: (req: OpenBookRequest) => http.post<Book>('/api/shelf/open', req),
   refreshAll: () => http.post<{ message: string }>('/api/shelf/refresh'),
-  get: (id: number) => http.get<Book>(`/api/shelf/${id}`),
+  get: (id: number, signal?: AbortSignal) => http.get<Book>(`/api/shelf/${id}`, signal),
   update: (id: number, data: Partial<Pick<Book, 'name' | 'author' | 'groupId' | 'inShelf' | 'customCoverUrl' | 'customIntro' | 'canUpdate' | 'order' | 'reSegment' | 'removeSameTitle' | 'useReplaceRule'>> & { coverSelection?: Pick<SearchBook, 'sourceId' | 'bookUrl'> }) =>
     http.patch<Book>(`/api/shelf/${id}`, data),
   remove: (id: number) => http.del(`/api/shelf/${id}`),
@@ -335,9 +335,9 @@ export const shelfApi = {
   refresh: (id: number, info = false) => http.post<Book>(`/api/shelf/${id}/refresh${info ? '?info=true' : ''}`),
   /** 本地 TXT 按指定目录规则重新分章；tocUrl 为空字符串时自动选择 */
   setTxtToc: (id: number, tocUrl: string) => http.post<Book>(`/api/shelf/${id}/txt-toc`, { tocUrl }),
-  chapters: (id: number) => http.get<Chapter[]>(`/api/shelf/${id}/chapters`),
-  content: (id: number, index: number, refresh = false) =>
-    http.get<ChapterContent>(`/api/shelf/${id}/content/${index}${refresh ? '?refresh=true' : ''}`),
+  chapters: (id: number, signal?: AbortSignal) => http.get<Chapter[]>(`/api/shelf/${id}/chapters`, signal),
+  content: (id: number, index: number, refresh = false, signal?: AbortSignal) =>
+    http.get<ChapterContent>(`/api/shelf/${id}/content/${index}${refresh ? '?refresh=true' : ''}`, signal),
   /** time：记录进度的时间，传入时服务器只接受比已有进度新的 */
   progress: (id: number, index: number, pos: number, title?: string, time?: number) =>
     http.put<{ ok: boolean; message: string | null }>(`/api/shelf/${id}/progress`, { index, pos, title, time }),

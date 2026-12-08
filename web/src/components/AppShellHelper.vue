@@ -19,6 +19,8 @@ const offline = useOfflineStore()
 const CHECK_INTERVAL_MS = 30 * 60_000
 
 let registration: ServiceWorkerRegistration | undefined
+let updateCheckTimer: ReturnType<typeof setInterval> | null = null
+let initSyncTimer: ReturnType<typeof setTimeout> | null = null
 let lastCheck = Date.now()
 function checkUpdate() {
   if (!registration || !navigator.onLine) return
@@ -31,7 +33,8 @@ const { needRefresh, updateServiceWorker } = useRegisterSW({
   onRegisteredSW(_url, r) {
     registration = r
     if (!r) return
-    setInterval(checkUpdate, CHECK_INTERVAL_MS)
+    if (updateCheckTimer) clearInterval(updateCheckTimer)
+    updateCheckTimer = setInterval(checkUpdate, CHECK_INTERVAL_MS)
     // 发现新版本就先提示（新版本的文件下载完之前还不能刷新，下载完再换成“立即刷新”）；
     // 没有旧版本在控制页面时是第一次安装，不提示
     r.addEventListener('updatefound', () => {
@@ -76,6 +79,14 @@ watch(needRefresh, (v) => {
 
 async function sync(showMessage: boolean) {
   if (!auth.loggedIn) return
+  if (!auth.me) {
+    try {
+      await auth.fetchMe()
+    } catch {
+      return
+    }
+    await offline.init(auth.user?.id)
+  }
   const n = await offline.syncProgress()
   if (showMessage && n) message.success(t('已同步 {0} 本书的离线阅读进度', [n]))
 }
@@ -110,7 +121,10 @@ onMounted(() => {
   window.addEventListener('offline', onOffline)
   document.addEventListener('visibilitychange', onVisible)
   timer = setInterval(probe, 30_000)
-  setTimeout(() => sync(true), 3000)
+  initSyncTimer = setTimeout(() => {
+    initSyncTimer = null
+    sync(true)
+  }, 3000)
 })
 
 onBeforeUnmount(() => {
@@ -118,6 +132,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('offline', onOffline)
   document.removeEventListener('visibilitychange', onVisible)
   if (timer) clearInterval(timer)
+  if (updateCheckTimer) clearInterval(updateCheckTimer)
+  if (initSyncTimer) clearTimeout(initSyncTimer)
 })
 </script>
 
