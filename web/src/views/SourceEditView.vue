@@ -286,7 +286,10 @@ function onBeforeUnload(e: BeforeUnloadEvent) {
   e.returnValue = ''
 }
 window.addEventListener('beforeunload', onBeforeUnload)
-onBeforeUnmount(() => window.removeEventListener('beforeunload', onBeforeUnload))
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', onBeforeUnload)
+  stopDebug()
+})
 
 /** 书源的代理设置：按网站使用管理员设置的代理，或不使用代理 */
 const proxyOptions = computed(() => [
@@ -368,7 +371,8 @@ async function runDebug() {
   if (tab.value === 'json' && !applyJson()) return message.error(t('JSON 格式错误'))
   if (!debugKey.value.trim()) return message.warning(t('请输入调试关键字'))
   controller?.abort()
-  controller = new AbortController()
+  const ctrl = new AbortController()
+  controller = ctrl
   logs.value = []
   debugging.value = true
   // 可编辑时调试当前编辑中的内容，否则调试已保存的书源
@@ -377,20 +381,27 @@ async function runDebug() {
     await sourceApi.debug(
       body,
       (item) => {
+        if (controller !== ctrl) return
         logs.value.push(item)
         nextTick(() => logBox.value && (logBox.value.scrollTop = logBox.value.scrollHeight))
       },
-      controller.signal,
+      ctrl.signal,
     )
   } catch (e: any) {
+    if (controller !== ctrl) return
     if (e.name !== 'AbortError') logs.value.push({ state: -1, msg: e.message })
   } finally {
-    debugging.value = false
+    if (controller === ctrl) {
+      controller = null
+      debugging.value = false
+    }
   }
 }
 
 function stopDebug() {
-  controller?.abort()
+  const ctrl = controller
+  controller = null
+  ctrl?.abort()
   debugging.value = false
 }
 

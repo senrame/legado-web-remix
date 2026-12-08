@@ -11,13 +11,15 @@
  * 书源生成的网页、书源自己网站的网址（服务器标记为 proxy）：网页由这里渲染，网页中的请求、链接和表单
  * 经服务器转发（带书源的 Cookie），避免隔离的 iframe 请求书源网站时跨域失败。
  */
-import { computed, onBeforeUnmount, ref, watch, nextTick } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch, nextTick } from 'vue'
 import { NButton, NDrawer, NDrawerContent, NInput, NModal, NSpace, useMessage } from 'naive-ui'
-import { http, ApiError, getClientId, getToken, proxyImage } from '@/api/http'
+import { authApi } from '@/api'
+import { http, ApiError, getClientId, getToken, isNetworkError, proxyImage } from '@/api/http'
 import CookieHelp from '@/components/CookieHelp.vue'
 import { copyText } from '@/utils/media'
 import { buildPageShim, decodeBase64Text, pageCharset, rewriteNavigation } from '@/utils/pageShim'
 import { useAuthStore } from '@/stores/auth'
+import { useOfflineStore } from '@/stores/offline'
 import { t } from '@/i18n'
 import RemoteScreen from './RemoteScreen.vue'
 
@@ -60,6 +62,7 @@ interface ProxyResponse {
 let pageSeq = 0
 
 const auth = useAuthStore()
+const offline = useOfflineStore()
 const message = useMessage()
 
 const queue = ref<BrowserEvent[]>([])
@@ -89,20 +92,71 @@ const cookie = ref('')
 
 let es: EventSource | null = null
 let retryTimer: ReturnType<typeof setTimeout> | null = null
-/** 连续连不上的次数：连上后清零；达到上限后不再重连，等登录令牌变化（重新登录）时再连 */
 let failures = 0
-const MAX_FAILURES = 3
+let unmounted = false
+let authInvalid = false
+let checkingAuth = false
+
+function retryDelay() {
+  return Math.min(60_000, 3_000 * 2 ** Math.min(failures, 4))
+}
+
+function scheduleReconnect() {
+  if (unmounted || authInvalid || retryTimer || !auth.token) return
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+  const delay = retryDelay()
+  failures++
+  retryTimer = setTimeout(() => {
+    retryTimer = null
+    connect()
+  }, delay)
+}
+
+async function verifyAuthAndReconnect() {
+  const activeToken = auth.token
+  if (unmounted || authInvalid || !activeToken) return
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+  if (!checkingAuth) {
+    checkingAuth = true
+    try {
+      await authApi.me()
+    } catch (err) {
+      if (unmounted || auth.token !== activeToken) return
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        authInvalid = true
+        disconnect()
+        return
+      }
+      if (!isNetworkError(err)) {
+        // 非认证类的临时服务端异常继续走有界退避重连
+      }
+    } finally {
+      checkingAuth = false
+    }
+  }
+  if (!unmounted && !authInvalid && auth.token === activeToken) {
+    scheduleReconnect()
+  }
+}
 
 function connect() {
-  disconnect()
+  if (unmounted || authInvalid) return
   const token = getToken()
-  if (!token) return
-  es = new EventSource(`/api/events?token=${encodeURIComponent(token)}&client=${encodeURIComponent(getClientId())}`)
-  es.onopen = () => {
+  if (!token) {
+    disconnect()
+    return
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+  if (es && es.readyState !== EventSource.CLOSED) return
+  disconnect()
+  const source = new EventSource(`/api/events?token=${encodeURIComponent(token)}&client=${encodeURIComponent(getClientId())}`)
+  es = source
+  source.onopen = () => {
+    if (es !== source) return
     failures = 0
   }
-  es.addEventListener('progress', (event) => {
-    if (!(event instanceof MessageEvent) || typeof event.data !== 'string') return
+  source.addEventListener('progress', (event) => {
+    if (es !== source || !(event instanceof MessageEvent) || typeof event.data !== 'string') return
     try {
       const value: unknown = JSON.parse(event.data)
       window.dispatchEvent(new CustomEvent('legado:progress', { detail: value }))
@@ -110,18 +164,20 @@ function connect() {
       if (!(error instanceof SyntaxError)) throw error
     }
   })
-  es.addEventListener('browser', (e) => {
+  source.addEventListener('browser', (e) => {
+    if (es !== source) return
     try {
       onEvent(JSON.parse((e as MessageEvent).data) as BrowserEvent)
     } catch {
       /* ignore */
     }
   })
-  es.onerror = () => {
-    // 断线后浏览器会自动重连；连接被关闭（例如登录过期）时稍后手动重连
-    if (es?.readyState === EventSource.CLOSED) {
+  source.onerror = () => {
+    if (es !== source) return
+    // 断线后浏览器会自动重连；连接被关闭时先核实认证状态，有效时按有界退避重连，失效时停止重试
+    if (source.readyState === EventSource.CLOSED) {
       disconnect()
-      if (++failures < MAX_FAILURES) retryTimer = setTimeout(connect, 15_000)
+      void verifyAuthAndReconnect()
     }
   }
 }
@@ -133,16 +189,48 @@ function disconnect() {
   es = null
 }
 
+function reconnectIfNeeded() {
+  if (unmounted || authInvalid || !auth.token) return
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+  if (es && es.readyState !== EventSource.CLOSED) return
+  failures = 0
+  connect()
+}
+
+function onOnline() {
+  reconnectIfNeeded()
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') reconnectIfNeeded()
+}
+
 watch(
   () => auth.token,
   (t) => {
+    authInvalid = false
     failures = 0
+    disconnect()
     if (t) connect()
-    else disconnect()
   },
   { immediate: true },
 )
-onBeforeUnmount(disconnect)
+watch(
+  () => offline.online,
+  (on) => {
+    if (on) reconnectIfNeeded()
+  },
+)
+onMounted(() => {
+  window.addEventListener('online', onOnline)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+})
+onBeforeUnmount(() => {
+  unmounted = true
+  window.removeEventListener('online', onOnline)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  disconnect()
+})
 
 /** 同一个书源的提示 10 秒内只显示一次（搜索时多个请求可能接连触发） */
 const noticeShown = new Map<string, number>()
@@ -569,6 +657,7 @@ const captchaSrc = computed(() =>
       v-else-if="current?.type === 'browser' && current.remote"
       :key="current.token"
       :token="current.token"
+      :closing="submitting"
       @mode="(d: boolean) => (remoteDesktop = d)"
       @challenge="(active: boolean) => (challenge = active)"
     />

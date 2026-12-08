@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { NAlert, NButton, NCheckbox, NEmpty, NInput, NModal, NSelect, NSpace, useDialog, useMessage } from 'naive-ui'
 import { aiApi, sourceApi, type AiModel, type AiRepairDiff, type AiRepairStage } from '@/api'
 import { parseAiRepairEvent } from '@/api/aiEvents'
@@ -239,9 +239,10 @@ watch([show, () => props.sourceId, () => props.explore], async ([open, sourceId,
     if (session !== sessionId) return
     models.value = list
     if (!models.value.some((m) => m.id === modelId.value)) modelId.value = models.value[0]?.id ?? null
-  } catch (e) { if (session !== sessionId) return; if (e instanceof Error) error.value = e.message; else throw e }
+  } catch (e) { if (session !== sessionId) return; failed.value = true; if (e instanceof Error) error.value = e.message; else throw e; return }
   if (props.queue?.autoStart && props.sourceId !== undefined) void start()
 })
+onDeactivated(() => { sessionId++; stop(); show.value = false })
 onBeforeUnmount(() => { sessionId++; controller?.abort(); stopTimer() })
 async function start(confirmed: boolean | MouseEvent = false) {
   const chosen = modelId.value
@@ -327,7 +328,7 @@ async function start(confirmed: boolean | MouseEvent = false) {
       ...(props.explore && category.value ? { exploreUrl: category.value } : { keyword: testKeyword.value }),
       ...(token ? { confirmationToken: token } : {}) }, onEvent, abort.signal)
     else if (chosen !== null) await aiApi.create({ url: siteUrl.value, keyword: testKeyword.value, modelId: chosen, ...(token ? { confirmationToken: token } : {}) }, onEvent, abort.signal)
-    if (session === sessionId && !result.value && !failed.value) error.value = t('修复未完成')
+    if (session === sessionId && !result.value && !failed.value) { failed.value = true; error.value = t('修复未完成'); failRunningStages() }
   } catch (e) {
     if (session !== sessionId) return
     failed.value = true

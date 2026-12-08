@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, triggerRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NButton, NEmpty, NIcon, NInput, NInputGroup, NProgress, NSelect, NSwitch, NModal, NTag, NVirtualList, useDialog, useMessage } from 'naive-ui'
 import { SearchOutline, StopCircleOutline } from '@vicons/ionicons5'
@@ -89,7 +89,9 @@ onMounted(() => {
   if (resultsEl.value) resizeObserver?.observe(resultsEl.value)
   window.addEventListener('resize', fitList)
 })
+onDeactivated(stop)
 onBeforeUnmount(() => {
+  stop()
   resizeObserver?.disconnect()
   window.removeEventListener('resize', fitList)
 })
@@ -154,11 +156,13 @@ async function search() {
   errors.value = []
   progress.value = { done: 0, total: 0 }
   searching.value = true
-  controller = new AbortController()
+  const ctrl = new AbortController()
+  controller = ctrl
   try {
     await searchApi.search(
       { key, ...scopeParams() },
       (e) => {
+        if (controller !== ctrl) return
         if (e.type === 'books') {
           const map = results.value
           for (const b of e.books) {
@@ -181,18 +185,23 @@ async function search() {
           if (e.error) errors.value.push({ source: e.source, error: e.error })
         }
       },
-      controller.signal,
+      ctrl.signal,
     )
   } catch (e: any) {
+    if (controller !== ctrl) return
     if (e.name !== 'AbortError') message.error(e.message)
   } finally {
-    searching.value = false
+    if (controller === ctrl) {
+      controller = null
+      searching.value = false
+    }
   }
 }
 
 function stop() {
-  controller?.abort()
+  const ctrl = controller
   controller = null
+  ctrl?.abort()
   searching.value = false
 }
 

@@ -43,7 +43,11 @@ const vars = computed(() => ({
   '--rv-text': props.theme?.text ?? 'var(--n-text-color)',
 }))
 
+let requestSeq = 0
+
 function reset() {
+  requestSeq++
+  loading.value = false
   items.value = []
   page.value = 1
   cursor.value = null
@@ -54,20 +58,23 @@ function reset() {
 }
 
 async function load(next = false) {
-  if (loading.value) return
+  if (next && loading.value) return
+  const seq = next ? requestSeq : ++requestSeq
   loading.value = true
   error.value = ''
   try {
     const p = next ? page.value + 1 : 1
     const r = await reviewApi.detail(props.bookId, props.chapterIndex, props.para, props.paraData, p, next ? cursor.value : null)
+    if (seq !== requestSeq) return
     items.value = next ? [...items.value, ...r.items] : r.items
     page.value = p
     cursor.value = r.nextCursor
     hasMore.value = r.hasMore
   } catch (e: any) {
+    if (seq !== requestSeq) return
     error.value = e.message
   } finally {
-    loading.value = false
+    if (seq === requestSeq) loading.value = false
   }
 }
 
@@ -117,6 +124,7 @@ function expand(item: ReviewItem, i: number) {
 }
 
 async function loadReplies(item: ReviewItem, i: number) {
+  const seq = requestSeq
   const k = key(item, i)
   const state = moreReplies.value.get(k) ?? { items: [], page: 0, done: false, loading: false }
   if (state.loading) return
@@ -124,14 +132,17 @@ async function loadReplies(item: ReviewItem, i: number) {
   moreReplies.value = new Map(moreReplies.value).set(k, state)
   try {
     const r = await reviewApi.replies(props.bookId, props.chapterIndex, props.para, item.id!, props.paraData, state.page + 1)
+    if (seq !== requestSeq) return
     const seen = new Set(allReplies(item, i).map((x) => x.id))
     const fresh = r.items.filter((x) => !x.id || !seen.has(x.id))
     state.items = [...state.items, ...fresh]
     state.page++
     state.done = !r.hasMore || fresh.length === 0
   } catch {
+    if (seq !== requestSeq) return
     state.done = true
   } finally {
+    if (seq !== requestSeq) return
     state.loading = false
     moreReplies.value = new Map(moreReplies.value).set(k, state)
     expanded.value = new Set(expanded.value).add(k)
@@ -243,7 +254,7 @@ function close() {
           </template>
           <div v-else-if="error" class="end error">
             {{ t('加载失败：{0}', [error]) }}
-            <n-button size="tiny" round @click="load(page > 1 && items.length > 0)">{{ t('重试') }}</n-button>
+            <n-button size="tiny" round @click="load(items.length > 0)">{{ t('重试') }}</n-button>
           </div>
           <div v-else-if="!items.length" class="end">{{ t('还没有评论') }}</div>
           <div v-else-if="!hasMore" class="end">{{ t('— 已经到底了 —') }}</div>

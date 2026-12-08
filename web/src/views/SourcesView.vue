@@ -3,7 +3,7 @@ import { useIsMobile } from '@/composables/useIsMobile'
 import { useSourceGroups } from '@/composables/useSourceGroups'
 import { useSourceImport } from '@/composables/useSourceImport'
 import { mobileColumns, type RowAction } from '@/utils/mobileTable'
-import { computed, h, onMounted, reactive, ref, watch, type Component } from 'vue'
+import { computed, h, onActivated, onBeforeUnmount, onMounted, reactive, ref, watch, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   NButton, NDataTable, NDropdown, NIcon, NInput, NModal, NSelect, NSpace, NSwitch, NTabs, NTabPane, NTag,
@@ -19,7 +19,7 @@ import SourceCheckModal from '@/components/SourceCheckModal.vue'
 import AiRepairModal from '@/components/AiRepairModal.vue'
 import SourceImportPreview from '@/components/SourceImportPreview.vue'
 import SourceSubscriptionPanel from '@/components/SourceSubscriptionPanel.vue'
-import { sourceApi } from '@/api'
+import { onSourceMutation, sourceApi } from '@/api'
 import type { SourceSummary } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
 import { getToken } from '@/api/http'
@@ -99,11 +99,22 @@ async function publish(mode: 'incremental' | 'overwrite') {
 
 const canAdd = computed(() => auth.me?.canAddSource ?? false)
 
+let needsReload = false
+const stopSourceMutation = onSourceMutation(() => { needsReload = true })
+onBeforeUnmount(stopSourceMutation)
+
 /** 只负责取数据；失败时抛给调用方，订阅面板可据此区分“操作成功但刷新失败” */
 async function reloadSources() {
   loading.value = true
   try {
     sources.value = await sourceApi.list(true)
+    needsReload = false
+    if (checked.value.length) {
+      const validIds = new Set(sources.value.map((s) => s.id))
+      checked.value = checked.value.filter((id) => validIds.has(id))
+    }
+    const maxPage = Math.max(1, Math.ceil(filtered.value.length / pagination.pageSize))
+    if (pagination.page > maxPage) pagination.page = maxPage
   } finally {
     loading.value = false
   }
@@ -118,6 +129,9 @@ async function load() {
 }
 onMounted(() => {
   load()
+})
+onActivated(() => {
+  if (needsReload && !loading.value) load()
 })
 
 const {

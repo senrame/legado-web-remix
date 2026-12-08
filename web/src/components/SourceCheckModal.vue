@@ -25,8 +25,17 @@ const results = ref<SourceCheckResult[]>([])
 const progress = ref({ done: 0, total: 0 })
 const activeChecks = ref(new Map<number, { name: string; stage: string; started: number }>())
 const now = ref(Date.now())
-const clock = window.setInterval(() => { now.value = Date.now() }, 1000)
-onBeforeUnmount(() => window.clearInterval(clock))
+let clock: number | null = null
+function startClock() {
+  now.value = Date.now()
+  if (clock !== null) return
+  clock = window.setInterval(() => { now.value = Date.now() }, 1000)
+}
+function stopClock() {
+  if (clock === null) return
+  window.clearInterval(clock)
+  clock = null
+}
 function activeStage(stage: string) {
   switch (stage) {
     case 'search': return t('搜索')
@@ -37,6 +46,7 @@ function activeStage(stage: string) {
   }
 }
 let controller: AbortController | null = null
+let hasCheckedResults = false
 
 const failed = computed(() => results.value.filter((r) => !r.ok))
 const passed = computed(() => results.value.filter((r) => r.ok))
@@ -89,7 +99,9 @@ watch(show, (v) => {
 
 async function start() {
   controller?.abort()
-  controller = new AbortController()
+  const ctrl = new AbortController()
+  controller = ctrl
+  hasCheckedResults = false
   results.value = []
   category.value = 'all'
   repaired.value = new Set()
@@ -98,35 +110,51 @@ async function start() {
   running.value = true
   activeChecks.value.clear()
   queue.clear()
+  startClock()
   try {
     await sourceApi.check(
       props.ids,
       keyword.value.trim(),
       (e) => {
+        if (controller !== ctrl) return
         if (e.type === 'progress') {
           const p = e.progress
           activeChecks.value.set(p.id, { name: p.name, stage: p.stage, started: Date.now() - p.elapsed })
           return
         }
         if (e.type !== 'result') return
+        hasCheckedResults = true
         activeChecks.value.delete(e.result.id)
         results.value.push(e.result)
         progress.value = { done: e.done, total: e.total }
       },
-      controller.signal,
+      ctrl.signal,
     )
   } catch (e: any) {
+    if (controller !== ctrl) return
     if (e.name !== 'AbortError') message.error(e.message)
   } finally {
-    running.value = false
-    activeChecks.value.clear()
-    controller = null
-    emit('done')
+    if (controller === ctrl) {
+      running.value = false
+      activeChecks.value.clear()
+      controller = null
+      hasCheckedResults = false
+      stopClock()
+      emit('done')
+    }
   }
 }
 
 function stop() {
-  controller?.abort()
+  const ctrl = controller
+  const shouldRefresh = ctrl !== null && hasCheckedResults
+  controller = null
+  hasCheckedResults = false
+  ctrl?.abort()
+  running.value = false
+  activeChecks.value.clear()
+  stopClock()
+  if (shouldRefresh) emit('done')
 }
 onDeactivated(() => { stop(); show.value = false })
 onBeforeUnmount(stop)

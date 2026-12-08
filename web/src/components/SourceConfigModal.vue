@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import {
   NAlert, NButton, NEmpty, NInput, NModal, NSelect, NSpace, NSpin, NSwitch, NTabs, NTabPane, useMessage,
 } from 'naive-ui'
 import { sourceApi, sourceLoginApi } from '@/api'
 import type { LoginConfig, LoginV2Render, RowUi } from '@/api/types'
+import { onAuthLogout, useAuthStore } from '@/stores/auth'
 import { useScriptEffects } from '@/utils/effects'
 import CookieHelp from '@/components/CookieHelp.vue'
 import { flexItemStyle } from '@/utils/flex'
@@ -15,6 +16,7 @@ const props = defineProps<{ show: boolean; sourceId: number | null; rss?: boolea
 const rssLogin = sourceLoginApi('/api/rss')
 const api = computed(() => props.rss ? rssLogin : sourceApi)
 const emit = defineEmits<{ (e: 'update:show', v: boolean): void }>()
+const auth = useAuthStore()
 const message = useMessage()
 const effects = useScriptEffects()
 
@@ -26,46 +28,196 @@ const form = reactive<Record<string, string>>({})
 const variable = ref('')
 const tab = ref('login')
 const running = ref<string | null>(null)
+const cookieUrl = ref('')
+const cookieText = ref('')
+const cookieInfo = ref<{ url: string; domain: string; cookie: string } | null>(null)
+const cookieSaving = ref(false)
+const webLogging = ref(false)
 
 // v2 状态
 const v2 = ref<LoginV2Render | null>(null)
 const v2Errors = ref<Record<string, string>>({})
 const countdowns = reactive<Record<string, number>>({})
+type LoginApi = ReturnType<typeof sourceLoginApi>
+
+interface PendingV1Save {
+  uid: number | null
+  sourceId: number
+  rss: boolean
+  api: LoginApi
+  data: Record<string, string>
+}
+
 let timer: ReturnType<typeof setInterval> | null = null
+let saveTimer: ReturnType<typeof setTimeout> | null = null
+let pendingSave: PendingV1Save | null = null
+const sourceOpQueue = new Map<string, Promise<void>>()
+let loadSeq = 0
+let cookieSeq = 0
+let fillingDepth = 0
+
+function withFillingForm(fn: () => void) {
+  fillingDepth++
+  try {
+    fn()
+  } finally {
+    void nextTick(() => {
+      if (fillingDepth > 0) fillingDepth--
+    })
+  }
+}
+
+const saveKey = (uid: number | null, rss: boolean, sourceId: number) => `${uid ?? 'anon'}:${rss ? 'rss' : 'src'}:${sourceId}`
+
+function enqueueSourceOp<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = sourceOpQueue.get(key)
+  const run = (prev ? prev.catch(() => {}) : Promise.resolve()).then(fn)
+  const tail = run.then(() => {}, () => {})
+  sourceOpQueue.set(key, tail)
+  void tail.finally(() => {
+    if (sourceOpQueue.get(key) === tail) sourceOpQueue.delete(key)
+  })
+  return run
+}
+
+function isCurrentSession(seq: number, ownerUid: number | null, sourceId: number, isRss: boolean) {
+  return (
+    seq === loadSeq &&
+    props.show &&
+    props.sourceId === sourceId &&
+    !!props.rss === isRss &&
+    auth.loggedIn &&
+    (auth.user?.id ?? null) === ownerUid
+  )
+}
+
+function resetTransientState() {
+  saving.value = false
+  running.value = null
+  webLogging.value = false
+  cookieSaving.value = false
+}
+
+function clearCountdowns() {
+  if (timer) clearInterval(timer)
+  timer = null
+  Object.keys(countdowns).forEach((k) => delete countdowns[k])
+}
+
+function discardPendingSave() {
+  if (saveTimer) clearTimeout(saveTimer)
+  saveTimer = null
+  pendingSave = null
+}
+
+function flushPendingSave(): Promise<void> | undefined {
+  if (saveTimer) clearTimeout(saveTimer)
+  saveTimer = null
+  const task = pendingSave
+  pendingSave = null
+  if (!task) return undefined
+  if (!auth.loggedIn || (auth.user?.id ?? null) !== task.uid) return undefined
+  const key = saveKey(task.uid, task.rss, task.sourceId)
+  return enqueueSourceOp(key, async () => {
+    if (!auth.loggedIn || (auth.user?.id ?? null) !== task.uid) return
+    await task.api.saveLoginInfo(task.sourceId, task.data)
+  }).catch((e: unknown) => {
+    message.error(e instanceof Error ? e.message : t('执行失败'))
+  })
+}
 
 function resetForm() {
   Object.keys(form).forEach((k) => delete form[k])
 }
 
+const stopAuthLogout = onAuthLogout(() => {
+  loadSeq++
+  cookieSeq++
+  resetTransientState()
+  discardPendingSave()
+  clearCountdowns()
+})
+
 async function load() {
-  if (!props.sourceId) return
+  void flushPendingSave()
+  if (!props.sourceId || !auth.loggedIn) return
+  const sourceId = props.sourceId
+  const isRss = !!props.rss
+  const targetApi = api.value
+  const ownerUid = auth.user?.id ?? null
+  const seq = ++loadSeq
+  cookieSeq++
+  resetTransientState()
+  clearCountdowns()
   loading.value = true
   config.value = null
   v2.value = null
+  v2Errors.value = {}
   effects.openLinks.value = []
-  resetForm()
+  withFillingForm(resetForm)
   try {
-    const c = await api.value.loginConfig(props.sourceId)
+    const pendingInFlight = sourceOpQueue.get(saveKey(ownerUid, isRss, sourceId))
+    if (pendingInFlight) {
+      await pendingInFlight
+      if (!isCurrentSession(seq, ownerUid, sourceId, isRss)) return
+    }
+    const c = await targetApi.loginConfig(sourceId)
+    if (!isCurrentSession(seq, ownerUid, sourceId, isRss)) return
     config.value = c
     variable.value = c.variable
     cookieInfo.value = null
     cookieUrl.value = ''
     cookieText.value = ''
     if (c.mode === 'v1') fillV1(c.loginUi, c.loginInfo)
-    if (c.mode === 'v2') await renderV2(null)
+    if (c.mode === 'v2') await renderV2(null, seq, ownerUid, sourceId, targetApi, isRss)
+    if (!isCurrentSession(seq, ownerUid, sourceId, isRss)) return
     tab.value = c.mode === 'none' ? 'variable' : 'login'
     // 登录地址是网址（没有登录按钮）：显示已保存的 Cookie
-    if (c.loginUrl && !c.loginUi.length) loadCookie()
+    if (c.loginUrl && !c.loginUi.length) loadCookie(seq, ownerUid, sourceId, targetApi)
   } catch (e: any) {
+    if (!isCurrentSession(seq, ownerUid, sourceId, isRss)) return
     message.error(e.message)
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
-watch(() => [props.show, props.sourceId], () => props.show && load(), { immediate: true })
+watch(
+  () => auth.user?.id,
+  (next, prev) => {
+    if (next === prev) return
+    loadSeq++
+    cookieSeq++
+    resetTransientState()
+    discardPendingSave()
+    clearCountdowns()
+    if (props.show && auth.loggedIn) load()
+  },
+)
 
-onBeforeUnmount(() => timer && clearInterval(timer))
+watch(
+  () => [props.show, props.sourceId, !!props.rss],
+  () => {
+    if (props.show) load()
+    else {
+      void flushPendingSave()
+      loadSeq++
+      cookieSeq++
+      resetTransientState()
+      clearCountdowns()
+    }
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  void flushPendingSave()
+  stopAuthLogout()
+  loadSeq++
+  cookieSeq++
+  resetTransientState()
+  clearCountdowns()
+})
 
 // ---------------- v1 ----------------
 
@@ -74,13 +226,13 @@ function chars(row: RowUi): string[] {
 }
 
 function fillV1(rows: RowUi[], stored: Record<string, string>) {
-  fillingForm = true
-  setTimeout(() => (fillingForm = false))
-  for (const row of rows) {
-    if (row.type === 'button' || row.type === 'label') continue
-    const fallback = row.type === 'select' || row.type === 'toggle' ? chars(row)[0] ?? '' : ''
-    form[row.name] = stored[row.name] ?? row.default ?? fallback
-  }
+  withFillingForm(() => {
+    for (const row of rows) {
+      if (row.type === 'button' || row.type === 'label') continue
+      const fallback = row.type === 'select' || row.type === 'toggle' ? chars(row)[0] ?? '' : ''
+      form[row.name] = stored[row.name] ?? row.default ?? fallback
+    }
+  })
 }
 
 function label(row: RowUi) {
@@ -104,46 +256,76 @@ function v1Data(): Record<string, string> {
 }
 
 /** 处理 v1 脚本返回的界面副作用 */
-async function applyV1(r: any) {
+async function applyV1(r: any, seq: number, ownerUid: number | null, sourceId: number, isRss: boolean) {
   await effects.apply(r)
+  if (!isCurrentSession(seq, ownerUid, sourceId, isRss)) return
   if (r.uiData) {
-    fillingForm = true
-    setTimeout(() => (fillingForm = false))
-    Object.entries(r.uiData as Record<string, string | null>).forEach(([k, v]) => (form[k] = v ?? ''))
+    withFillingForm(() => {
+      Object.entries(r.uiData as Record<string, string | null>).forEach(([k, v]) => (form[k] = v ?? ''))
+    })
   }
   if (r.events?.includes('reLoginView')) {
     const keep = { ...form }
     await load()
-    Object.assign(form, keep)
+    if (!props.show || props.sourceId !== sourceId || !!props.rss !== isRss || !auth.loggedIn || (auth.user?.id ?? null) !== ownerUid) return
+    withFillingForm(() => {
+      Object.assign(form, keep)
+    })
   }
 }
 
 async function doLogin() {
-  if (!props.sourceId) return
+  if (!props.sourceId || !auth.loggedIn || saving.value) return
+  const seq = loadSeq
+  const ownerUid = auth.user?.id ?? null
+  const sourceId = props.sourceId
+  const isRss = !!props.rss
+  const targetApi = api.value
+  const payload = v1Data()
+  const key = saveKey(ownerUid, isRss, sourceId)
+  discardPendingSave()
   saving.value = true
   try {
-    const r = await api.value.login(props.sourceId, v1Data())
-    await applyV1(r)
+    const r = await enqueueSourceOp(key, async () => {
+      if (!auth.loggedIn || (auth.user?.id ?? null) !== ownerUid) return null
+      return targetApi.login(sourceId, payload)
+    })
+    if (!r || !isCurrentSession(seq, ownerUid, sourceId, isRss)) return
+    await applyV1(r, seq, ownerUid, sourceId, isRss)
+    if (!isCurrentSession(seq, ownerUid, sourceId, isRss)) return
     r.ok ? message.success(r.message || t('已保存')) : message.error(r.message || t('登录失败'))
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrentSession(seq, ownerUid, sourceId, isRss)) message.error(e.message)
   } finally {
-    saving.value = false
+    if (seq === loadSeq) saving.value = false
   }
 }
 
 async function runV1Action(row: RowUi, isLongClick = false) {
-  if (!props.sourceId || !row.action) return
+  if (!props.sourceId || !row.action || !auth.loggedIn || running.value) return
+  const seq = loadSeq
+  const ownerUid = auth.user?.id ?? null
+  const sourceId = props.sourceId
+  const isRss = !!props.rss
+  const targetApi = api.value
+  const payload = v1Data()
+  const key = saveKey(ownerUid, isRss, sourceId)
+  discardPendingSave()
   running.value = row.name
   try {
-    const r = await api.value.action(props.sourceId, row.action, v1Data(), isLongClick)
-    await applyV1(r)
+    const r = await enqueueSourceOp(key, async () => {
+      if (!auth.loggedIn || (auth.user?.id ?? null) !== ownerUid) return null
+      return targetApi.action(sourceId, row.action!, payload, isLongClick)
+    })
+    if (!r || !isCurrentSession(seq, ownerUid, sourceId, isRss)) return
+    await applyV1(r, seq, ownerUid, sourceId, isRss)
+    if (!isCurrentSession(seq, ownerUid, sourceId, isRss)) return
     // 与 App 相同：按钮函数的返回值不使用（提示由 java.toast 给出，打开网页用 java.openUrl / startBrowser）
     if (!r.ok) return message.error(r.message || t('执行失败'))
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrentSession(seq, ownerUid, sourceId, isRss)) message.error(e.message)
   } finally {
-    running.value = null
+    if (seq === loadSeq && running.value === row.name) running.value = null
   }
 }
 
@@ -165,21 +347,31 @@ function onRelease(row: RowUi) {
 
 // ---------------- v2 ----------------
 
-async function renderV2(state: string | null) {
-  if (!props.sourceId) return
-  const r = await api.value.loginV2Render(props.sourceId, state)
+async function renderV2(
+  state: string | null,
+  seq = loadSeq,
+  ownerUid = auth.user?.id ?? null,
+  sourceId = props.sourceId,
+  targetApi = api.value,
+  isRss = !!props.rss,
+) {
+  if (!sourceId) return
+  const r = await targetApi.loginV2Render(sourceId, state)
+  if (!isCurrentSession(seq, ownerUid, sourceId, isRss)) return
   applyV2Render(r)
 }
 
 function applyV2Render(r: LoginV2Render) {
   v2.value = r
-  for (const row of r.rows) {
-    if (!row.key) continue
-    // 与 App 一致：渲染值 > 本次输入 > 已保存值
-    const value = row.value ?? form[row.key] ?? r.stored[row.key]
-    const fallback = row.type === 'select' ? row.options?.[0] ?? '' : row.type === 'toggle' ? 'false' : ''
-    form[row.key] = value ?? fallback
-  }
+  withFillingForm(() => {
+    for (const row of r.rows) {
+      if (!row.key) continue
+      // 与 App 一致：渲染值 > 本次输入 > 已保存值
+      const value = row.value ?? form[row.key] ?? r.stored[row.key]
+      const fallback = row.type === 'select' ? row.options?.[0] ?? '' : row.type === 'toggle' ? 'false' : ''
+      form[row.key] = value ?? fallback
+    }
+  })
 }
 
 function v2Form(): Record<string, string> {
@@ -191,12 +383,21 @@ function v2Form(): Record<string, string> {
 }
 
 async function dispatchV2(row: RowUi) {
-  if (!props.sourceId || !row.action || running.value || (countdowns[row.action] ?? 0) > 0) return
+  if (!props.sourceId || !row.action || !auth.loggedIn || running.value || (countdowns[row.action] ?? 0) > 0) return
+  const seq = loadSeq
+  const ownerUid = auth.user?.id ?? null
+  const sourceId = props.sourceId
+  const isRss = !!props.rss
+  const targetApi = api.value
+  const state = v2.value?.state ?? null
+  const payload = v2Form()
   running.value = row.action
   v2Errors.value = {}
   try {
-    const r = await api.value.loginV2Action(props.sourceId, row.action, v2.value?.state ?? null, v2Form())
+    const r = await targetApi.loginV2Action(sourceId, row.action, state, payload)
+    if (!isCurrentSession(seq, ownerUid, sourceId, isRss)) return
     await effects.apply(r.effects)
+    if (!isCurrentSession(seq, ownerUid, sourceId, isRss)) return
     if (!r.ok) return message.error(r.message || t('执行失败'))
     v2Errors.value = r.errors || {}
     if (r.close) {
@@ -209,9 +410,9 @@ async function dispatchV2(row: RowUi) {
     }
     if (r.render) applyV2Render(r.render)
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrentSession(seq, ownerUid, sourceId, isRss)) message.error(e.message)
   } finally {
-    running.value = null
+    if (seq === loadSeq && running.value === row.action) running.value = null
   }
 }
 
@@ -253,49 +454,60 @@ const showLoginButton = computed(() => {
 })
 
 // v1 表单修改后自动保存（加载表单、脚本回填时不保存）
-let fillingForm = false
-let saveTimer: ReturnType<typeof setTimeout> | null = null
 watch(form, () => {
-  if (fillingForm || loading.value || config.value?.mode !== 'v1' || !props.sourceId) return
+  if (fillingDepth > 0 || loading.value || config.value?.mode !== 'v1' || !props.sourceId || !auth.loggedIn) return
   if (saveTimer) clearTimeout(saveTimer)
-  const id = props.sourceId
-  const data = v1Data()
-  const targetApi = api.value
+  pendingSave = {
+    uid: auth.user?.id ?? null,
+    sourceId: props.sourceId,
+    rss: !!props.rss,
+    api: api.value,
+    data: v1Data(),
+  }
   saveTimer = setTimeout(() => {
-    targetApi.saveLoginInfo(id, data).catch((e: unknown) => message.error(e instanceof Error ? e.message : t('执行失败')))
+    void flushPendingSave()
   }, 600)
 })
 
 // ---------------- Cookie ----------------
 
-const cookieUrl = ref('')
-const cookieText = ref('')
-const cookieInfo = ref<{ url: string; domain: string; cookie: string } | null>(null)
-const cookieSaving = ref(false)
-
-async function loadCookie() {
-  if (props.sourceId == null) return
+async function loadCookie(
+  activeLoad = loadSeq,
+  ownerUid = auth.user?.id ?? null,
+  sourceId = props.sourceId,
+  targetApi = api.value,
+) {
+  if (sourceId == null) return
+  const seq = ++cookieSeq
   try {
-    cookieInfo.value = await api.value.getCookie(props.sourceId, cookieUrl.value || undefined)
-    if (!cookieUrl.value) cookieUrl.value = cookieInfo.value.url
+    const info = await targetApi.getCookie(sourceId, cookieUrl.value || undefined)
+    if (seq !== cookieSeq || activeLoad !== loadSeq || props.sourceId !== sourceId || !auth.loggedIn || (auth.user?.id ?? null) !== ownerUid) return
+    cookieInfo.value = info
+    if (!cookieUrl.value) cookieUrl.value = info.url
   } catch (e: any) {
+    if (seq !== cookieSeq || activeLoad !== loadSeq || !auth.loggedIn || (auth.user?.id ?? null) !== ownerUid) return
     message.error(e.message)
   }
 }
 
-
-const webLogging = ref(false)
-
 /** 在远程浏览器中打开登录页，完成后刷新已保存的 Cookie */
 async function webLogin() {
-  if (!props.sourceId) return
+  if (!props.sourceId || !auth.loggedIn || webLogging.value) return
+  const seq = loadSeq
+  const ownerUid = auth.user?.id ?? null
+  const sourceId = props.sourceId
+  const isRss = !!props.rss
+  const targetApi = api.value
   webLogging.value = true
   try {
     const before = cookieInfo.value?.cookie || ''
-    const r = await api.value.webLogin(props.sourceId)
+    const r = await targetApi.webLogin(sourceId)
+    if (!isCurrentSession(seq, ownerUid, sourceId, isRss)) return
     await effects.apply(r)
+    if (!isCurrentSession(seq, ownerUid, sourceId, isRss)) return
     if (!r.ok && r.message) message.error(r.message)
-    await loadCookie()
+    await loadCookie(seq, ownerUid, sourceId, targetApi)
+    if (!isCurrentSession(seq, ownerUid, sourceId, isRss)) return
     // 告诉用户结果（有的书源不靠 Cookie 登录，如在请求头里带令牌）
     if (r.ok) {
       const after = cookieInfo.value?.cookie || ''
@@ -303,31 +515,44 @@ async function webLogin() {
       else if (!after) message.warning(t('登录页没有写入 Cookie'))
     }
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrentSession(seq, ownerUid, sourceId, isRss)) message.error(e.message)
   } finally {
-    webLogging.value = false
+    if (seq === loadSeq) webLogging.value = false
   }
 }
 
 async function saveCookie() {
-  if (props.sourceId == null) return
+  if (props.sourceId == null || !auth.loggedIn || cookieSaving.value) return
   if (!cookieText.value.trim()) return message.warning(t('请先粘贴 Cookie'))
+  const seq = loadSeq
+  const ownerUid = auth.user?.id ?? null
+  const sourceId = props.sourceId
+  const isRss = !!props.rss
+  const targetApi = api.value
+  const nextCookie = cookieText.value
+  const targetUrl = cookieUrl.value || undefined
   cookieSaving.value = true
   try {
-    cookieInfo.value = await api.value.setCookie(props.sourceId, cookieText.value, cookieUrl.value || undefined)
+    const saved = await targetApi.setCookie(sourceId, nextCookie, targetUrl)
+    if (!isCurrentSession(seq, ownerUid, sourceId, isRss)) return
+    cookieInfo.value = saved
     cookieText.value = ''
     message.success(t('已保存到 {0}', [cookieInfo.value.domain]))
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrentSession(seq, ownerUid, sourceId, isRss)) message.error(e.message)
   } finally {
-    cookieSaving.value = false
+    if (seq === loadSeq) cookieSaving.value = false
   }
 }
 
 async function saveVariable() {
-  if (!props.sourceId) return
-  await api.value.setVariable(props.sourceId, variable.value)
-  message.success(t('变量已保存'))
+  if (!props.sourceId || !auth.loggedIn) return
+  const seq = loadSeq
+  const ownerUid = auth.user?.id ?? null
+  const sourceId = props.sourceId
+  const isRss = !!props.rss
+  await api.value.setVariable(sourceId, variable.value)
+  if (isCurrentSession(seq, ownerUid, sourceId, isRss)) message.success(t('变量已保存'))
 }
 
 </script>

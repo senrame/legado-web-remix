@@ -9,7 +9,7 @@ import { t } from '@/i18n'
  * 远程浏览器：网页在服务器上的浏览器里打开，这里显示实时画面，
  * 并把点击、滚动、输入转发给浏览器（坐标按网页视口的 CSS 像素换算）
  */
-const props = defineProps<{ token: string }>()
+const props = defineProps<{ token: string; closing?: boolean }>()
 /** 切换手机版 / 电脑版（电脑版时弹窗加宽） */
 const emit = defineEmits<{ (e: 'mode', desktop: boolean): void; (e: 'challenge', active: boolean): void }>()
 const message = useMessage()
@@ -32,16 +32,22 @@ const desktop = ref(false)
 const touch = typeof window !== 'undefined' && matchMedia('(pointer: coarse)').matches
 
 let ws: WebSocket | null = null
+let unmounted = false
+let closingByUs = false
 
 function connect() {
+  if (unmounted) return
   const el = stage.value
   const w = Math.round(el?.clientWidth || 400)
   const h = Math.round(el?.clientHeight || 600)
   // 网页视口跟着画面区域的大小；令牌经 ?token= 传（WebSocket 不能自定义请求头）
   const q = new URLSearchParams({ token: getToken(), w: String(w), h: String(h) })
   const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-  ws = new WebSocket(`${proto}://${location.host}/api/browser/${encodeURIComponent(props.token)}/screen?${q}`)
-  ws.onmessage = (e) => {
+  const sock = new WebSocket(`${proto}://${location.host}/api/browser/${encodeURIComponent(props.token)}/screen?${q}`)
+  ws = sock
+  closingByUs = false
+  sock.onmessage = (e) => {
+    if (unmounted || ws !== sock) return
     let d: Record<string, string>
     try {
       d = JSON.parse(e.data)
@@ -64,14 +70,29 @@ function connect() {
       else if (d.type === 'challenge') emit('challenge', !!d.value)
       else if (d.type === 'error') {
         error.value = d.value
-        ws?.close()
+        closingByUs = true
+        sock.close()
       } else if (d.type === 'dialog' && d.value) message.info(t('网页提示：{0}', [d.value]))
       else if (d.type === 'blocked') message.warning(t('只能打开书源自己网站的网页，已阻止跳转到 {0}', [d.value]))
       else if (d.type === 'app') message.warning(t('网页想打开手机 App（{0}），远程浏览器中无法打开，已忽略', [d.value]))
     }
   }
-  ws.onerror = () => {
-    if (!frame.value && !error.value) error.value = t('无法连接到服务器上的浏览器')
+  let sawError = false
+  const setDisconnectError = () => {
+    if (unmounted || ws !== sock || closingByUs || props.closing) return
+    if (!error.value) error.value = frame.value ? t('远程浏览器连接已断开') : t('无法连接到服务器上的浏览器')
+  }
+  sock.onerror = () => {
+    if (unmounted || ws !== sock || closingByUs || props.closing) return
+    sawError = true
+    setDisconnectError()
+  }
+  sock.onclose = (e: CloseEvent) => {
+    if (unmounted || ws !== sock || closingByUs || props.closing) return
+    // 正常结束（1000 干净关闭且未发生错误）不报错；异常断开才显示断连遮罩
+    if (sawError || !e.wasClean || e.code !== 1000) {
+      setDisconnectError()
+    }
   }
 }
 
@@ -94,6 +115,7 @@ const ro = typeof ResizeObserver !== 'undefined'
 
 onMounted(() =>
   nextTick(() => {
+    if (unmounted) return
     connect()
     if (stage.value) {
       lastSize = `${stage.value.clientWidth}x${stage.value.clientHeight}`
@@ -102,7 +124,10 @@ onMounted(() =>
   }),
 )
 onBeforeUnmount(() => {
+  unmounted = true
+  closingByUs = true
   ws?.close()
+  ws = null
   ro?.disconnect()
   if (resizeTimer) clearTimeout(resizeTimer)
 })
@@ -271,9 +296,11 @@ function showKeyboard() {
       @contextmenu.prevent
     >
       <img v-if="frame" :src="`data:image/jpeg;base64,${frame.data}`" alt="" draggable="false" />
-      <div v-else class="center">
-        <span v-if="error" class="err">{{ error }}</span>
-        <div v-else-if="queue" class="queue">
+      <div v-if="error" class="center" :class="{ overlay: !!frame }">
+        <span class="err">{{ error }}</span>
+      </div>
+      <div v-else-if="!frame" class="center">
+        <div v-if="queue" class="queue">
           <n-spin size="small" />
           <span>{{ t('服务器上的浏览器正在被使用，排队中：前面还有 {0} 个网页', [queue]) }}</span>
         </div>
@@ -345,6 +372,10 @@ function showKeyboard() {
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+.center.overlay {
+  background: rgba(0, 0, 0, 0.55);
 }
 
 .err {

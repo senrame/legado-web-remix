@@ -48,17 +48,17 @@ const savedSettings = ref('{}')
 const dirty = computed(() => JSON.stringify(settings.value) !== savedSettings.value)
 
 function applySettings(s: Record<string, string>) {
-  savedSettings.value = JSON.stringify(s)
-  settings.value = {
-    ...s,
-    browserCdp: s.browserCdp?.trim() || 'http://browser:9222',
-    cloakBrowserCdp: s.cloakBrowserCdp?.trim() || 'http://cloak:9222',
-  }
+  settings.value = { ...s }
+  savedSettings.value = JSON.stringify(settings.value)
   secretSet.value = s.capSecret === SECRET_MASK
 }
 
 async function loadSettings() {
-  applySettings(await adminApi.settings())
+  try {
+    applySettings(await adminApi.settings())
+  } catch (e: any) {
+    message.error(e.message)
+  }
 }
 
 watch(tab, async (value) => {
@@ -167,8 +167,12 @@ function remove(u: User) {
     positiveText: t('删除'),
     negativeText: t('取消'),
     onPositiveClick: async () => {
-      await adminApi.deleteUser(u.id)
-      await loadUsers()
+      try {
+        await adminApi.deleteUser(u.id)
+        await loadUsers()
+      } catch (e: any) {
+        message.error(e.message)
+      }
     },
   })
 }
