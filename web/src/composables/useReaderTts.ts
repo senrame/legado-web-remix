@@ -10,6 +10,7 @@ import {
 import type { Segment } from '@/components/reader/types'
 import { t } from '@/i18n'
 import { ContinuousSpeaker, type SpeechPart, type SpeechCue } from '@/utils/continuousSpeech'
+import { claimMediaSession, releaseMediaSession, updateMediaSessionState } from '@/utils/mediaSession'
 
 /** 朗读需要用到的阅读页状态和操作 */
 export interface ReaderTtsDeps {
@@ -70,6 +71,9 @@ export function useReaderTts(d: ReaderTtsDeps) {
   let trimNext = 0
   let chapterParts: SpeechPart[] = []
   let chapterMode = false
+  let unmounted = false
+  let ttsJumpTimer: ReturnType<typeof setTimeout> | null = null
+  const mediaOwner = Symbol('reader-tts')
 
   function chapterProgress(cue: SpeechCue, fraction: number) {
     const run = ttsRun
@@ -93,21 +97,20 @@ export function useReaderTts(d: ReaderTtsDeps) {
   function createSpeaker(): Speaker {
     const engine = d.cfg.value.ttsEngine || "browser"
     const rate = d.cfg.value.ttsRate || 1
-    chapterMode = !!d.cfg.value.ttsContinuous && (engine === 'edge' || engine.startsWith('http:') || !browserTts)
+    const httpEngineId = engine.startsWith('http:') ? Number(engine.slice(5)) : undefined
+    const validHttpId = httpEngineId !== undefined && ttsEngines.value.some((e) => e.id === httpEngineId) ? httpEngineId : undefined
+    const useServerFallback = engine === 'edge' || validHttpId !== undefined || !browserTts
+    chapterMode = !!d.cfg.value.ttsContinuous && useServerFallback
     if (chapterMode) {
-      const id = engine.startsWith('http:') ? Number(engine.slice(5)) : undefined
       return new ContinuousSpeaker(() => ({ bookId: d.bookId.value, chapter: tts.chapter, parts: chapterParts,
-        engineId: id, voice: d.cfg.value.ttsEdgeVoice || '', speed: Math.round(rate * 10) }), chapterProgress, rate)
+        engineId: validHttpId, voice: d.cfg.value.ttsEdgeVoice || '', speed: Math.round(rate * 10) }), chapterProgress, rate)
     }
     if (engine === "edge") {
       const voice = d.cfg.value.ttsEdgeVoice || ""
       return new HttpSpeaker((text, speed, signal) => ttsApi.edgeSpeak(text, voice, speed, signal), rate)
     }
-    if (engine.startsWith("http:")) {
-      const id = Number(engine.slice(5))
-      if (ttsEngines.value.some((e) => e.id === id)) {
-        return new HttpSpeaker((text, speed, signal) => ttsApi.speak(id, text, speed, signal), rate)
-      }
+    if (validHttpId !== undefined) {
+      return new HttpSpeaker((text, speed, signal) => ttsApi.speak(validHttpId, text, speed, signal), rate)
     }
     if (!browserTts) {
       return new HttpSpeaker((text, speed, signal) => ttsApi.edgeSpeak(text, "", speed, signal), rate)
@@ -251,7 +254,11 @@ export function useReaderTts(d: ReaderTtsDeps) {
       }
       await nextTick()
     } finally {
-      setTimeout(() => (ttsJumping = false), 400)
+      if (ttsJumpTimer) clearTimeout(ttsJumpTimer)
+      ttsJumpTimer = setTimeout(() => {
+        ttsJumpTimer = null
+        ttsJumping = false
+      }, 400)
     }
   }
 
@@ -362,22 +369,42 @@ export function useReaderTts(d: ReaderTtsDeps) {
   }
 
   /** 准备朗读引擎（第一次开始朗读时加载在线引擎和浏览器语音列表） */
+  let enginesLoaded = false
+  let voicesLoaded = !browserTts
+  let edgeLoaded = false
+  let preparingPromise: Promise<void> | null = null
+
+  function ensureResources(): Promise<void> {
+    if (enginesLoaded && voicesLoaded && edgeLoaded) return Promise.resolve()
+    preparingPromise ??= Promise.all([
+      enginesLoaded || ttsEngines.value.length
+        ? ((enginesLoaded = true), Promise.resolve(ttsEngines.value))
+        : ttsApi.list().then((v) => { enginesLoaded = true; return v }, () => ttsEngines.value),
+      voicesLoaded || ttsVoices.value.length
+        ? ((voicesLoaded = true), Promise.resolve(ttsVoices.value))
+        : loadVoices().then((v) => { voicesLoaded = true; return v }, () => ttsVoices.value),
+      edgeLoaded || edgeVoices.value.length
+        ? ((edgeLoaded = true), Promise.resolve(edgeVoices.value))
+        : ttsApi.edgeVoices().then((v) => { edgeLoaded = true; return v }, () => edgeVoices.value),
+    ]).then(([engines, voices, edge]) => {
+      ttsEngines.value = engines
+      ttsVoices.value = voices
+      edgeVoices.value = edge
+    }).finally(() => {
+      preparingPromise = null
+    })
+    return preparingPromise
+  }
+
   async function prepare(): Promise<boolean> {
     // 加载引擎列表期间用户可能已经停止朗读或离开阅读页：此时不能再开始播放
-    const run = ttsRun
+    const run = ++ttsRun
     d.onStart()
     tts.active = true
     tts.error = ""
     tts.state = "loading"
-    const [engines, voices, edge] = await Promise.all([
-      ttsEngines.value.length ? ttsEngines.value : ttsApi.list().catch(() => []),
-      browserTts && !ttsVoices.value.length ? loadVoices() : ttsVoices.value,
-      edgeVoices.value.length ? edgeVoices.value : ttsApi.edgeVoices().catch(() => []),
-    ])
-    ttsEngines.value = engines
-    ttsVoices.value = voices
-    edgeVoices.value = edge
-    if (run !== ttsRun || !tts.active) return false
+    await ensureResources()
+    if (unmounted || !tts.active || run !== ttsRun) return false
     try {
       speaker ??= createSpeaker()
     } catch (e: any) {
@@ -389,9 +416,13 @@ export function useReaderTts(d: ReaderTtsDeps) {
   }
 
   async function ttsStart() {
+    tts.chapter = d.curIndex.value
+    tts.para = firstVisiblePara(tts.chapter)
+    tts.chunk = firstVisibleChunk(tts.chapter, tts.para)
+    trimNext = 0
     if (!(await prepare())) return
     tts.chapter = d.curIndex.value
-    tts.para = firstVisiblePara(d.curIndex.value)
+    tts.para = firstVisiblePara(tts.chapter)
     tts.chunk = firstVisibleChunk(tts.chapter, tts.para)
     trimNext = 0
     tts.state = "playing"
@@ -405,11 +436,11 @@ export function useReaderTts(d: ReaderTtsDeps) {
   async function ttsStartAt(chapter: number, para: number, prefix: string) {
     ttsRun++
     speaker?.stop()
-    if (!(await prepare())) return
     tts.chapter = chapter
     tts.para = para
     tts.chunk = 0
     trimNext = 0
+    if (!(await prepare())) return
     const p = para >= 0 ? ttsParas(chapter)?.[para] : null
     if (p?.type === "text") {
       // 与 splitSentences 一样合并空白、去掉开头的空白（含全角空格缩进），再按字数找到对应的句子
@@ -430,26 +461,36 @@ export function useReaderTts(d: ReaderTtsDeps) {
   }
 
   function ttsPause() {
+    if (unmounted || !tts.active) return
     if (chapterMode && speaker && !tts.error) { speaker.pause(); tts.state = 'paused'; return }
     ttsRun++
     speaker?.stop()
     tts.state = "paused"
   }
 
-  function ttsResume() {
+  async function ttsResume() {
+    if (unmounted || !tts.active) return
     if (chapterMode && speaker && tts.state === 'paused' && !tts.error) { speaker.resume(); tts.state = 'playing'; return }
     tts.error = ""
+    const run = ++ttsRun
+    if (!speaker && !(enginesLoaded && voicesLoaded && edgeLoaded)) {
+      tts.state = "loading"
+      await ensureResources()
+      if (unmounted || !tts.active || run !== ttsRun) return
+    }
     try {
       speaker ??= createSpeaker()
     } catch (e: any) {
       tts.error = e.message
+      tts.state = "paused"
       return
     }
     tts.state = "playing"
-    ttsLoop(++ttsRun)
+    void ttsLoop(run)
   }
 
   function ttsToggle() {
+    if (unmounted || !tts.active) return
     if (tts.state !== "paused") ttsPause()
     else ttsResume()
   }
@@ -457,16 +498,23 @@ export function useReaderTts(d: ReaderTtsDeps) {
   function ttsStop() {
     if (ttsCfgTimer) clearTimeout(ttsCfgTimer)
     ttsCfgTimer = null
+    if (ttsJumpTimer) clearTimeout(ttsJumpTimer)
+    ttsJumpTimer = null
+    ttsJumping = false
     ttsRun++
     speaker?.stop()
     speaker = null
     tts.active = false
+    tts.state = "paused"
+    tts.chapter = -1
     ttsActiveEl?.classList.remove("tts-active")
     ttsActiveEl = null
+    releaseMediaSession(mediaOwner)
   }
 
   /** 上一段 / 下一段 */
   function ttsSkip(dir: 1 | -1) {
+    if (unmounted || !tts.active) return
     const paras = ttsParas(tts.chapter) ?? []
     let i = tts.para + dir
     while (i >= 0 && i < paras.length && paras[i].type !== "text") i += dir
@@ -499,9 +547,10 @@ export function useReaderTts(d: ReaderTtsDeps) {
 
   // 用户切换了章节（目录、上一章 / 下一章、滚动到其他章）：从新位置开始读
   watch(d.curIndex, async (index) => {
-    if (!tts.active || ttsJumping || index === tts.chapter) return
+    if (unmounted || !tts.active || ttsJumping || index === tts.chapter) return
+    const shouldResume = tts.state !== "paused"
     await nextTick()
-    const playing = tts.state === "playing"
+    if (unmounted || !tts.active || ttsJumping || d.curIndex.value !== index) return
     ttsRun++
     speaker?.stop()
     speaker = null
@@ -509,61 +558,56 @@ export function useReaderTts(d: ReaderTtsDeps) {
     tts.para = firstVisiblePara(index)
     tts.chunk = firstVisibleChunk(index, tts.para)
     trimNext = 0
-    if (playing) ttsResume()
+    if (shouldResume) ttsResume()
+    else tts.state = "paused"
   })
 
-  onBeforeUnmount(ttsStop)
+  onBeforeUnmount(() => {
+    unmounted = true
+    ttsStop()
+  })
 
   // ---------- 系统媒体控制（Media Session）：锁屏、通知栏、耳机和键盘的播放键 ----------
   // 浏览器只有在页面播放音频时才显示控制：在线朗读引擎（音频）都支持；浏览器语音视浏览器而定
-  const mediaSession = typeof navigator !== "undefined" && "mediaSession" in navigator ? navigator.mediaSession : null
-  const mediaActions: [MediaSessionAction, () => void][] = [
-    ["play", () => ttsResume()],
-    ["pause", () => ttsPause()],
-    ["stop", () => ttsStop()],
-    ["previoustrack", () => ttsSkip(-1)],
-    ["nexttrack", () => ttsSkip(1)],
-  ]
-  function setMediaHandlers(on: boolean) {
-    for (const [action, handler] of mediaActions) {
-      try {
-        mediaSession?.setActionHandler(action, on ? handler : null)
-      } catch {
-        /* 浏览器不支持这个操作 */
-      }
-    }
-  }
-  if (mediaSession) {
+  if (typeof navigator !== "undefined" && "mediaSession" in navigator) {
     watch(
       () => [tts.active, tts.chapter] as const,
       ([active, chapter]) => {
-        if (!active) {
-          mediaSession.metadata = null
-          mediaSession.playbackState = "none"
-          setMediaHandlers(false)
+        if (!active || unmounted) {
+          releaseMediaSession(mediaOwner)
           return
         }
         const cover = d.coverUrl()
-        mediaSession.metadata = new MediaMetadata({
-          title: d.chapters.value[chapter]?.title || d.bookName(),
-          artist: d.bookName(),
-          album: d.bookName(),
-          artwork: cover ? [{ src: new URL(cover, location.href).href }] : [],
-        })
-        setMediaHandlers(true)
+        claimMediaSession(
+          mediaOwner,
+          new MediaMetadata({
+            title: d.chapters.value[chapter]?.title || d.bookName(),
+            artist: d.bookName(),
+            album: d.bookName(),
+            artwork: cover ? [{ src: new URL(cover, location.href).href }] : [],
+          }),
+          {
+            play: () => ttsResume(),
+            pause: () => ttsPause(),
+            stop: () => ttsStop(),
+            previoustrack: () => ttsSkip(-1),
+            nexttrack: () => ttsSkip(1),
+          },
+          tts.state === "paused" ? "paused" : "playing",
+        )
       },
     )
     watch(
       () => tts.state,
       (state) => {
-        if (tts.active) mediaSession.playbackState = state === "paused" ? "paused" : "playing"
+        if (tts.active && !unmounted) updateMediaSessionState(mediaOwner, state === "paused" ? "paused" : "playing")
       },
     )
   }
 
   /** 朗读引擎有改动后重新加载列表；正在朗读时与切换引擎一样，从当前这句起用新的设置重新读 */
   async function reloadEngines() {
-    ttsEngines.value = await ttsApi.list().catch(() => ttsEngines.value)
+    ttsEngines.value = await ttsApi.list().then((v) => { enginesLoaded = true; return v }, () => ttsEngines.value)
     if (!tts.active) return
     const playing = tts.state !== "paused"
     ttsRun++

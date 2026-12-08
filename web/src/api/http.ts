@@ -188,29 +188,45 @@ export async function streamNdjson<T = unknown>(
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
   let buf = ''
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buf += decoder.decode(value, { stream: true })
-    let idx: number
-    while ((idx = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, idx).trim()
-      buf = buf.slice(idx + 1)
-      if (line) {
+  let finished = false
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) {
+        finished = true
+        break
+      }
+      buf += decoder.decode(value, { stream: true })
+      let idx: number
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).trim()
+        buf = buf.slice(idx + 1)
+        if (!line) continue
+        let parsed: T
         try {
-          onItem(JSON.parse(line))
+          parsed = JSON.parse(line) as T
         } catch {
-          // 单行解析失败不影响后续事件
+          // 单行 JSON 解析失败不影响后续事件
+          continue
         }
+        onItem(parsed)
       }
     }
-  }
-  if (buf.trim()) {
-    try {
-      onItem(JSON.parse(buf))
-    } catch {
-      // 末尾不完整的一行（连接中断等）直接丢弃
+    const tail = (buf + decoder.decode()).trim()
+    if (tail) {
+      let parsed: T | undefined
+      let ok = false
+      try {
+        parsed = JSON.parse(tail) as T
+        ok = true
+      } catch {
+        // 末尾不完整的一行（连接中断等）直接丢弃
+      }
+      if (ok) onItem(parsed as T)
     }
+  } finally {
+    if (!finished) await reader.cancel().catch(() => {})
+    reader.releaseLock()
   }
 }
 

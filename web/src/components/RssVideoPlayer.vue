@@ -81,7 +81,7 @@ watch([episode, attempts, direct, reparse], async ([current, attempt, useDirect,
 
 <template>
   <section class="rss-video">
-    <video ref="player" controls playsinline preload="none" :crossorigin="direct ? 'anonymous' : undefined" :aria-label="t('订阅视频')" />
+    <video ref="player" controls playsinline preload="none" :aria-label="t('订阅视频')" />
     <div class="rss-video-actions">
       <n-select v-if="episodes > 1" v-model:value="episode" :options="options" :aria-label="t('选择剧集')" />
       <n-button v-if="attempts === 0 || error" type="primary" :loading="loading" @click="start">

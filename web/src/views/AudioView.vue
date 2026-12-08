@@ -11,6 +11,7 @@ import { shelfApi } from '@/api'
 import { getToken, proxyImage } from '@/api/http'
 import type { Book, Chapter } from '@/api/types'
 import { attachChapterMedia, type ChapterPlayback } from '@/utils/mediaSource'
+import { claimMediaSession, releaseMediaSession, updateMediaSessionState } from '@/utils/mediaSession'
 import { t } from '@/i18n'
 
 defineOptions({ name: 'AudioView' })
@@ -32,10 +33,15 @@ const duration = ref(0)
 /** 拖动进度条时暂停界面更新 */
 const seeking = ref(false)
 const audio = ref<HTMLAudioElement | null>(null)
+const mediaOwner = Symbol('audio-player')
 let media: ChapterPlayback | undefined
 let mediaLoad: AbortController | undefined
+let initLoad: AbortController | undefined
 /** 本集是否已经用刷新后的地址重试过 */
 let retried = false
+let unmounted = false
+let initialized = false
+let mediaReady = false
 
 const RATE_KEY = 'legado_audio_rate'
 const rate = ref(Number(localStorage.getItem(RATE_KEY)) || 1)
@@ -57,8 +63,16 @@ function fmt(sec: number) {
 // ---------------- 加载 ----------------
 
 onMounted(async () => {
+  window.addEventListener('keydown', onKey)
+  window.addEventListener('beforeunload', onBeforeUnload)
+  const controller = new AbortController()
+  initLoad = controller
   try {
-    const [b, c] = await Promise.all([shelfApi.get(bookId.value), shelfApi.chapters(bookId.value)])
+    const [b, c] = await Promise.all([
+      shelfApi.get(bookId.value, controller.signal),
+      shelfApi.chapters(bookId.value, controller.signal),
+    ])
+    if (unmounted || controller.signal.aborted) return
     book.value = b
     chapters.value = c
     document.title = t('{0} - 听书', [b.name])
@@ -66,36 +80,42 @@ onMounted(async () => {
       error.value = t('目录为空，请在书籍详情中更新目录')
       return
     }
-    const q = route.query.index !== undefined ? Number(route.query.index) : null
+    const rawQ = route.query.index !== undefined ? Number(route.query.index) : null
+    const q = rawQ !== null && Number.isFinite(rawQ) ? Math.trunc(rawQ) : null
     const index = Math.min(c.length - 1, Math.max(0, q ?? b.durChapterIndex))
     // 同一集接着上次的位置（毫秒）播放
     const startMs = q === null || q === b.durChapterIndex ? b.durChapterPos : 0
     await load(index, startMs, false)
   } catch (e: any) {
-    error.value = e.message
+    if (!unmounted && !controller.signal.aborted) error.value = e.message
   } finally {
-    loading.value = false
+    if (!unmounted) loading.value = false
   }
-  window.addEventListener('keydown', onKey)
-  window.addEventListener('beforeunload', onBeforeUnload)
 })
 
 onBeforeUnmount(() => {
   saveProgress(true)
+  unmounted = true
+  mediaReady = false
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('beforeunload', onBeforeUnload)
   if (sleepTimer) clearInterval(sleepTimer)
+  initLoad?.abort()
   mediaLoad?.abort()
-  media?.release()
+  const prev = media
+  media = undefined
+  prev?.release()
   audio.value?.pause()
-  if ('mediaSession' in navigator) navigator.mediaSession.metadata = null
+  releaseMediaSession(mediaOwner)
 })
 
 /** 加载第 index 集，从 startMs 开始；autoplay 为 true 时加载后自动播放 */
 async function load(index: number, startMs = 0, autoplay = true, refresh = false) {
   const el = audio.value
-  if (!el || !chapters.value[index]) return
-  if (index !== cur.value) saveProgress()
+  if (unmounted || !el || !chapters.value[index]) return
+  if (initialized && index !== cur.value) saveProgress()
+  initialized = true
+  mediaReady = false
   cur.value = index
   error.value = ''
   retried = refresh
@@ -105,8 +125,9 @@ async function load(index: number, startMs = 0, autoplay = true, refresh = false
   mediaLoad?.abort()
   const controller = new AbortController()
   mediaLoad = controller
-  media?.release()
+  const prev = media
   media = undefined
+  prev?.release()
   el.pause()
   pendingSeek = startMs / 1000
   pendingPlay = autoplay
@@ -115,10 +136,10 @@ async function load(index: number, startMs = 0, autoplay = true, refresh = false
     const playback = await attachChapterMedia(el, {
       bookId: bookId.value, index, refresh, onFatalError: onAudioError, signal: controller.signal,
     })
-    if (controller.signal.aborted) return playback.release()
+    if (unmounted || controller.signal.aborted) return playback.release()
     media = playback
   } catch (cause) {
-    if (controller.signal.aborted) return
+    if (unmounted || controller.signal.aborted) return
     buffering.value = false
     error.value = cause instanceof Error ? cause.message : t('执行失败')
   }
@@ -128,26 +149,45 @@ let pendingSeek = 0
 let pendingPlay = false
 
 function onLoadedMetadata() {
-  const el = audio.value!
+  const el = audio.value
+  if (unmounted || !el || mediaLoad?.signal.aborted) return
   el.playbackRate = rate.value
   duration.value = el.duration || 0
-  if (pendingSeek > 0 && (!el.duration || pendingSeek < el.duration - 1)) el.currentTime = pendingSeek
+  if (pendingSeek > 0) {
+    if (!el.duration || pendingSeek < el.duration - 1) el.currentTime = pendingSeek
+    else position.value = 0
+  }
   pendingSeek = 0
-  if (pendingPlay) play()
+  mediaReady = true
+  const shouldPlay = pendingPlay
+  pendingPlay = false
+  if (shouldPlay) play()
   buffering.value = false
 }
 
 function onAudioError() {
-  if (!media || mediaLoad?.signal.aborted) return
+  if (unmounted || !media || mediaLoad?.signal.aborted) return
   const ticketExpired = media.expiresAt <= Date.now()
+  const resumeSec = mediaReady && audio.value ? audio.value.currentTime : position.value
   // 音频地址可能过期：重新从书源获取一次
   if (ticketExpired || !retried) {
-    load(cur.value, Math.round((audio.value?.currentTime || position.value) * 1000), playing.value || pendingPlay, !ticketExpired)
+    load(cur.value, Math.round(resumeSec * 1000), playing.value || pendingPlay, !ticketExpired)
     return
   }
   buffering.value = false
   playing.value = false
   error.value = t('音频加载失败，可能是书源失效或地址已过期')
+}
+
+function onPlay() {
+  playing.value = true
+  updateMediaSessionState(mediaOwner, 'playing')
+}
+
+function onPause() {
+  playing.value = false
+  updateMediaSessionState(mediaOwner, 'paused')
+  if (!unmounted && mediaReady) saveProgress()
 }
 
 async function play() {
@@ -170,12 +210,21 @@ function toggle() {
 function seekBy(sec: number) {
   const el = audio.value
   if (!el) return
-  el.currentTime = Math.max(0, Math.min((el.duration || Infinity) - 0.5, el.currentTime + sec))
+  if (!mediaReady) {
+    const nextPos = Math.max(0, position.value + sec)
+    position.value = nextPos
+    pendingSeek = nextPos
+    return
+  }
+  const nextPos = Math.max(0, Math.min((el.duration || Infinity) - 0.5, el.currentTime + sec))
+  el.currentTime = nextPos
+  position.value = nextPos
 }
 
 function onSeek(v: number) {
   position.value = v
-  if (audio.value) audio.value.currentTime = v
+  if (mediaReady && audio.value) audio.value.currentTime = v
+  else pendingSeek = v
 }
 
 function nextIndex(from: number, dir: 1 | -1) {
@@ -210,10 +259,19 @@ function onEnded() {
 }
 
 function onTimeUpdate() {
-  const el = audio.value!
+  const el = audio.value
+  if (unmounted || !mediaReady || !el) return
   if (!seeking.value) position.value = el.currentTime
   if (el.duration && el.duration !== duration.value) duration.value = el.duration
   if (Date.now() - lastSave > 10_000 && playing.value) saveProgress()
+}
+
+function onDurationChange() {
+  if (!unmounted && mediaReady && audio.value) duration.value = audio.value.duration || 0
+}
+
+function onBuffering(v: boolean) {
+  if (!unmounted && mediaReady) buffering.value = v
 }
 
 watch(rate, (r) => {
@@ -225,10 +283,11 @@ watch(rate, (r) => {
 
 let lastSave = 0
 function saveProgress(keepalive = false) {
-  if (!book.value || !chapter.value) return
+  if (!book.value || !chapter.value || !initialized) return
   lastSave = Date.now()
   const index = cur.value
-  const pos = Math.round((audio.value?.currentTime ?? position.value) * 1000)
+  const sec = mediaReady && audio.value ? audio.value.currentTime : position.value
+  const pos = Math.round(sec * 1000)
   const title = chapter.value.title
   if (keepalive) {
     fetch(`/api/shelf/${bookId.value}/progress`, {
@@ -313,29 +372,27 @@ watch(tocFilter, (f) => !f.trim() && nextTick(scrollTocToCurrent))
 // ---------------- 系统媒体控制（锁屏、耳机按键） ----------------
 
 function updateMediaSession() {
-  if (!('mediaSession' in navigator) || !book.value) return
+  if (unmounted || !('mediaSession' in navigator) || !book.value) return
   const cover = coverUrl.value ? proxyImage(coverUrl.value, { origin: book.value.origin, cover: true }) : ''
-  navigator.mediaSession.metadata = new MediaMetadata({
-    title: chapter.value?.title || book.value.name,
-    artist: book.value.author,
-    album: book.value.name,
-    artwork: cover ? [{ src: new URL(cover, location.href).href }] : [],
-  })
-  const ms = navigator.mediaSession
-  const set = (a: MediaSessionAction, h: MediaSessionActionHandler | null) => {
-    try {
-      ms.setActionHandler(a, h)
-    } catch {
-      /* 浏览器不支持该操作 */
-    }
-  }
-  set('play', () => play())
-  set('pause', () => audio.value?.pause())
-  set('previoustrack', () => prev())
-  set('nexttrack', () => next())
-  set('seekbackward', () => seekBy(-15))
-  set('seekforward', () => seekBy(15))
-  set('seekto', (d) => d.seekTime !== undefined && onSeek(d.seekTime))
+  claimMediaSession(
+    mediaOwner,
+    new MediaMetadata({
+      title: chapter.value?.title || book.value.name,
+      artist: book.value.author,
+      album: book.value.name,
+      artwork: cover ? [{ src: new URL(cover, location.href).href }] : [],
+    }),
+    {
+      play: () => play(),
+      pause: () => audio.value?.pause(),
+      previoustrack: () => prev(),
+      nexttrack: () => next(),
+      seekbackward: () => seekBy(-15),
+      seekforward: () => seekBy(15),
+      seekto: (d) => d.seekTime !== undefined && onSeek(d.seekTime),
+    },
+    playing.value ? 'playing' : 'paused',
+  )
 }
 
 // ---------------- 快捷键 ----------------
@@ -438,13 +495,13 @@ function back() {
       ref="audio"
       preload="auto"
       @loadedmetadata="onLoadedMetadata"
-      @durationchange="duration = audio?.duration || 0"
+      @durationchange="onDurationChange"
       @timeupdate="onTimeUpdate"
-      @play="playing = true"
-      @playing="buffering = false"
-      @pause="playing = false; saveProgress()"
-      @waiting="buffering = true"
-      @canplay="buffering = false"
+      @play="onPlay"
+      @playing="onBuffering(false)"
+      @pause="onPause"
+      @waiting="onBuffering(true)"
+      @canplay="onBuffering(false)"
       @ended="onEnded"
       @error="onAudioError"
     />

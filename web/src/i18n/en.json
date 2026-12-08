@@ -977,6 +977,7 @@
   "导入的主题": "Imported theme",
   "朗读音频播放失败": "Couldn't play the read-aloud audio",
   "朗读服务连接中断。点「继续」可从当前段开头重播。": "The read-aloud service disconnected. Select Resume to replay the current segment from the beginning.",
+  "朗读连接意外中断，请重试": "Read-aloud connection closed unexpectedly. Please try again.",
   "已复制到剪贴板": "Copied to clipboard",
   "请手动复制：{0}": "Please copy manually: {0}",
   "打开目录": "Open contents",

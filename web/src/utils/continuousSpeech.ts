@@ -107,7 +107,11 @@ export class ContinuousSpeaker implements Speaker {
         else if (mediaError && (this.done || seconds > 0)) this.finish?.(mediaError)
         else if (this.done && this.ended) this.finish?.()
         else this.update()
-      }, controller.signal).catch((error: unknown) => {
+      }, controller.signal).then(() => {
+        if (!controller.signal.aborted && !this.done) {
+          this.finish?.(new Error(t('朗读连接意外中断，请重试')))
+        }
+      }).catch((error: unknown) => {
         if (!controller.signal.aborted) this.finish?.(error instanceof Error ? error : new Error(t('朗读音频播放失败')))
       })
       this.audio.src = `${path}/audio?${new URLSearchParams({ token: getToken() })}`

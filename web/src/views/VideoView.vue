@@ -34,8 +34,15 @@ const duration = ref(0)
 const video = ref<HTMLVideoElement | null>(null)
 let media: ChapterPlayback | undefined
 let mediaLoad: AbortController | undefined
+let initLoad: AbortController | undefined
 let retried = false
 let pendingSeek = 0
+let unmounted = false
+let initialized = false
+let mediaReady = false
+let slideTimer: ReturnType<typeof setTimeout> | null = null
+let suppressClickTimer: ReturnType<typeof setTimeout> | null = null
+let episodesScrollTimer: ReturnType<typeof setTimeout> | null = null
 
 const RATE_KEY = 'legado_video_rate'
 const rate = ref(Number(localStorage.getItem(RATE_KEY)) || 1)
@@ -60,8 +67,16 @@ function fmt(sec: number) {
 // ---------------- 加载 ----------------
 
 onMounted(async () => {
+  window.addEventListener('keydown', onKey)
+  window.addEventListener('beforeunload', onBeforeUnload)
+  const controller = new AbortController()
+  initLoad = controller
   try {
-    const [b, c] = await Promise.all([shelfApi.get(bookId.value), shelfApi.chapters(bookId.value)])
+    const [b, c] = await Promise.all([
+      shelfApi.get(bookId.value, controller.signal),
+      shelfApi.chapters(bookId.value, controller.signal),
+    ])
+    if (unmounted || controller.signal.aborted) return
     book.value = b
     eps.value = c.filter((x) => !x.isVolume)
     document.title = t('{0} - 短剧', [b.name])
@@ -69,36 +84,47 @@ onMounted(async () => {
       error.value = t('没有剧集，请在详情页更新目录')
       return
     }
-    const q = route.query.index !== undefined ? Number(route.query.index) : null
+    const rawQ = route.query.index !== undefined ? Number(route.query.index) : null
+    const q = rawQ !== null && Number.isFinite(rawQ) ? Math.trunc(rawQ) : null
     const target = q ?? b.durChapterIndex
     let i = eps.value.findIndex((e) => e.index >= target)
     if (i < 0) i = eps.value.length - 1
     const startMs = eps.value[i].index === b.durChapterIndex && (q === null || q === b.durChapterIndex) ? b.durChapterPos : 0
     loading.value = false
     await nextTick()
+    if (unmounted || controller.signal.aborted) return
     await load(i, startMs)
   } catch (e: any) {
-    error.value = e.message
+    if (!unmounted && !controller.signal.aborted) error.value = e.message
   } finally {
-    loading.value = false
+    if (!unmounted) loading.value = false
   }
-  window.addEventListener('keydown', onKey)
-  window.addEventListener('beforeunload', onBeforeUnload)
 })
 
 onBeforeUnmount(() => {
   saveProgress(true)
+  unmounted = true
+  mediaReady = false
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('beforeunload', onBeforeUnload)
+  cancelPress()
+  if (slideTimer) clearTimeout(slideTimer)
+  if (suppressClickTimer) clearTimeout(suppressClickTimer)
+  if (episodesScrollTimer) clearTimeout(episodesScrollTimer)
+  initLoad?.abort()
   mediaLoad?.abort()
-  media?.release()
+  const prev = media
+  media = undefined
+  prev?.release()
   video.value?.pause()
 })
 
 async function load(i: number, startMs = 0, refresh = false) {
   const el = video.value
-  if (!el || !eps.value[i]) return
-  if (i !== cur.value) saveProgress()
+  if (unmounted || !el || !eps.value[i]) return
+  if (initialized && i !== cur.value) saveProgress()
+  initialized = true
+  mediaReady = false
   cur.value = i
   error.value = ''
   retried = refresh
@@ -109,29 +135,35 @@ async function load(i: number, startMs = 0, refresh = false) {
   mediaLoad?.abort()
   const controller = new AbortController()
   mediaLoad = controller
-  media?.release()
+  const prev = media
   media = undefined
+  prev?.release()
   el.pause()
   try {
     const playback = await attachChapterMedia(el, {
       bookId: bookId.value, index: eps.value[i].index, refresh, onFatalError: onVideoError, signal: controller.signal,
     })
-    if (controller.signal.aborted) return playback.release()
+    if (unmounted || controller.signal.aborted) return playback.release()
     media = playback
   } catch (cause) {
-    if (controller.signal.aborted) return
+    if (unmounted || controller.signal.aborted) return
     buffering.value = false
     error.value = cause instanceof Error ? cause.message : t('执行失败')
   }
 }
 
 function onLoadedMetadata() {
-  const el = video.value!
+  const el = video.value
+  if (unmounted || !el || mediaLoad?.signal.aborted) return
   el.playbackRate = boosting.value ? boostRate() : rate.value
   updateOrientation()
   duration.value = el.duration || 0
-  if (pendingSeek > 0 && (!el.duration || pendingSeek < el.duration - 1)) el.currentTime = pendingSeek
+  if (pendingSeek > 0) {
+    if (!el.duration || pendingSeek < el.duration - 1) el.currentTime = pendingSeek
+    else position.value = 0
+  }
   pendingSeek = 0
+  mediaReady = true
   buffering.value = false
   play()
   prefetchNext()
@@ -150,16 +182,22 @@ function prefetchNext() {
 }
 
 function onVideoError() {
-  if (!media || mediaLoad?.signal.aborted) return
+  if (unmounted || !media || mediaLoad?.signal.aborted) return
   const ticketExpired = media.expiresAt <= Date.now()
+  const resumeSec = mediaReady && video.value ? video.value.currentTime : position.value
   // 视频地址可能过期：重新从书源获取一次
   if (ticketExpired || !retried) {
-    load(cur.value, Math.round((video.value?.currentTime || position.value) * 1000), !ticketExpired)
+    load(cur.value, Math.round(resumeSec * 1000), !ticketExpired)
     return
   }
   buffering.value = false
   playing.value = false
   error.value = t('视频加载失败，可能是书源失效或地址已过期')
+}
+
+function onPause() {
+  playing.value = false
+  if (!unmounted && mediaReady) saveProgress()
 }
 
 async function play() {
@@ -191,10 +229,19 @@ function toggle() {
 }
 
 function onTimeUpdate() {
-  const el = video.value!
+  const el = video.value
+  if (unmounted || !mediaReady || !el) return
   if (!draggingBar.value) position.value = el.currentTime
   if (el.duration && el.duration !== duration.value) duration.value = el.duration
   if (Date.now() - lastSave > 10_000 && playing.value) saveProgress()
+}
+
+function onDurationChange() {
+  if (!unmounted && mediaReady && video.value) duration.value = video.value.duration || 0
+}
+
+function onBuffering(v: boolean) {
+  if (!unmounted && mediaReady) buffering.value = v
 }
 
 function onEnded() {
@@ -237,7 +284,10 @@ function go(dir: 1 | -1) {
   animating.value = true
   sliding.value = dir
   dragY.value = 0
-  setTimeout(() => {
+  if (slideTimer) clearTimeout(slideTimer)
+  slideTimer = setTimeout(() => {
+    slideTimer = null
+    if (unmounted) return
     animating.value = false
     sliding.value = 0
     load(next, 0)
@@ -247,7 +297,11 @@ function go(dir: 1 | -1) {
 function snapBack() {
   animating.value = true
   dragY.value = 0
-  setTimeout(() => (animating.value = false), 290)
+  if (slideTimer) clearTimeout(slideTimer)
+  slideTimer = setTimeout(() => {
+    slideTimer = null
+    if (!unmounted) animating.value = false
+  }, 290)
 }
 
 let touchY = 0
@@ -326,7 +380,11 @@ function onPressEnd() {
   if (!boosting.value) return
   boosting.value = false
   suppressClick = true
-  setTimeout(() => (suppressClick = false), 400)
+  if (suppressClickTimer) clearTimeout(suppressClickTimer)
+  suppressClickTimer = setTimeout(() => {
+    suppressClickTimer = null
+    suppressClick = false
+  }, 400)
   if (video.value) video.value.playbackRate = rate.value
 }
 
@@ -419,8 +477,23 @@ function onKey(e: KeyboardEvent) {
   else if (e.key === ' ') {
     e.preventDefault()
     toggle()
-  } else if (e.key === 'ArrowRight' && video.value) video.value.currentTime += 5
-  else if (e.key === 'ArrowLeft' && video.value) video.value.currentTime -= 5
+  } else if (e.key === 'ArrowRight' && video.value) {
+    if (mediaReady) {
+      video.value.currentTime = Math.min((video.value.duration || Infinity) - 0.5, video.value.currentTime + 5)
+      position.value = video.value.currentTime
+    } else {
+      position.value = Math.max(0, position.value + 5)
+      pendingSeek = position.value
+    }
+  } else if (e.key === 'ArrowLeft' && video.value) {
+    if (mediaReady) {
+      video.value.currentTime = Math.max(0, video.value.currentTime - 5)
+      position.value = video.value.currentTime
+    } else {
+      position.value = Math.max(0, position.value - 5)
+      pendingSeek = position.value
+    }
+  }
   else return
   e.preventDefault()
 }
@@ -446,7 +519,8 @@ function onBarMove(e: PointerEvent) {
 function onBarUp() {
   if (!draggingBar.value) return
   draggingBar.value = false
-  if (video.value) video.value.currentTime = position.value
+  if (mediaReady && video.value) video.value.currentTime = position.value
+  else pendingSeek = position.value
 }
 
 // ---------------- 选集 ----------------
@@ -461,7 +535,12 @@ function scrollToCurrentEpisode() {
 watch(showEpisodes, async (v) => {
   if (!v) return
   await nextTick()
-  setTimeout(scrollToCurrentEpisode, 50)
+  if (unmounted) return
+  if (episodesScrollTimer) clearTimeout(episodesScrollTimer)
+  episodesScrollTimer = setTimeout(() => {
+    episodesScrollTimer = null
+    if (!unmounted) scrollToCurrentEpisode()
+  }, 50)
 })
 function pick(i: number) {
   showEpisodes.value = false
@@ -477,9 +556,10 @@ function epLabel(c: Chapter, i: number) {
 let lastSave = 0
 function saveProgress(keepalive = false) {
   const ep = episode.value
-  if (!book.value || !ep) return
+  if (!book.value || !ep || !initialized) return
   lastSave = Date.now()
-  const pos = Math.round((video.value?.currentTime ?? position.value) * 1000)
+  const sec = mediaReady && video.value ? video.value.currentTime : position.value
+  const pos = Math.round(sec * 1000)
   if (keepalive) {
     fetch(`/api/shelf/${bookId.value}/progress`, {
       method: 'PUT',
@@ -537,12 +617,12 @@ function back() {
             @resize="updateOrientation"
             @loadeddata="updateOrientation"
             @timeupdate="onTimeUpdate"
-            @durationchange="duration = video?.duration || 0"
+            @durationchange="onDurationChange"
             @play="playing = true"
-            @playing="buffering = false"
-            @pause="playing = false; saveProgress()"
-            @waiting="buffering = true"
-            @canplay="buffering = false"
+            @playing="onBuffering(false)"
+            @pause="onPause"
+            @waiting="onBuffering(true)"
+            @canplay="onBuffering(false)"
             @ended="onEnded"
             @error="onVideoError"
           />
