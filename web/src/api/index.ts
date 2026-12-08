@@ -1,4 +1,4 @@
-import { ApiError, getToken, http, NetworkError, notifyUnauthorized, request, requestArrayBuffer, requestBlob, requestResponse, streamNdjson } from './http'
+import { ApiError, captureAuthSession, http, NetworkError, notifyUnauthorized, request, requestArrayBuffer, requestBlob, requestResponse, streamNdjson } from './http'
 import { locale } from '@/i18n'
 import type {
   Book, BookGroup, Bookmark, BookSearchResult, ReadingSummary, LocalArchiveResult, LocalBookInfo, TtsEngine, TtsEngineConfig, TtsProviderEngine, TtsProviderInfo, TtsVoiceOption, Chapter, ChapterContent, ExploreKind, ImportResult, Invite, LoginConfig,
@@ -357,8 +357,9 @@ export const shelfApi = {
       const q = new URLSearchParams({ name: file.name, groupId: String(groupId) })
       if (pages) q.set('pages', String(pages))
       const xhr = new XMLHttpRequest()
+      const session = captureAuthSession()
       xhr.open('POST', `/api/shelf/local?${q}`)
-      xhr.setRequestHeader('Authorization', `Bearer ${getToken()}`)
+      if (session.token) xhr.setRequestHeader('Authorization', `Bearer ${session.token}`)
       xhr.setRequestHeader('Accept-Language', locale)
       xhr.setRequestHeader('Content-Type', 'application/octet-stream')
       xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress?.(e.loaded / e.total) }
@@ -367,7 +368,7 @@ export const shelfApi = {
         try { data = JSON.parse(xhr.responseText) } catch { /* 非 JSON 错误页 */ }
         if (xhr.status >= 200 && xhr.status < 300) resolve(data as Book | LocalArchiveResult)
         else {
-          notifyUnauthorized(xhr.status)
+          notifyUnauthorized(xhr.status, session)
           reject(new ApiError(xhr.status, errorText(data) || t('上传失败（{0}）', [xhr.status])))
         }
       }

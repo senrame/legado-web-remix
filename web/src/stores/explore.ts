@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { reactive, watch } from 'vue'
 import type { ExploreKind, SearchBook, SourceSummary } from '@/api/types'
-import { useAuthStore } from '@/stores/auth'
+import { onAuthLogout, useAuthStore } from '@/stores/auth'
 
 function emptyState() {
   return {
@@ -35,8 +35,55 @@ export const useExploreStore = defineStore('explore', () => {
   const auth = useAuthStore()
   const state = reactive(emptyState())
   let key = ''
+  let saveTimer: ReturnType<typeof setTimeout> | null = null
+  let hydrating = false
+
+  function clearSaveTimer() {
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer)
+      saveTimer = null
+    }
+  }
+
+  function persistNow() {
+    clearSaveTimer()
+    if (!key || !state.initialized) return
+    try {
+      sessionStorage.setItem(key, JSON.stringify(state))
+    } catch (error) {
+      console.warn('无法保存发现缓存', error)
+    }
+  }
+
+  function schedulePersist() {
+    if (hydrating || !key || !state.initialized) return
+    clearSaveTimer()
+    saveTimer = setTimeout(persistNow, 300)
+  }
+
+  onAuthLogout(() => {
+    clearSaveTimer()
+    if (key) {
+      try {
+        sessionStorage.removeItem(key)
+      } catch {
+        /* ignore */
+      }
+    }
+    hydrating = true
+    Object.assign(state, emptyState())
+    hydrating = false
+  })
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', persistNow)
+    window.addEventListener('beforeunload', persistNow)
+  }
+
   watch(() => auth.user?.id, (id) => {
+    clearSaveTimer()
     key = `legado_explore_${id ?? 0}`
+    hydrating = true
     Object.assign(state, emptyState())
     try {
       const raw = sessionStorage.getItem(key)
@@ -49,14 +96,31 @@ export const useExploreStore = defineStore('explore', () => {
       }
     } catch (error) {
       console.warn('无法恢复发现缓存', error)
+    } finally {
+      hydrating = false
     }
   }, { immediate: true, flush: 'sync' })
-  watch(state, () => {
-    try {
-      sessionStorage.setItem(key, JSON.stringify(state))
-    } catch (error) {
-      console.warn('无法保存发现缓存', error)
-    }
-  }, { deep: true })
-  return { state }
+
+  // 只监听顶层字段、数组长度及小对象 infoMap，避免深度遍历数千条 sources/books
+  watch(
+    () => [
+      state.initialized,
+      state.scrollTop,
+      state.sources,
+      state.sources.length,
+      state.sourceId,
+      state.group,
+      state.kinds,
+      state.kinds.length,
+      state.activeKind,
+      state.books,
+      state.books.length,
+      state.page,
+      state.noMore,
+    ],
+    schedulePersist,
+  )
+  watch(() => state.infoMap, schedulePersist, { deep: true })
+
+  return { state, flush: persistNow }
 })

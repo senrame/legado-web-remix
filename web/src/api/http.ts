@@ -2,6 +2,12 @@ import { locale } from '@/i18n'
 import { t } from '@/i18n'
 
 const TOKEN_KEY = 'legado_token'
+let tokenVersion = 0
+
+export interface AuthSessionSnapshot {
+  readonly token: string
+  readonly version: number
+}
 
 export function getToken(): string {
   try {
@@ -11,7 +17,17 @@ export function getToken(): string {
   }
 }
 
+export function captureAuthSession(): AuthSessionSnapshot {
+  return { token: getToken(), version: tokenVersion }
+}
+
+export function isAuthSessionActive(session: AuthSessionSnapshot): boolean {
+  return session.token !== '' && session.token === getToken() && session.version === tokenVersion
+}
+
 export function setToken(token: string) {
+  const prev = getToken()
+  if (token !== prev) tokenVersion++
   try {
     if (token) localStorage.setItem(TOKEN_KEY, token)
     else localStorage.removeItem(TOKEN_KEY)
@@ -55,9 +71,11 @@ export function onUnauthorized(h: Handler) {
   unauthorizedHandler = h
 }
 
-/** 只有 401 才清除登录态；502/503 等服务器不可用不能把用户踢下线 */
-export function notifyUnauthorized(status: number) {
-  if (status === 401) unauthorizedHandler?.()
+/** 只有 401 且仍属于发起该请求时的当前有效会话才清除登录态；502/503 或旧会话迟到 401 不能踢掉当前账号 */
+export function notifyUnauthorized(status: number, session?: AuthSessionSnapshot) {
+  if (status !== 401) return
+  if (session && !isAuthSessionActive(session)) return
+  unauthorizedHandler?.()
 }
 
 export function isAbortError(error: unknown): boolean {
@@ -84,27 +102,27 @@ export interface RequestInitLite {
 
 export type RequestOptions = Omit<RequestInitLite, 'body'>
 
-async function parseError(res: Response, fallback?: ErrorMessage): Promise<ApiError> {
+async function parseError(res: Response, fallback?: ErrorMessage, session?: AuthSessionSnapshot): Promise<ApiError> {
   const fallbackMessage = typeof fallback === 'function' ? fallback(res.status) : fallback
   const data: unknown = await res.json().catch(() => null)
   const msg = errorText(data) || fallbackMessage || t('请求失败 ({0})', [res.status])
-  notifyUnauthorized(res.status)
+  notifyUnauthorized(res.status, session)
   return new ApiError(res.status, msg)
 }
 
-async function ensureOk(res: Response, fallback?: ErrorMessage): Promise<Response> {
+async function ensureOk(res: Response, fallback?: ErrorMessage, session?: AuthSessionSnapshot): Promise<Response> {
   if (res.ok) return res
   // 反向代理在后端不可用时返回的 502/503/504（非 JSON）：文案说明是服务器问题，
   // 但仍是 NetworkError，离线缓存读取和进度排队要照常把它当作连不上后端
   if ([502, 503, 504].includes(res.status) && !res.headers.get('content-type')?.includes('json')) {
     throw new NetworkError(res.status, t('服务器暂时不可用（HTTP {0}），请稍后重试', [res.status]))
   }
-  throw await parseError(res, fallback)
+  throw await parseError(res, fallback, session)
 }
 
 /**
  * 发请求并只处理状态码 / 网络错误；成功响应体由调用方按 JSON、Blob、ArrayBuffer 或流解码。
- * 所有入口共用这里，401 统一触发登录失效，502/503 不会。
+ * 所有入口共用这里，401 统一触发登录失效（仅限发起时的当前会话），502/503 不会。
  */
 export async function requestResponse(
   method: string,
@@ -112,8 +130,8 @@ export async function requestResponse(
   init: RequestInitLite = {},
 ): Promise<Response> {
   const headers: Record<string, string> = { 'X-Client-Id': clientId, 'Accept-Language': locale, ...init.headers }
-  const token = getToken()
-  if (token) headers.Authorization = `Bearer ${token}`
+  const session = captureAuthSession()
+  if (session.token) headers.Authorization = `Bearer ${session.token}`
   let payload: BodyInit | undefined
   if (init.body !== undefined) {
     if (init.body instanceof Blob) {
@@ -134,7 +152,7 @@ export async function requestResponse(
     if (isAbortError(e)) throw e
     throw new NetworkError()
   }
-  return ensureOk(res, init.errorMessage)
+  return ensureOk(res, init.errorMessage, session)
 }
 
 export async function request<T = any>(
@@ -143,12 +161,16 @@ export async function request<T = any>(
   body?: unknown,
   opts: RequestOptions = {},
 ): Promise<T> {
+  const session = captureAuthSession()
   const res = await requestResponse(method, url, { ...opts, body })
   const text = await res.text()
   const data: unknown = text ? JSON.parse(text) : undefined
   const pending = typeof data === 'object' && data !== null ? Reflect.get(data, 'pending') : undefined
   // 处理时间较长（如书源脚本等用户在网页里登录）：服务器先返回 202，再分段等待结果，避免反向代理超时（Cloudflare 524）
   if (res.status === 202 && typeof pending === 'string') {
+    if (session.token && !isAuthSessionActive(session)) {
+      throw new ApiError(401, t('请求失败 ({0})', [401]))
+    }
     return request<T>('GET', `/api/jobs/${encodeURIComponent(pending)}`, undefined, { signal: opts.signal })
   }
   return data as T

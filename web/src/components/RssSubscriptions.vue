@@ -55,7 +55,7 @@ const groupOptions = computed(() => [...new Set(sources.value.flatMap((item) => 
 const sourceOptions = computed(() => sources.value.filter((item) => item.enabled && (!group.value || splitSourceGroups(item.group).includes(group.value)))
   .map((item) => ({ label: item.name, value: item.id })))
 const categoryOptions = computed(() => categories.value.map((label, value) => ({ label, value })))
-const frameHtml = computed(() => displayed.value?.html == null ? undefined : `<!doctype html><html lang="${document.documentElement.lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'"><style>:root{color-scheme:light dark}body{margin:1rem;font:1rem/1.65 system-ui;overflow-wrap:anywhere}img{max-width:100%;height:auto}pre{white-space:pre-wrap}</style></head><body>${displayed.value.html}</body></html>`)
+const frameHtml = computed(() => displayed.value?.html == null ? undefined : `<!doctype html><html lang="${document.documentElement.lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'"><style>:root{color-scheme:light dark}body{margin:1rem;font:1rem/1.65 system-ui;overflow-wrap:anywhere}img{max-width:100%;height:auto}pre{white-space:pre-wrap}</style></head><body>${displayed.value.html}</body></html>`)
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : t('执行失败')
@@ -343,13 +343,13 @@ function frameLoaded(event: Event) {
   function followLink(event: Event) {
     const node = event.target as Node | null
     const target = node?.nodeType === Node.ELEMENT_NODE ? node as Element : node?.parentElement
-    const link = target?.closest('a[href]')?.getAttribute('href')
+    const link = target?.closest('a[href]')?.getAttribute('href')?.trim()
     if (!link) return
+    if (link.startsWith('#')) return
+    event.preventDefault()
     if (/^legado:\/\/import\//i.test(link)) {
-      event.preventDefault()
       reviewImport(link)
     } else if (safeHref(link)) {
-      event.preventDefault()
       window.open(link, '_blank', 'noopener,noreferrer')
     }
   }

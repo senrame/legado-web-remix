@@ -70,9 +70,9 @@ export default defineConfig({
         // m3u8 播放库只在听书时按需加载（离线时本来就无法播放在线音频），不预缓存
         globIgnores: ['**/hls-*.js', 'pdfjs/**'],
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-        // 页面路由离线时回退到 index.html；接口和开放接口文档不走回退
+        // 页面路由离线时回退到 index.html；接口、OPDS（含带查询参数的根路径与子路径）与开放接口文档不走回退
         navigateFallback: '/index.html',
-        navigateFallbackDenylist: [/^\/api\//, /^\/openapi\//],
+        navigateFallbackDenylist: [/^\/api\//, /^\/openapi\//, /^\/opds(?:\/|\?|$)/],
         cleanupOutdatedCaches: true,
         runtimeCaching: [
           {
@@ -82,13 +82,152 @@ export default defineConfig({
             options: { cacheName: 'pdfjs', expiration: { maxEntries: 300 }, cacheableResponse: { statuses: [200] } },
           },
           {
-            // 封面图片：离线时书架和详情页也能显示
+            // 封面图片：按已确认的可信账号上下文隔离缓存键、剥离 JWT，并拦截登出在途响应回写
             urlPattern: ({ url }) => url.pathname === '/api/proxy/image' && url.searchParams.get('cover') === 'true',
             handler: 'CacheFirst',
             options: {
-              cacheName: 'covers',
+              cacheName: 'covers-v2',
               expiration: { maxEntries: 500, maxAgeSeconds: 60 * 60 * 24 * 60 },
               cacheableResponse: { statuses: [200] },
+              plugins: [
+                {
+                  cacheKeyWillBeUsed: async ({ request, mode, state }: { request: Request; mode?: string; state?: Record<string, unknown> }) => {
+                    const u = new URL(request.url)
+                    const token = u.searchParams.get('token')
+                    u.searchParams.delete('token')
+                    let tokenSub: string | null = null
+                    if (token) {
+                      try {
+                        const parts = token.split('.')
+                        if (parts.length === 3 && parts[1]) {
+                          const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+                          const pad = b64 + '='.repeat((4 - (b64.length % 4)) % 4)
+                          const payload = JSON.parse(atob(pad))
+                          if (payload && payload.sub != null) tokenSub = String(payload.sub)
+                        }
+                      } catch {
+                        tokenSub = null
+                      }
+                    }
+                    let trustedUid: string | null = null
+                    let trustedEpoch: number | null = null
+                    try {
+                      const metaCache = await caches.open('covers-meta')
+                      const metaRes = await metaCache.match('https://legado.local/__cover_auth__')
+                      if (metaRes) {
+                        const meta = await metaRes.json()
+                        if (meta && typeof meta.uid === 'string' && meta.uid) trustedUid = meta.uid
+                        if (meta && typeof meta.epoch === 'number') trustedEpoch = meta.epoch
+                      }
+                    } catch {
+                      trustedUid = null
+                      trustedEpoch = null
+                    }
+                    const verified = !!trustedUid && trustedEpoch !== null && tokenSub === trustedUid
+                    if (verified) {
+                      u.searchParams.set('_u', trustedUid!)
+                      if (state) {
+                        if (mode === 'write') {
+                          state.writeVerified = true
+                          state.writeUid = trustedUid
+                          state.writeEpoch = trustedEpoch
+                        } else {
+                          state.readVerified = true
+                          state.readUid = trustedUid
+                          state.readEpoch = trustedEpoch
+                        }
+                      }
+                    } else {
+                      u.searchParams.set('_untrusted', `${Date.now()}-${Math.random()}`)
+                      if (state) {
+                        if (mode === 'write') state.writeVerified = false
+                        else state.readVerified = false
+                      }
+                    }
+                    return u.href
+                  },
+                  cachedResponseWillBeUsed: async ({ request, cachedResponse, state }: { request: Request; cachedResponse?: Response; state?: Record<string, unknown> }) => {
+                    if (!cachedResponse) return null
+                    try {
+                      // Workbox passes the transformed cache key request (token stripped, _u set) here.
+                      const u = new URL(request.url)
+                      if (u.searchParams.has('_untrusted')) return null
+                      const keyUid = u.searchParams.get('_u')
+                      if (!keyUid) return null
+                      if (!state || state.readVerified !== true || state.readUid !== keyUid || typeof state.readEpoch !== 'number') return null
+                      const metaCache = await caches.open('covers-meta')
+                      const metaRes = await metaCache.match('https://legado.local/__cover_auth__')
+                      if (!metaRes) return null
+                      const meta = await metaRes.json()
+                      if (!meta || typeof meta.uid !== 'string' || meta.uid !== keyUid || meta.epoch !== state.readEpoch) return null
+                      return cachedResponse
+                    } catch {
+                      return null
+                    }
+                  },
+                  requestWillFetch: async ({ request, state }: { request: Request; state?: Record<string, unknown> }) => {
+                    if (state) {
+                      let tokenSub: string | null = null
+                      try {
+                        const u = new URL(request.url)
+                        const token = u.searchParams.get('token')
+                        if (token) {
+                          const parts = token.split('.')
+                          if (parts.length === 3 && parts[1]) {
+                            const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+                            const pad = b64 + '='.repeat((4 - (b64.length % 4)) % 4)
+                            const payload = JSON.parse(atob(pad))
+                            if (payload && payload.sub != null) tokenSub = String(payload.sub)
+                          }
+                        }
+                      } catch {
+                        tokenSub = null
+                      }
+                      state.fetchTokenSub = tokenSub
+                      try {
+                        const metaCache = await caches.open('covers-meta')
+                        const metaRes = await metaCache.match('https://legado.local/__cover_auth__')
+                        if (metaRes) {
+                          const meta = await metaRes.json()
+                          state.fetchUid = typeof meta?.uid === 'string' && meta.uid ? meta.uid : null
+                          state.fetchEpoch = typeof meta?.epoch === 'number' ? meta.epoch : null
+                        }
+                      } catch {
+                        state.fetchUid = null
+                        state.fetchEpoch = null
+                      }
+                    }
+                    return request
+                  },
+                  cacheWillUpdate: async ({ request, response, state }: { request: Request; response: Response; state?: Record<string, unknown> }) => {
+                    if (!response || response.status !== 200) return null
+                    const startUid = state?.fetchUid
+                    const startEpoch = state?.fetchEpoch
+                    if (typeof startUid !== 'string' || !startUid || typeof startEpoch !== 'number') return null
+                    if (state?.fetchTokenSub !== startUid) return null
+                    if (state?.writeVerified !== true || state.writeUid !== startUid || state.writeEpoch !== startEpoch) return null
+                    try {
+                      const u = new URL(request.url)
+                      const token = u.searchParams.get('token')
+                      if (!token) return null
+                      const parts = token.split('.')
+                      if (parts.length !== 3 || !parts[1]) return null
+                      const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+                      const pad = b64 + '='.repeat((4 - (b64.length % 4)) % 4)
+                      const payload = JSON.parse(atob(pad))
+                      if (!payload || String(payload.sub ?? '') !== startUid) return null
+                      const metaCache = await caches.open('covers-meta')
+                      const metaRes = await metaCache.match('https://legado.local/__cover_auth__')
+                      if (!metaRes) return null
+                      const meta = await metaRes.json()
+                      if (!meta || meta.uid !== startUid || meta.epoch !== startEpoch) return null
+                      return response
+                    } catch {
+                      return null
+                    }
+                  },
+                },
+              ],
             },
           },
         ],

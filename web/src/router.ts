@@ -46,6 +46,7 @@ router.beforeEach(async (to) => {
     } catch (e) {
       // 离线且没有缓存的用户信息：仍然放行非管理页面，显示本地的离线书籍
       if (!(e instanceof ApiError && e.status === 401)) {
+        await auth.ensureCoverAuth()
         await useOfflineStore().init(null)
         if (to.meta.admin && !auth.isAdmin) return { name: 'shelf' }
         return true
@@ -54,6 +55,8 @@ router.beforeEach(async (to) => {
       return { name: 'login', query: { redirect: to.fullPath } }
     }
   }
+  if (!auth.loggedIn) return { name: 'login', query: { redirect: to.fullPath } }
+  await auth.ensureCoverAuth()
   // 切换到当前用户的离线数据
   await useOfflineStore().init(auth.user?.id)
   if (to.meta.admin && !auth.isAdmin) return { name: 'shelf' }

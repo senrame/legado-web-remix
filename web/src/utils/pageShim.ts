@@ -65,7 +65,7 @@ try {
     set: function(v){
       v = String(v); var pair = v.split(';')[0]; var i = pair.indexOf('='); if (i <= 0) return;
       var k = pair.slice(0, i).trim(), val = pair.slice(i + 1).trim();
-      var expired = /max-ages*=s*(0|-)/i.test(v) || /expiress*=[^;]*1970/i.test(v);
+      var expired = /max-age\s*=\s*(0|-)/i.test(v) || /expires\s*=[^;]*1970/i.test(v);
       if (expired) delete jar[k]; else jar[k] = val;
       if (isHttp(PAGE_NO_HASH)) parent.postMessage({ __legado: 'cookie', url: PAGE_NO_HASH, cookie: k + '=' + (expired ? '' : val) }, '*');
     }

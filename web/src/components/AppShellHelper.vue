@@ -117,6 +117,8 @@ async function probe() {
 }
 
 onMounted(() => {
+  // 迁移清理旧版本带 JWT 查询参数的封面缓存
+  if (typeof caches !== 'undefined') caches.delete('covers').catch(() => {})
   window.addEventListener('online', onOnline)
   window.addEventListener('offline', onOffline)
   document.addEventListener('visibilitychange', onVisible)

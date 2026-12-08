@@ -3,19 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { authApi } from '@/api'
 import { ApiError, getToken, setToken } from '@/api/http'
 import type { Me, PublicConfig } from '@/api/types'
-function parseJwtSub(token: string | null | undefined): string | null {
-  if (!token) return null
-  const parts = token.split('.')
-  if (parts.length < 2) return null
-  try {
-    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
-    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4)
-    const payload = JSON.parse(atob(padded)) as { sub?: unknown }
-    return payload && (typeof payload.sub === 'string' || typeof payload.sub === 'number') ? String(payload.sub) : null
-  } catch {
-    return null
-  }
-}
+import { parseJwtSub, syncCoverCacheAuth, waitCoverCacheAuth } from '@/utils/coverCache'
 import { t } from '@/i18n'
 
 const ME_KEY = 'legado_me'
@@ -63,6 +51,16 @@ export const useAuthStore = defineStore('auth', () => {
   const config = ref<PublicConfig | null>(null)
   let authSeq = 0
 
+  // 已登录冷启动（含离线刷新）：优先从上次服务端确认过的缓存身份同步可信封面上下文
+  if (token.value) {
+    const cached = loadCachedMe()
+    const sub = parseJwtSub(token.value)
+    if (cached?.user?.id != null && (!sub || sub === String(cached.user.id))) {
+      void syncCoverCacheAuth(cached.user.id)
+    }
+  } else {
+    void syncCoverCacheAuth(null)
+  }
 
   const user = computed(() => me.value?.user ?? null)
   const isAdmin = computed(() => me.value?.user.role === 'admin')
@@ -73,6 +71,15 @@ export const useAuthStore = defineStore('auth', () => {
     return n && n !== '阅读 Web' ? n : t('阅读 Web')
   })
 
+  watch(
+    me,
+    (v) => {
+      if (token.value && v?.user?.id != null) {
+        void syncCoverCacheAuth(v.user.id)
+      }
+    },
+    { flush: 'sync' },
+  )
 
   async function loadConfig() {
     config.value = await authApi.config()
@@ -103,6 +110,9 @@ export const useAuthStore = defineStore('auth', () => {
       nextMe = cached
       me.value = cached
     }
+    if (!isCurrent()) return null
+    await syncCoverCacheAuth(nextMe?.user?.id ?? null)
+    if (!isCurrent()) return null
     return me.value
   }
 
@@ -122,6 +132,7 @@ export const useAuthStore = defineStore('auth', () => {
     if (switchedAccount) {
       me.value = null
       saveCachedMe(null)
+      void syncCoverCacheAuth(null)
       notifyAccountReset()
     }
   }
@@ -145,10 +156,17 @@ export const useAuthStore = defineStore('auth', () => {
       authSeq++
       me.value = null
       saveCachedMe(null)
+      void syncCoverCacheAuth(null)
       notifyAccountReset()
     }
   }
 
+  function ensureCoverAuth(): Promise<void> {
+    if (token.value && me.value?.user?.id != null) {
+      return syncCoverCacheAuth(me.value.user.id)
+    }
+    return waitCoverCacheAuth()
+  }
 
-  return { token, me, user, isAdmin, loggedIn, config, siteName, loadConfig, fetchMe, login, register, logout, applyToken }
+  return { token, me, user, isAdmin, loggedIn, config, siteName, loadConfig, fetchMe, login, register, logout, applyToken, ensureCoverAuth }
 })

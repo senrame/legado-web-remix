@@ -56,6 +56,25 @@ const repairExplore = ref(false)
 const sources = ref<SourceSummary[]>([])
 const loading = ref(false)
 const keyword = ref('')
+const debouncedKeyword = ref('')
+let keywordTimer: ReturnType<typeof setTimeout> | null = null
+watch(keyword, (v) => {
+  if (keywordTimer !== null) {
+    clearTimeout(keywordTimer)
+    keywordTimer = null
+  }
+  if (!v.trim()) {
+    debouncedKeyword.value = ''
+    return
+  }
+  keywordTimer = setTimeout(() => {
+    keywordTimer = null
+    debouncedKeyword.value = v
+  }, 150)
+})
+onBeforeUnmount(() => {
+  if (keywordTimer !== null) clearTimeout(keywordTimer)
+})
 const group = ref<string | null>(null)
 const status = ref<string | null>(null)
 const checked = ref<number[]>([])
@@ -143,7 +162,7 @@ const {
 } = useSourceImport({ reload: load, message, dialog })
 
 const filtered = computed(() => {
-  const k = keyword.value.trim().toLowerCase()
+  const k = debouncedKeyword.value.trim().toLowerCase()
   return sources.value.filter((s) => {
     if (auth.isAdmin && (scope.value === 'public' ? !s.isPublic : !s.owned)) return false
     if (k && !s.bookSourceName.toLowerCase().includes(k) && !s.bookSourceUrl.toLowerCase().includes(k)
@@ -180,7 +199,7 @@ const pagination = reactive({
   },
 })
 // 筛选条件或书源范围变化后回到第一页（否则可能停在不存在的页上）
-watch([keyword, group, status, scope], () => {
+watch([debouncedKeyword, group, status, scope], () => {
   pagination.page = 1
 })
 
@@ -317,6 +336,9 @@ function checkRows(rows: SourceSummary[], v: boolean) {
   const ids = rows.map((s) => s.id)
   checked.value = v ? [...new Set([...checked.value, ...ids])] : checked.value.filter((id) => !ids.includes(id))
 }
+const hasEditableExplore = computed(() =>
+  sources.value.some((source) => source.hasExplore && source.canEdit && canAdd.value),
+)
 const selectionOptions = computed(() => [
   { label: t('全选本页'), key: 'page', onSelect: (rows: SourceSummary[]) => checkRows(rows, true) },
   { label: t('全选全部（{0}）', [filtered.value.length]), key: 'all', onSelect: () => { checked.value = filtered.value.map((s) => s.id) } },
@@ -384,7 +406,7 @@ const columns = computed<DataTableColumns<SourceSummary>>(() => isMobile.value ?
   {
     title: t('操作'),
     key: 'actions',
-    width: filtered.value.some(source => source.hasExplore && source.canEdit && canAdd.value) ? 192 : 168,
+    width: hasEditableExplore.value ? 192 : 168,
     render: (s) => {
       const actions = sourceActions(s)
       return h(NSpace, { size: 4, wrap: false }, () => actions.map((action) => {

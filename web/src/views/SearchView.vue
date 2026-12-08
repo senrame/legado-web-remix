@@ -29,6 +29,24 @@ const exactOnly = ref(false)
 const opening = ref<string | null>(null)
 const lastKeyword = ref('')
 let controller: AbortController | null = null
+let flushTimer: ReturnType<typeof setTimeout> | null = null
+let pendingFlush = false
+
+function flushResults() {
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer)
+    flushTimer = null
+  }
+  if (!pendingFlush) return
+  pendingFlush = false
+  triggerRef(results)
+}
+
+function scheduleFlushResults() {
+  pendingFlush = true
+  if (flushTimer !== null) return
+  flushTimer = setTimeout(flushResults, 80)
+}
 
 /**
  * 搜索范围（与 App 相同，可以按分组，也可以只搜某个书源）。保存的值：'' 全部，'g:分组名'，'s:书源 id'；
@@ -179,7 +197,7 @@ async function search() {
               map.set(k, { ...b, key: k, sources: [b] })
             }
           }
-          triggerRef(results)
+          scheduleFlushResults()
         } else if (e.type === 'progress') {
           progress.value = { done: e.done, total: e.total }
           if (e.error) errors.value.push({ source: e.source, error: e.error })
@@ -192,6 +210,7 @@ async function search() {
     if (e.name !== 'AbortError') message.error(e.message)
   } finally {
     if (controller === ctrl) {
+      flushResults()
       controller = null
       searching.value = false
     }
@@ -199,6 +218,7 @@ async function search() {
 }
 
 function stop() {
+  flushResults()
   const ctrl = controller
   controller = null
   ctrl?.abort()
