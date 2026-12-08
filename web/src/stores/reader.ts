@@ -5,6 +5,7 @@ import { defaultKeyBindings, normalizeKeyBindings, type KeyBindings } from '@/ut
 import { isLight, mix } from '@/utils/color'
 import { t } from '@/i18n'
 import { isRecord, normalizeColor } from '@/utils/appTheme'
+import { onAuthLogout, useAuthStore } from '@/stores/auth'
 
 export interface ReaderTheme {
   key: string
@@ -216,6 +217,7 @@ function parseReaderConfig(value: unknown): ReaderConfig {
 }
 
 export const useReaderStore = defineStore('reader', () => {
+  const auth = useAuthStore()
   let initial = migrate({ ...defaults })
   try {
     const s = localStorage.getItem(LOCAL_KEY)
@@ -226,31 +228,115 @@ export const useReaderStore = defineStore('reader', () => {
   const config = ref<ReaderConfig>(initial)
   let syncTimer: ReturnType<typeof setTimeout> | null = null
   let loadedRemote = false
+  let hydrating = false
+  let dirtyLocal = false
+  let editVersion = 0
+  let inFlightPuts = 0
+  let remoteSeq = 0
+  let loadedUid: number | null = null
+
+  function persistLocal(v: ReaderConfig) {
+    try {
+      localStorage.setItem(LOCAL_KEY, JSON.stringify(v))
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function clearSyncTimer() {
+    if (syncTimer) clearTimeout(syncTimer)
+    syncTimer = null
+  }
+
+  function scheduleRemoteSync(v: ReaderConfig) {
+    clearSyncTimer()
+    const ownerUid = auth.user?.id ?? null
+    const snapshot = JSON.parse(JSON.stringify(v)) as ReaderConfig
+    const targetVersion = editVersion
+    syncTimer = setTimeout(() => {
+      syncTimer = null
+      if (!auth.loggedIn || (auth.user?.id ?? null) !== ownerUid) return
+      inFlightPuts++
+      prefsApi.set('readConfig', snapshot)
+        .then(() => {
+          if (auth.loggedIn && (auth.user?.id ?? null) === ownerUid && editVersion === targetVersion) {
+            dirtyLocal = false
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlightPuts = Math.max(0, inFlightPuts - 1)
+        })
+    }, 1500)
+  }
+
+  function resetAccountState() {
+    clearSyncTimer()
+    remoteSeq++
+    editVersion++
+    inFlightPuts = 0
+    loadedRemote = false
+    dirtyLocal = false
+    loadedUid = null
+    try {
+      localStorage.removeItem(LOCAL_KEY)
+    } catch {
+      /* ignore */
+    }
+    hydrating = true
+    config.value = migrate({ ...defaults })
+    hydrating = false
+  }
+
+  onAuthLogout(resetAccountState)
 
   watch(
     config,
     (v) => {
-      try {
-        localStorage.setItem(LOCAL_KEY, JSON.stringify(v))
-      } catch {
-        /* ignore */
-      }
-      if (!loadedRemote) return
-      if (syncTimer) clearTimeout(syncTimer)
-      syncTimer = setTimeout(() => prefsApi.set('readConfig', v).catch(() => {}), 1500)
+      if (hydrating) return
+      editVersion++
+      persistLocal(v)
+      dirtyLocal = true
+      if (!loadedRemote || !auth.loggedIn) return
+      scheduleRemoteSync(v)
     },
-    { deep: true },
+    { deep: true, flush: 'sync' },
   )
 
   /** 从服务器同步阅读设置（多设备共享） */
   async function loadRemote() {
+    if (!auth.loggedIn) return
+    const targetUid = auth.user?.id ?? null
+    if (loadedUid !== null && loadedUid !== targetUid) {
+      resetAccountState()
+    }
+    const seq = ++remoteSeq
+    const startEditVersion = editVersion
     try {
       const remote = await prefsApi.get<unknown>('readConfig')
-      if (remote) config.value = parseReaderConfig(remote)
-    } catch {
-      /* ignore */
-    } finally {
+      if (seq !== remoteSeq || !auth.loggedIn || (auth.user?.id ?? null) !== targetUid) return
+      loadedUid = targetUid
       loadedRemote = true
+      if (dirtyLocal || syncTimer !== null || inFlightPuts > 0 || editVersion !== startEditVersion) {
+        // 拉取期间或保存 PUT 在途时已有本地新改动：保留本地值，未排队且无在途 PUT 时补排一次同步
+        if (dirtyLocal && syncTimer === null && inFlightPuts === 0) {
+          scheduleRemoteSync(config.value)
+        }
+        return
+      }
+      if (remote) {
+        const parsed = parseReaderConfig(remote)
+        hydrating = true
+        config.value = parsed
+        hydrating = false
+        persistLocal(parsed)
+      }
+    } catch {
+      if (seq === remoteSeq && auth.loggedIn && (auth.user?.id ?? null) === targetUid) {
+        loadedUid = targetUid
+        loadedRemote = true
+        if (dirtyLocal && syncTimer === null && inFlightPuts === 0) scheduleRemoteSync(config.value)
+      }
     }
   }
 

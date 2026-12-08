@@ -211,6 +211,14 @@ export async function offlineStats(userId?: number): Promise<Map<number, { count
 
 // ---------------- 阅读进度 ----------------
 
+let lastProgressStamp = 0
+/** 生成单调递增的进度记录时间戳，保证同设备连续保存与乱序到达都能由服务端识别先后 */
+export function nextProgressTime(): number {
+  const now = Date.now()
+  lastProgressStamp = now > lastProgressStamp ? now : lastProgressStamp + 1
+  return lastProgressStamp
+}
+
 export async function getLocalProgress(bookId: number, userId?: number): Promise<LocalProgress | undefined> {
   return promisify((await store('progress')).get([uid(userId), bookId]))
 }

@@ -5,7 +5,7 @@ import { isAbortError, isNetworkError } from '@/api/http'
 import type { Book, Chapter } from '@/api/types'
 import {
   deleteOfflineBook, getLocalProgress, getOfflineBook, getOfflineFile, listDirtyProgress, listOfflineBooks, markProgressSynced,
-  offlineContentIndexes, putLocalProgress, putOfflineBook, putOfflineContent, putOfflineFile, setOfflineUser,
+  nextProgressTime, offlineContentIndexes, putLocalProgress, putOfflineBook, putOfflineContent, putOfflineFile, setOfflineUser,
 } from '@/offline/db'
 import { onAuthLogout, useAuthStore } from '@/stores/auth'
 import { fetchBookFile, forgetAllBookPdfs, forgetBookPdf, isPdfBook } from '@/utils/pdf'
@@ -50,6 +50,7 @@ export const useOfflineStore = defineStore('offline', () => {
   const bookVersions = new Map<string, number>()
   const removingCounts = new Map<string, number>()
   const inFlightWrites = new Map<string, Set<Promise<unknown>>>()
+  const inFlightProgress = new Map<number, AbortController>()
 
   const effectiveUid = () => userId ?? auth.user?.id ?? 0
   const bookKey = (uid: number, bookId: number) => `${uid}:${bookId}`
@@ -84,8 +85,18 @@ export const useOfflineStore = defineStore('offline', () => {
     }
   }
 
+  function cancelProgressSave(bookId?: number) {
+    if (bookId !== undefined) {
+      inFlightProgress.get(bookId)?.abort()
+      inFlightProgress.delete(bookId)
+      return
+    }
+    for (const ctrl of inFlightProgress.values()) ctrl.abort()
+    inFlightProgress.clear()
+  }
 
   function cancelAll() {
+    cancelProgressSave()
     for (const run of activeRuns.values()) {
       run.task.cancelled = true
       run.task.running = false
@@ -393,15 +404,21 @@ export const useOfflineStore = defineStore('offline', () => {
    */
   async function saveProgress(bookId: number, index: number, pos: number, title: string) {
     const targetUid = effectiveUid()
-    const time = Date.now()
-    await putLocalProgress({ bookId, index, pos, title, time, dirty: true }, targetUid).catch(() => {})
+    const time = nextProgressTime()
+    cancelProgressSave(bookId)
+    const ctrl = new AbortController()
+    inFlightProgress.set(bookId, ctrl)
     try {
-      await shelfApi.progress(bookId, index, pos, title)
-      if (effectiveUid() !== targetUid) return
+      await putLocalProgress({ bookId, index, pos, title, time, dirty: true }, targetUid).catch(() => {})
+      if (ctrl.signal.aborted || inFlightProgress.get(bookId) !== ctrl || effectiveUid() !== targetUid) return
+      await shelfApi.progress(bookId, index, pos, title, time, ctrl.signal)
+      if (ctrl.signal.aborted || effectiveUid() !== targetUid) return
       await markProgressSynced(bookId, time, targetUid).catch(() => {})
       online.value = true
     } catch (e) {
-      markError(e)
+      if (!isAbortError(e)) markError(e)
+    } finally {
+      if (inFlightProgress.get(bookId) === ctrl) inFlightProgress.delete(bookId)
     }
   }
 
@@ -465,7 +482,7 @@ export const useOfflineStore = defineStore('offline', () => {
   }
 
   return {
-    online, bookIds, tasks, init, reloadBookIds, setOnline, markError, download, cancel, cancelAll, dismissTask, remove, refreshBook,
+    online, bookIds, tasks, init, reloadBookIds, setOnline, markError, download, cancel, cancelAll, cancelProgressSave, dismissTask, remove, refreshBook,
     saveContent, saveProgress, syncProgress, resolveProgress, loadOfflineBook, loadOfflineShelf,
   }
 })

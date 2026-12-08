@@ -38,9 +38,17 @@ export function usePagedMode(d: {
   const pageStarts = ref<number[]>([0])
   /** 换章时暂时关闭翻页过渡，避免跳到最后一页时连续滑过所有页 */
   const noTransition = ref(false)
-  /** 正在打开的章节数（防止跨章翻页时重复加载） */
-  let opening = 0
+  /** 正在打开的最新章节请求编号（只以最新一次打开为准，避免被放弃的慢请求锁死翻页） */
+  let activeSeq: number | null = null
   let openSeq = 0
+  let loadingTimer: ReturnType<typeof setTimeout> | null = null
+
+  function clearLoadingTimer() {
+    if (loadingTimer !== null) {
+      clearTimeout(loadingTimer)
+      loadingTimer = null
+    }
+  }
 
   const { snapshotPage, snapshotFull, animatePages, finishPageAnims } = usePageAnimation({
     pager, pageClip, isVertical: d.isVertical, pageMetrics, pageLoading, pageAnim: d.pageAnim,
@@ -51,24 +59,25 @@ export function usePagedMode(d: {
    * anim：翻页跨章时的滑动方向，旧页面滑出、新页面滑入，和章内翻页一致
    */
   async function openPage(index: number, pos = 0, toLast = false, anim: "next" | "prev" | null = null) {
-    // 翻页跨章时正在加载上一次的章节：忽略重复的翻页，避免同时加载多个章节
-    if (anim && opening) return
-    opening++
-    try {
-      await doOpenPage(index, pos, toLast, anim)
-    } finally {
-      opening--
-    }
+    // 翻页跨章时正在加载当前章节：忽略重复的翻页，避免同时加载多个章节
+    if (anim && activeSeq !== null) return
+    await doOpenPage(index, pos, toLast, anim)
   }
 
   async function doOpenPage(index: number, pos: number, toLast: boolean, anim: "next" | "prev" | null) {
     const seq = ++openSeq
+    activeSeq = seq
     finishPageAnims()
     const kind = d.pageAnim.value
     const ghost = !anim || kind === "none" ? null : kind === "slide" ? snapshotPage() : snapshotFull()
     let slid = false
     // 已缓存的章节几乎瞬间加载完，只有加载较慢时才显示加载中
-    const loadingTimer = setTimeout(() => (pageLoading.value = true), 200)
+    clearLoadingTimer()
+    const timer = setTimeout(() => {
+      if (loadingTimer === timer) loadingTimer = null
+      if (seq === openSeq) pageLoading.value = true
+    }, 200)
+    loadingTimer = timer
     try {
       await nextTick()
       await measurePages()
@@ -77,7 +86,7 @@ export function usePagedMode(d: {
       noTransition.value = true
       pageSeg.value = seg
       d.curIndex.value = index
-      clearTimeout(loadingTimer)
+      if (loadingTimer === timer) clearLoadingTimer()
       pageLoading.value = false
       await nextTick()
       await measurePages()
@@ -93,7 +102,8 @@ export function usePagedMode(d: {
       updatePagePos()
       d.prefetch(index)
     } finally {
-      clearTimeout(loadingTimer)
+      if (loadingTimer === timer) clearLoadingTimer()
+      if (activeSeq === seq) activeSeq = null
       if (seq === openSeq) {
         pageLoading.value = false
         noTransition.value = false
@@ -212,7 +222,7 @@ export function usePagedMode(d: {
   }))
 
   async function nextPage() {
-    if (opening) return
+    if (activeSeq !== null) return
     if (page.value < pageCount.value - 1) {
       await turnPage("next")
     } else if (d.curIndex.value < d.chapters.value.length - 1) {
@@ -223,7 +233,7 @@ export function usePagedMode(d: {
   }
 
   async function prevPage() {
-    if (opening) return
+    if (activeSeq !== null) return
     if (page.value > 0) {
       await turnPage("prev")
     } else if (d.curIndex.value > 0) {
@@ -257,6 +267,9 @@ export function usePagedMode(d: {
     if (el) resizeObserver?.observe(el)
   })
   onBeforeUnmount(() => {
+    openSeq++
+    activeSeq = null
+    clearLoadingTimer()
     resizeObserver?.disconnect()
     if (resizeTimer) clearTimeout(resizeTimer)
   })

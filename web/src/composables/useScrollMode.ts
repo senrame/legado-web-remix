@@ -46,7 +46,7 @@ export function useScrollMode(d: {
     await nextTick()
     const el = segRefs.get(index)
     if (scroller.value && el) {
-      scroller.value.scrollTop = el.offsetTop + (pos / 10000) * el.offsetHeight
+      setScrollTopProgrammatically(scroller.value, el.offsetTop + (pos / 10000) * el.offsetHeight)
     }
     d.prefetch(index)
     checkLoadMore()
@@ -105,11 +105,16 @@ export function useScrollMode(d: {
       const offset = anchor.offsetTop - s.scrollTop
       segments.value.unshift(seg)
       await nextTick()
-      s.scrollTop = anchor.offsetTop - offset
+      setScrollTopProgrammatically(s, anchor.offsetTop - offset)
       scheduleTrim()
       if (prev > 0 && !d.isCached(prev - 1)) d.preload(prev - 1)
     } finally {
       loadingPrev.value = false
+      const s = scroller.value
+      const curFirst = segments.value[0]
+      if (s && curFirst && !curFirst.loading && curFirst !== first && s.scrollTop < s.clientHeight && curFirst.index > 0 && curFirst.index - 1 !== prevFailed) {
+        schedulePrepend()
+      }
     }
   }
 
@@ -195,7 +200,7 @@ export function useScrollMode(d: {
     const offset = anchor.offsetTop - s.scrollTop
     segments.value.splice(0, removeCount)
     await nextTick()
-    s.scrollTop = anchor.offsetTop - offset
+    setScrollTopProgrammatically(s, anchor.offsetTop - offset)
   }
 
   function onTouchStart() {
@@ -217,10 +222,30 @@ export function useScrollMode(d: {
   }
 
   let lastScrollTop = 0
+  let expectedScrollTop: number | null = null
+  let suppressScrollTimer: ReturnType<typeof setTimeout> | null = null
+
+  /** 程序调整 scrollTop 时同步基准位置，避免把布局补偿或初始定位误判为用户滚动 */
+  function setScrollTopProgrammatically(s: HTMLElement, top: number) {
+    s.scrollTop = top
+    lastScrollTop = s.scrollTop
+    expectedScrollTop = s.scrollTop
+    if (suppressScrollTimer) clearTimeout(suppressScrollTimer)
+    suppressScrollTimer = setTimeout(() => {
+      suppressScrollTimer = null
+      expectedScrollTop = null
+    }, 120)
+  }
+
   function onScroll() {
     const s = scroller.value
     if (!s) return
     d.onScrolled()
+    if (expectedScrollTop !== null && Math.abs(s.scrollTop - expectedScrollTop) <= 2) {
+      lastScrollTop = s.scrollTop
+      return
+    }
+    expectedScrollTop = null
     const top = s.scrollTop + 60
     for (const seg of segments.value) {
       const el = segRefs.get(seg.index)
@@ -260,6 +285,7 @@ export function useScrollMode(d: {
     if (prependTimer) clearTimeout(prependTimer)
     if (trimTimer) clearTimeout(trimTimer)
     if (scrollerCheckTimer) clearTimeout(scrollerCheckTimer)
+    if (suppressScrollTimer) clearTimeout(suppressScrollTimer)
     scrollerObserver?.disconnect()
     document.removeEventListener('visibilitychange', onVisible)
   })

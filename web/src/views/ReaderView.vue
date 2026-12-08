@@ -300,19 +300,35 @@ function prevChapter() {
 /** 正在刷新本章（刷新按钮转圈、防止重复点击） */
 const reloading = ref(false)
 
-async function reloadChapter() {
+async function reloadChapter(targetIndex = curIndex.value) {
   if (reloading.value) return
   reloading.value = true
-  contentCache.delete(curIndex.value)
-  const idx = curIndex.value
+  const idx = targetIndex
+  const prevCached = contentCache.get(idx)
+  contentCache.delete(idx)
   try {
     const res = await fetchContent(idx, true).catch((e) => {
+      if (prevCached) contentCache.set(idx, prevCached)
       message.error(t('刷新失败：{0}', [e.message]))
       return null
     })
-    await goChapter(idx, curPos.value)
-    if (res?.incomplete) message.warning(t('本章仍不完整，书源后续页面获取失败，可稍后再试'))
-    else if (res) message.success(t('本章已刷新'), { duration: 1500 })
+    if (!res) return
+    if (isPaged.value) {
+      if (idx === curIndex.value || pageSeg.value?.index === idx) {
+        await goChapter(idx, idx === curIndex.value ? curPos.value : 0)
+      }
+    } else {
+      const segIdx = segments.value.findIndex((s) => s.index === idx)
+      if (segIdx >= 0) {
+        const updated = await loadSegment(idx, false)
+        const curSegIdx = segments.value.findIndex((s) => s.index === idx)
+        if (curSegIdx >= 0) segments.value[curSegIdx] = updated
+      } else if (idx === curIndex.value) {
+        await goChapter(idx, curPos.value)
+      }
+    }
+    if (res.incomplete) message.warning(t('本章仍不完整，书源后续页面获取失败，可稍后再试'))
+    else message.success(t('本章已刷新'), { duration: 1500 })
   } finally {
     reloading.value = false
   }
@@ -823,7 +839,7 @@ watch(curIndex, (n, o) => {
             scroll-mode
             @review="(pn: number, text?: string) => openReview(seg.index, pn, text)"
             @img-tap="(e: MouseEvent, img: ContentImage) => onImgTap(e, seg.index, img)"
-            @reload="reloadChapter"
+            @reload="reloadChapter(seg.index)"
             @change-source="showChange = true"
           />
         </article>
@@ -858,7 +874,7 @@ watch(curIndex, (n, o) => {
             @review="(pn: number, text?: string) => openReview(pageSeg!.index, pn, text)"
             @img-tap="(e: MouseEvent, img: ContentImage) => onImgTap(e, pageSeg!.index, img)"
             @img-load="measurePages"
-            @reload="reloadChapter"
+            @reload="reloadChapter(pageSeg!.index)"
           />
         </div>
       </div>

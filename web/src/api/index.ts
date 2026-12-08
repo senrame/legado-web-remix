@@ -339,8 +339,8 @@ export const shelfApi = {
   content: (id: number, index: number, refresh = false, signal?: AbortSignal) =>
     http.get<ChapterContent>(`/api/shelf/${id}/content/${index}${refresh ? '?refresh=true' : ''}`, signal),
   /** time：记录进度的时间，传入时服务器只接受比已有进度新的 */
-  progress: (id: number, index: number, pos: number, title?: string, time?: number) =>
-    http.put<{ ok: boolean; message: string | null }>(`/api/shelf/${id}/progress`, { index, pos, title, time }),
+  progress: (id: number, index: number, pos: number, title?: string, time?: number, signal?: AbortSignal) =>
+    request<{ ok: boolean; message: string | null }>('PUT', `/api/shelf/${id}/progress`, { index, pos, title, time }, { signal }),
   cache: (id: number, start: number, count: number) => http.post(`/api/shelf/${id}/cache`, { start, count }),
   /** 书内全文搜索（在线书籍只搜已缓存的章节） */
   search: (id: number, q: string) => http.get<BookSearchResult>(`/api/shelf/${id}/search?q=${encodeURIComponent(q)}`),

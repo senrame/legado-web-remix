@@ -3,7 +3,8 @@ import { useDialog, useMessage } from 'naive-ui'
 import { webdavApi } from '@/api'
 import { getClientId, getToken } from '@/api/http'
 import type { Book, Chapter } from '@/api/types'
-import { putLocalProgress } from '@/offline/db'
+import { markProgressSynced, nextProgressTime, putLocalProgress } from '@/offline/db'
+import { useAuthStore } from '@/stores/auth'
 import { useOfflineStore } from '@/stores/offline'
 import { t } from '@/i18n'
 
@@ -15,6 +16,7 @@ export function useReaderProgress(d: {
   busy: () => boolean
   goChapter: (index: number, pos: number, save?: boolean) => Promise<void>
 }) {
+  const auth = useAuthStore()
   const offline = useOfflineStore()
   const message = useMessage()
   const dialog = useDialog()
@@ -31,6 +33,7 @@ export function useReaderProgress(d: {
   let lastLocalInput = 0
   let localActionVersion = 0
   let remoteUntil = 0
+  let unmounted = false
 
   function scheduleSave() {
     if (saveTimer) clearTimeout(saveTimer)
@@ -48,13 +51,18 @@ export function useReaderProgress(d: {
     if (keepalive) {
       if (saveTimer) clearTimeout(saveTimer)
       saveTimer = null
-      // 页面关闭时：本地记录 + keepalive 请求（离线时请求失败，下次联网再同步）
-      const time = Date.now()
-      putLocalProgress({ bookId: d.bookId.value, index, pos, title, time, dirty: true }).catch(() => {})
-      void fetch(`/api/shelf/${d.bookId.value}/progress`, {
+      // 页面关闭时：中止前序在途进度请求，本地记录 + keepalive 请求（离线时请求失败，下次联网再同步）
+      const bookId = d.bookId.value
+      offline.cancelProgressSave(bookId)
+      const ownerUid = auth.user?.id ?? 0
+      const time = nextProgressTime()
+      const localWrite = putLocalProgress({ bookId, index, pos, title, time, dirty: true }, ownerUid).catch(() => {})
+      void fetch(`/api/shelf/${bookId}/progress`, {
         method: 'PUT', keepalive: true,
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}`, 'X-Client-Id': getClientId() },
-        body: JSON.stringify({ index, pos, title }),
+        body: JSON.stringify({ index, pos, title, time }),
+      }).then((r) => {
+        if (r.ok) return localWrite.then(() => markProgressSynced(bookId, time, ownerUid))
       }).catch(() => {})
     } else {
       offline.saveProgress(d.bookId.value, index, pos, title)
@@ -65,14 +73,15 @@ export function useReaderProgress(d: {
   async function pullCloudProgress(b: Book, chapterCount: number) {
     const version = localActionVersion
     const remote = await webdavApi.progress(b.id).then((r) => r.progress).catch(() => null)
-    if (!remote || !d.book.value || d.book.value.id !== b.id) return
+    if (unmounted || !remote || !d.book.value || d.book.value.id !== b.id) return
     // 云端响应慢：等待期间用户已经翻页、跳章或开始朗读，就不再把位置拉回去。
     if (localActionVersion !== version || d.busy()) return
     const index = Math.min(chapterCount - 1, Math.max(0, remote.index))
     if (index === curIndex.value && Math.abs(remote.pos - curPos.value) < 50) return
     const apply = async () => {
+      if (unmounted) return
       await d.goChapter(index, remote.pos)
-      saveProgress()
+      if (!unmounted) saveProgress()
     }
     if (remote.time > b.durChapterTime) {
       void apply()
@@ -94,7 +103,7 @@ export function useReaderProgress(d: {
   }
   for (const event of localInputEvents) window.addEventListener(event, markLocalInput, { passive: true, capture: true })
   function onRemoteProgress(event: Event) {
-    if (!(event instanceof CustomEvent)) return
+    if (unmounted || !(event instanceof CustomEvent)) return
     const value: unknown = event.detail
     if (!value || typeof value !== 'object' || !('bookId' in value) || !('index' in value) || !('pos' in value)) return
     if (value.bookId !== d.bookId.value || typeof value.index !== 'number' || typeof value.pos !== 'number') return
@@ -104,7 +113,12 @@ export function useReaderProgress(d: {
     remoteUntil = Date.now() + 3000
     state.followedChapter = value.index
     if (saveTimer) clearTimeout(saveTimer)
-    void d.goChapter(value.index, value.pos, false)
+    const targetIndex = value.index
+    void d.goChapter(targetIndex, value.pos, false).then(() => {
+      if (!unmounted && curIndex.value === targetIndex) {
+        state.lastSaved = `${curIndex.value}:${Math.round(curPos.value)}`
+      }
+    })
   }
   function onBeforeUnload() { saveProgress(true) }
   function onVisibilityChange() {
@@ -118,6 +132,7 @@ export function useReaderProgress(d: {
   })
   onBeforeUnmount(() => {
     saveProgress()
+    unmounted = true
     if (saveTimer) clearTimeout(saveTimer)
     window.removeEventListener('legado:progress', onRemoteProgress)
     for (const event of localInputEvents) window.removeEventListener(event, markLocalInput, { capture: true })

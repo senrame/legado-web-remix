@@ -26,19 +26,28 @@ export const wakeLockSupported = hasWakeLockApi || useVideo
 export function useWakeLock(enabled: () => boolean) {
   let wakeLock: WakeLockHandle | null = null
   let video: HTMLVideoElement | null = null
+  let unmounted = false
+  let acquiring = false
 
   async function acquire() {
-    if (!enabled() || document.visibilityState !== 'visible') return
+    if (unmounted || !enabled() || document.visibilityState !== 'visible') return
     if (useVideo) playVideo()
-    if (!hasWakeLockApi || wakeLock) return
+    if (!hasWakeLockApi || wakeLock || acquiring) return
+    acquiring = true
     try {
       const lock = await (navigator as unknown as { wakeLock: { request: (t: 'screen') => Promise<WakeLockHandle> } }).wakeLock.request('screen')
+      if (unmounted || !enabled() || document.visibilityState !== 'visible') {
+        lock.release().catch(() => {})
+        return
+      }
       wakeLock = lock
       lock.addEventListener('release', () => {
         if (wakeLock === lock) wakeLock = null
       })
     } catch {
       /* 省电模式、未在 HTTPS 下等情况会被拒绝，忽略 */
+    } finally {
+      acquiring = false
     }
   }
 
@@ -82,6 +91,7 @@ export function useWakeLock(enabled: () => boolean) {
   })
 
   onBeforeUnmount(() => {
+    unmounted = true
     document.removeEventListener('visibilitychange', onVisibility)
     window.removeEventListener('pointerdown', onInteraction, true)
     release()
