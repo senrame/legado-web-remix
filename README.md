@@ -137,10 +137,19 @@ java -jar server/build/libs/legado-web.jar
 | `LEGADO_JWT_SECRET` | 自动生成 | JWT 密钥（更换后所有用户需重新登录） |
 | `LEGADO_ENGINE_SECRET` | 自动生成 | 书源登录信息的加密密钥，保存在 `dataDir/.engine-secret`，迁移数据时请一并保留 |
 | `LEGADO_CORS` | - | 允许跨域的前端地址（前后端分开部署时使用） |
+| `LEGADO_AUTH_TRUSTED_PROXIES` | 空 | 登录和注册限流信任的反代 IP，以逗号分隔的 IPv4 或 IPv6 地址填写 |
 | `LEGADO_SEARCH_CACHE_TTL_MINUTES` | 60 | 单书源搜索结果的内存缓存有效分钟数，`0` 禁用；按用户隔离，重启清空，总计最多 5000 条、每用户最多 500 条，按 LRU 淘汰 |
 | `LEGADO_CAPTCHA_DISABLED` | false | 设为 `true` 时忽略“系统设置”里的人机验证（Cap 服务不可用、管理员登录不了时临时使用） |
 
 Docker Compose 可在同目录 `.env` 中设置 `LEGADO_SEARCH_CACHE_TTL_MINUTES=60`；直接运行 jar 时通过进程环境变量设置。修改后重启生效。成功的空结果也缓存，失败和超时不缓存；编辑、删除、启停或重新导入书源（含订阅刷新）会清除该书源所有用户的缓存，“重新搜索”绕过读取并保存新结果。
+
+### 入站反代与登录限流
+
+两个 Compose 文件默认直接发布 Legado 的端口，可信代理列表为空。直接访问时，登录和注册按 Legado 实际看到的连接 IP 限流。
+
+如果通过反代提供服务，且要按客户端分别限流，**请在升级并切换流量之前**设置 `LEGADO_AUTH_TRUSTED_PROXIES`。必须填写 Legado 的 TCP 连接实际看到的上一跳源 IP（容器或 NAT 转换后的地址），并列出转发链中其他受信任的代理地址。如果上一跳未列入，来自同一代理连接地址的客户端会共用一个 IP 限流计数。可信地址应专用于会正确写入转发头的代理流量；如果容器网关会把反代请求和直接访问映射到同一个源地址，请先让后端端口仅对反代开放。两个 Compose 文件均可从同目录 `.env` 读取此变量；`docker run` 用 `-e` 传入，直接运行 jar 时设置进程环境变量。配置后重新启动进程或重建容器。
+
+在公网入口用实际客户端地址重写 `X-Forwarded-For`，例如单层 Nginx 使用 `proxy_set_header X-Forwarded-For $remote_addr;`。后续受信任的代理将它看到的上一跳地址追加到右侧。Legado 从右向左跳过受信任的代理，用遇到的第一个其他 IP 限流。无法从受信任的一侧确定客户端 IP 时，也按连接 IP 限流。以前使用 `X-Real-IP`、`True-Client-IP` 或 `Client-IP` 的部署，请让受信任的代理将经过验证的客户端地址写入 `X-Forwarded-For`。
 
 ## 代理、网站验证与网站账号
 

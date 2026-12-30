@@ -20,6 +20,7 @@ services:
       - ./data:/data
     environment:
       LEGADO_SEARCH_CACHE_TTL_MINUTES: ${LEGADO_SEARCH_CACHE_TTL_MINUTES:-60}
+      LEGADO_AUTH_TRUSTED_PROXIES: ${LEGADO_AUTH_TRUSTED_PROXIES:-}
       # 默认使用 SQLite（数据在 ./data/legado.db）。改用 PostgreSQL 时取消下面的注释
       # LEGADO_DB_TYPE: postgres
       # LEGADO_DB_URL: jdbc:postgresql://postgres:5432/legado
@@ -44,10 +45,13 @@ services:
   cloak:
     image: cloakhq/cloakbrowser
     container_name: cloak
-    command: cloakserve
+    command: ["cloakserve", "--start-maximized"]
     restart: unless-stopped
+    shm_size: 2gb
     environment:
       CLOAKBROWSER_LICENSE_KEY: ${CLOAKBROWSER_LICENSE_KEY}
+      # 若部分网站使用 Widevine DRM/EME 探测是否为真实 Chrome，可取消下面注释按需拉取 CDM
+      # CLOAKBROWSER_FETCH_WIDEVINE: "1"
     volumes:
       - ./cloak-data:/root/.cloakbrowser
     networks:
