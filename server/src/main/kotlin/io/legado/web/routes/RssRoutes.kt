@@ -72,7 +72,12 @@ fun Route.rssRoutes(service: RssService, sources: SourceService, tts: TtsService
             val req = call.receive<ImportUrlRequest>()
             call.respondLong { CountResponse(service.importUrl(user, req.url)) }
         }
-        post("/import-tts-url") { call.respond(tts.import(call.user, sources.fetchText(call.receive<ImportUrlRequest>().url))) }
+        post("/import-tts-url") {
+            val user = call.user
+            tts.requireImportPermission(user)
+            val req = call.receive<ImportUrlRequest>()
+            call.respond(tts.import(user, sources.fetchText(req.url)))
+        }
         get("/{id}/edit") { call.respond(service.edit(call.user, call.longParam("id"))) }
         put("/{id}") {
             val req = call.receive<RssEdit>()

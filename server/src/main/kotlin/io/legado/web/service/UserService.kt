@@ -4,11 +4,19 @@ import io.legado.web.auth.BadRequestException
 import io.legado.web.auth.ForbiddenException
 import io.legado.web.auth.NotFoundException
 import io.legado.web.auth.Passwords
+import io.legado.app.help.CacheManager
+import io.legado.app.help.engine.Engine
+import io.legado.web.db.ApiKeys
+import io.legado.web.db.DbEngineStore
 import io.legado.web.db.InviteCodes
 import io.legado.web.db.InviteUsages
 import io.legado.web.db.Users
 import io.legado.web.db.dbBlocking
 import io.legado.web.db.dbQuery
+import io.legado.web.db.deleteEngineUserData
+import io.legado.web.security.ScriptUrls
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
@@ -95,36 +103,11 @@ class UserService(private val settings: SettingService) {
         }
         if (password.length < 6) throw BadRequestException("密码至少 6 位")
         val mode = settings.get(SettingService.REGISTRATION_MODE)
+        // Check eligibility before bcrypt, without holding a database connection during hashing.
+        dbQuery { checkRegistration(name, mode, inviteCode) }
         val hash = Passwords.hash(password)
         return dbQuery {
-            val isFirst = Users.selectAll().limit(1).empty()
-            if (Users.selectAll().where { Users.username eq name }.any()) {
-                throw BadRequestException("用户名已存在")
-            }
-            var inviterId: Long? = null
-            var inviteId: Long? = null
-            if (!isFirst) {
-                when (mode) {
-                    "closed" -> throw ForbiddenException("系统已关闭注册")
-                    // 已取消开放注册：除“关闭”外一律要求邀请码（含历史存的 open）
-                    else -> {
-                        val code = inviteCode?.trim()
-                        if (code.isNullOrEmpty()) throw BadRequestException("需要邀请码")
-                        val invite = InviteCodes.selectAll().where { InviteCodes.code eq code }.firstOrNull()
-                            ?: throw BadRequestException("邀请码无效")
-                        if (invite[InviteCodes.disabled]) throw BadRequestException("邀请码已停用")
-                        invite[InviteCodes.expiresAt]?.let {
-                            if (it < System.currentTimeMillis()) throw BadRequestException("邀请码已过期")
-                        }
-                        val max = invite[InviteCodes.maxUses]
-                        if (max > 0 && invite[InviteCodes.usedCount] >= max) {
-                            throw BadRequestException("邀请码已用完")
-                        }
-                        inviteId = invite[InviteCodes.id].value
-                        inviterId = invite[InviteCodes.createdBy]
-                    }
-                }
-            }
+            val (isFirst, inviteId, inviterId) = checkRegistration(name, mode, inviteCode)
             val now = System.currentTimeMillis()
             val id = Users.insertAndGetId {
                 it[Users.username] = name
@@ -149,6 +132,31 @@ class UserService(private val settings: SettingService) {
             }
             Users.selectAll().where { Users.id eq id }.first().toUser()
         }
+    }
+
+    private data class RegistrationEligibility(val isFirst: Boolean, val inviteId: Long?, val inviterId: Long?)
+
+    private fun checkRegistration(name: String, mode: String, inviteCode: String?): RegistrationEligibility {
+        val isFirst = Users.selectAll().limit(1).empty()
+        if (Users.selectAll().where { Users.username eq name }.any()) {
+            throw BadRequestException("用户名已存在")
+        }
+        if (isFirst) return RegistrationEligibility(true, null, null)
+        if (mode == "closed") throw ForbiddenException("系统已关闭注册")
+        // 已取消开放注册：除“关闭”外一律要求邀请码（含历史存的 open）
+        val code = inviteCode?.trim()
+        if (code.isNullOrEmpty()) throw BadRequestException("需要邀请码")
+        val invite = InviteCodes.selectAll().where { InviteCodes.code eq code }.firstOrNull()
+            ?: throw BadRequestException("邀请码无效")
+        if (invite[InviteCodes.disabled]) throw BadRequestException("邀请码已停用")
+        invite[InviteCodes.expiresAt]?.let {
+            if (it < System.currentTimeMillis()) throw BadRequestException("邀请码已过期")
+        }
+        val max = invite[InviteCodes.maxUses]
+        if (max > 0 && invite[InviteCodes.usedCount] >= max) {
+            throw BadRequestException("邀请码已用完")
+        }
+        return RegistrationEligibility(false, invite[InviteCodes.id].value, invite[InviteCodes.createdBy])
     }
 
     /** 管理员直接创建用户（不受注册模式限制）。只能创建普通用户：管理员只有第一个注册的用户 */
@@ -239,7 +247,14 @@ class UserService(private val settings: SettingService) {
 
     suspend fun delete(operatorId: Long, id: Long) {
         if (id == operatorId) throw BadRequestException("不能删除自己")
+        withContext(NonCancellable) { deleteAccount(id) }
+    }
+
+    private suspend fun deleteAccount(id: Long) {
+        val engineStore = Engine.store as? DbEngineStore
         dbQuery {
+            ApiKeys.deleteWhere { ApiKeys.userId eq id }
+            deleteEngineUserData(id)
             io.legado.web.db.AiModels.deleteWhere { io.legado.web.db.AiModels.userId eq id }
             val rssIds = io.legado.web.db.RssSources.selectAll().where { io.legado.web.db.RssSources.ownerId eq id }
                 .map { it[io.legado.web.db.RssSources.id].value }
@@ -248,9 +263,14 @@ class UserService(private val settings: SettingService) {
                 io.legado.web.db.RssArticleStates.deleteWhere { io.legado.web.db.RssArticleStates.sourceId inList ids }
             }
             io.legado.web.db.RssSources.deleteWhere { io.legado.web.db.RssSources.ownerId eq id }
+            rssIds.forEach { clearJsLibAfterCommit(io.legado.app.data.entities.RssSource::class.java, it) }
             Users.deleteWhere { Users.id eq id }
         }
         invalidate(id)
+        engineStore?.evictUser(id)
+        CacheManager.evictUserMemory(id)
+        ScriptUrls.forgetUser(id)
+        com.script.ScriptBindings.removeSharedGlobalStatesByUser(id)
     }
 
     // ---------------- 邀请码 ----------------

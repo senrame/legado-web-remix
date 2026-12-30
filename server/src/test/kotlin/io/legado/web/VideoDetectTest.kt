@@ -1,5 +1,6 @@
 package io.legado.web
 
+import io.legado.web.service.detectAudioUrl
 import io.legado.web.service.detectVideoUrl
 import io.legado.web.service.decodeInlinePlaylist
 import io.legado.web.auth.BadRequestException
@@ -16,7 +17,20 @@ class VideoDetectTest {
         val url = "data:/stream.m3u8?;base64," + Base64.getEncoder().encodeToString(playlist.toByteArray())
         assertEquals(url, detectVideoUrl(url))
         assertEquals(playlist, decodeInlinePlaylist(url))
+        val inlineWithSpacedUa = "$url,{\"headers\":{\"User-Agent\":\"Mozilla/5.0 (Linux; Android 14)\"}}"
+        assertEquals(inlineWithSpacedUa, detectVideoUrl(inlineWithSpacedUa))
+        assertEquals(playlist, decodeInlinePlaylist(inlineWithSpacedUa))
         assertFailsWith<BadRequestException> { decodeInlinePlaylist("data:/stream.m3u8?;base64,PGh0bWw+") }
+    }
+
+    @Test
+    fun mediaUrlsWithSpacesInsideHeaderOptionsAreDetected() {
+        val spacedVideo = "https://a.com/play.m3u8?x=1,{\"headers\":{\"User-Agent\":\"Mozilla/5.0 (Linux; Android 14)\"}}"
+        assertEquals(spacedVideo, detectVideoUrl(spacedVideo))
+        val spacedAudio = "https://a.com/ep1.mp3,{\"headers\":{\"User-Agent\":\"Mozilla/5.0 (Linux; Android 14)\"}}"
+        assertEquals(spacedAudio, detectAudioUrl(spacedAudio))
+        assertNull(detectVideoUrl("https://a.com/play.m3u8,{not valid json"))
+        assertNull(detectAudioUrl("https://a.com/ep1.mp3,{not valid json"))
     }
 
     @Test

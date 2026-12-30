@@ -124,7 +124,7 @@ class RssService(private val sources: SourceService, secret: String) {
             if (id == null) {
                 writeImport(user, source, config, shared)
             } else {
-                find(user, id, own = true)
+                val previous = find(user, id, own = true).config().source()
                 if (RssSources.selectAll().where { (RssSources.ownerId eq user.id) and (RssSources.key eq key) }
                         .any { it[RssSources.id].value != id }) throw BadRequestException("订阅源地址已存在")
                 RssSources.update({ (RssSources.id eq id) and (RssSources.ownerId eq user.id) }) {
@@ -133,17 +133,29 @@ class RssService(private val sources: SourceService, secret: String) {
                     it[public] = shared
                     it[json] = config.toString()
                 }
+                if (previous.jsLib != source.jsLib || previous.sourceUrl != source.sourceUrl) {
+                    clearJsLibAfterCommit(RssSource::class.java, id)
+                }
             }
         }
     }
 
     internal fun writeImport(user: UserPrincipal, source: RssSource, config: JsonObject, shared: Boolean) {
+        val sourceKey = rssKey(source.sourceUrl)
+        val previous = RssSources.selectAll().where { (RssSources.ownerId eq user.id) and (RssSources.key eq sourceKey) }.firstOrNull()
         RssSources.upsert(RssSources.ownerId, RssSources.key, onUpdateExclude = listOf(RssSources.public)) {
             it[ownerId] = user.id
-            it[key] = rssKey(source.sourceUrl)
+            it[key] = sourceKey
             it[url] = source.sourceUrl
             it[public] = shared
             it[json] = config.toString()
+        }
+        if (previous != null) {
+            val saved = previous.config().source()
+            if (saved.jsLib != source.jsLib || saved.sourceUrl != source.sourceUrl) {
+                org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager.current()
+                    .clearJsLibAfterCommit(RssSource::class.java, previous[RssSources.id].value)
+            }
         }
     }
 
@@ -151,6 +163,7 @@ class RssService(private val sources: SourceService, secret: String) {
         find(user, id, own = true)
         RssArticleStates.deleteWhere { sourceId eq id }
         RssSources.deleteWhere { (RssSources.id eq id) and (ownerId eq user.id) }
+        clearJsLibAfterCommit(RssSource::class.java, id)
         Unit
     }
 
@@ -304,7 +317,7 @@ class RssService(private val sources: SourceService, secret: String) {
         }
         val expiresAt = minOf(Instant.now().epochSecond + 7200, session.expiresAt)
         val src = if (selection.direct) target.toString() else videoPath(user, id, target.toString(), expiresAt, session.version)
-        return RssVideoStream(src, count, RssVideo.isHls(target))
+        return RssVideoStream(src, count, RssVideo.playbackIsHls(target, selection.direct))
     }
 
     internal suspend fun openMedia(id: Long, ticket: RssMediaTicket, range: String?, users: UserService): AudioService.Upstream {
@@ -365,9 +378,11 @@ class RssService(private val sources: SourceService, secret: String) {
 
     suspend fun updateState(user: UserPrincipal, id: Long, request: RssUpdate) {
         val article = request.article
-        if (!article.key.matches(Regex("[a-f0-9]{64}")) || article.html.length > 1_000_000) throw BadRequestException("文章无效")
-        val snapshot = article.copy(html = cleanRssHtml(article.html, ""), read = request.read, starred = request.starred)
-        val json = GSON.toJson(if (request.starred) snapshot else snapshot.copy(html = ""))
+        if (!article.isValidSnapshot()) throw BadRequestException("文章无效")
+        val html = if (request.starred) cleanRssHtml(article.html, "") else ""
+        if (html.length > MAX_RSS_ARTICLE_HTML) throw BadRequestException("文章无效")
+        val snapshot = article.copy(html = html, read = request.read, starred = request.starred)
+        val json = GSON.toJson(snapshot)
         dbQuery {
             find(user, id)
             RssArticleStates.upsert {

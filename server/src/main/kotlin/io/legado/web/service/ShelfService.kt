@@ -76,6 +76,10 @@ data class BookDto(
     var sourceId: Long? = null,
     /** 书源是否提供段评（ruleReview） */
     var hasReview: Boolean = false,
+    /** 书源是否启用事件回调（eventListener + callBackJs） */
+    var hasEventListener: Boolean = false,
+    /** 书源是否启用自定义按钮（customButton + eventListener + callBackJs） */
+    var hasCustomButton: Boolean = false,
     /** 本地书籍（用户上传的 EPUB / TXT） */
     val isLocal: Boolean = false,
     /** 音频书籍（来自音频书源，正文是音频地址） */
@@ -136,7 +140,39 @@ data class ContentDto(
     val video: Boolean = false,
     /** 分页正文的后续页面获取失败，内容不完整（末尾带有提示，未缓存） */
     val incomplete: Boolean = false,
+    /** 正文实际上是音频地址（混合型书源的音频章节），前端改用音频播放页 */
+    val audio: Boolean = false,
+    /** 正文以漫画图片为主（混合型书源的漫画章节），前端按漫画方式展示 */
+    val image: Boolean = false,
 )
+
+private val chapterImgTagRegex = Regex("""<img\b[^>]*\bsrc\s*=\s*["']?[^"'\s>]+[^>]*>""", RegexOption.IGNORE_CASE)
+private val chapterHtmlTagRegex = Regex("""<[^>]+>""")
+private val chapterBlankRegex = Regex("""[\s\u3000]+""")
+private val chapterCjkProseRegex = Regex("""[\u4e00-\u9fa5]{8,}""")
+
+/**
+ * 校验单行是否为可播放地址（支持末尾附加 Legado `,{"headers":{...}}` 参数，允许参数 JSON 内包含空格）。
+ */
+internal fun stripUrlOptions(url: String): String {
+    val matcher = io.legado.app.model.analyzeRule.AnalyzeUrl.paramPattern.matcher(url)
+    return if (matcher.find()) url.substring(0, matcher.start()).trim() else url.trim()
+}
+
+internal fun isPlayableUrlLine(line: String): Boolean {
+    if (line.isEmpty() || line.any { it == '\r' || it == '\n' }) return false
+    val matcher = io.legado.app.model.analyzeRule.AnalyzeUrl.paramPattern.matcher(line)
+    val base = if (matcher.find()) {
+        val optionsJson = line.substring(matcher.end()).trim()
+        if (optionsJson.isEmpty() || io.legado.app.model.analyzeRule.AnalyzeUrl.decodeOptions(optionsJson) == null) return false
+        line.substring(0, matcher.start()).trimEnd()
+    } else {
+        line
+    }
+    if (base.isEmpty() || base.any { it.isWhitespace() || it == '<' }) return false
+    if (isInlinePlaylist(base)) return true
+    return base.startsWith("http://", true) || base.startsWith("https://", true)
+}
 
 /**
  * 文本书源返回的正文实际上是视频地址时（聚合书源的短剧、影视等，App 中多靠书源自己打开网页播放器），取出该地址。
@@ -144,18 +180,61 @@ data class ContentDto(
  */
 fun detectVideoUrl(content: String): String? {
     val inline = content.trim()
-    if (inline.length <= 5_592_600 && isInlinePlaylist(inline) && inline.none(Char::isWhitespace)) return inline
+    if (inline.length <= 5_592_600 && isInlinePlaylist(inline) && isPlayableUrlLine(inline)) return inline
     if (content.length > 3000) return null
     val lines = content.lines().map { it.trim() }.filter { it.isNotEmpty() }
     if (lines.isEmpty() || lines.size > 8) return null
-    val urls = lines.filter { it.startsWith("http", true) && it.none { c -> c == ' ' || c == '<' } }
+    val urls = lines.filter { isPlayableUrlLine(it) && !isInlinePlaylist(it) }
     if (urls.size != 1) return null
     val url = urls[0]
-    val path = url.substringBefore(",{").substringBefore('#').substringBefore('?').lowercase()
-    val isVideoFile = Regex("""\.(m3u8|mp4|flv|webm|mov|mkv|m4v|ts)$""").containsMatchIn(path) ||
-        url.substringBefore(",{").contains(".m3u8", true)
+    val cleanUrl = stripUrlOptions(url)
+    val path = cleanUrl.substringBefore('#').substringBefore('?').lowercase()
+    val isVideoFile = Regex("""\.(m3u8|mpd|mp4|flv|webm|mov|mkv|m4v|ts)$""").containsMatchIn(path) ||
+        cleanUrl.contains(".m3u8", true) ||
+        cleanUrl.contains(".mpd", true)
     val hinted = Regex("播放直链|视频直链|开启播放|播放地址").containsMatchIn(content)
     return url.takeIf { isVideoFile || hinted }
+}
+
+/** 混合型书源单章返回音频直链时取出该地址。 */
+fun detectAudioUrl(content: String): String? {
+    if (content.length > 3000) return null
+    val lines = content.lines().map { it.trim() }.filter { it.isNotEmpty() }
+    if (lines.isEmpty() || lines.size > 8) return null
+    val urls = lines.filter { isPlayableUrlLine(it) && !isInlinePlaylist(it) }
+    if (urls.size != 1) return null
+    val url = urls[0]
+    val path = stripUrlOptions(url).substringBefore('#').substringBefore('?').lowercase()
+    val isAudioFile = Regex("""\.(mp3|m4a|aac|ogg|oga|opus|wav|flac|amr|wma)$""").containsMatchIn(path)
+    val hinted = Regex("音频直链|听书直链|音频地址").containsMatchIn(content)
+    return url.takeIf { isAudioFile || hinted }
+}
+
+/** 混合型书源单章以漫画图片为主（非插图长文）时识别为漫画章节。 */
+fun detectImageChapter(content: String): Boolean {
+    if (!chapterImgTagRegex.containsMatchIn(content)) return false
+    val plain = content.replace(chapterImgTagRegex, "").replace(chapterHtmlTagRegex, "").replace(chapterBlankRegex, "")
+    return plain.length <= 40
+}
+
+/** 识别混合型书源里确实为普通文本正文的内容，避免把单行损坏地址误判成文本章。 */
+internal fun detectTextChapter(content: String): Boolean {
+    val trimmed = content.trim()
+    if (trimmed.isEmpty()) return false
+    return trimmed.length > 80 ||
+        trimmed.lineSequence().count { it.isNotBlank() } >= 2 ||
+        chapterCjkProseRegex.containsMatchIn(trimmed)
+}
+
+/** 按书类型与本章实际内容判定阅读器形态，不把单章形态写死到整本书。 */
+internal fun detectChapterMediaMode(bookType: Int, content: String): String {
+    if (bookType and BookType.video != 0) return "video"
+    if (bookType and BookType.audio != 0) return "audio"
+    if (detectVideoUrl(content) != null) return "video"
+    if (bookType and BookType.image != 0) return "image"
+    if (detectAudioUrl(content) != null) return "audio"
+    if (detectImageChapter(content)) return "image"
+    return "text"
 }
 
 data class GroupDto(val id: Long, val name: String, val order: Int)
@@ -293,6 +372,9 @@ class ShelfService(
         val stored = sourceService.findByUrl(user, dto.origin)
         dto.sourceId = stored?.id
         dto.hasReview = ReviewService.hasReview(stored?.source)
+        val hasCallback = stored?.source?.let { it.eventListener && !it.ruleContent?.callBackJs.isNullOrBlank() } == true
+        dto.hasEventListener = hasCallback
+        dto.hasCustomButton = hasCallback && stored.source.customButton
         return dto
     }
 
@@ -568,28 +650,27 @@ class ShelfService(
             }
             if (cached != null && cached[ChapterContents.chapterUrl] == chapter.url) {
                 val text = cached[ChapterContents.content]
+                val mode = detectChapterMediaMode(row[Books.type], text)
                 return ContentDto(
                     index, chapter.getDisplayTitle(),
                     replaceService.apply(user, book, chapter.title, text),
-                    chapter.isVolume, true, markIfVideo(bookId, row[Books.type], text),
+                    chapter.isVolume, true,
+                    video = mode == "video",
+                    audio = mode == "audio",
+                    image = mode == "image",
                 )
             }
         }
         val raw = fetchContent(user, bookId, book, chapter)
+        val mode = detectChapterMediaMode(row[Books.type], raw)
         return ContentDto(
             index, chapter.getDisplayTitle(), replaceService.apply(user, book, chapter.title, raw),
-            chapter.isVolume, false, markIfVideo(bookId, row[Books.type], raw),
-            BookContent.isIncomplete(raw),
+            chapter.isVolume, false,
+            video = mode == "video",
+            incomplete = BookContent.isIncomplete(raw),
+            audio = mode == "audio",
+            image = mode == "image",
         )
-    }
-
-    /** 正文是视频地址时把书标记为视频（之后从书架直接用视频播放页打开），返回是否为视频 */
-    private suspend fun markIfVideo(bookId: Long, type: Int, content: String): Boolean {
-        if (type and (BookType.audio or BookType.image) != 0) return false
-        if (type and BookType.video != 0) return true
-        if (detectVideoUrl(content) == null) return false
-        dbQuery { Books.update({ Books.id eq bookId }) { it[Books.type] = type or BookType.video } }
-        return true
     }
 
     /**
@@ -710,8 +791,22 @@ class ShelfService(
         }
     }
 
-    suspend fun rawContent(user: UserPrincipal, bookId: Long, index: Int, refresh: Boolean): String {
-        val book = bookRow(user, bookId).toEngineBook()
+    internal suspend fun chapterSubContent(user: UserPrincipal, bookId: Long, index: Int): Pair<String?, String?> {
+        bookRow(user, bookId)
+        val rawVar = dbQuery {
+            Chapters.select(Chapters.variable)
+                .where { (Chapters.bookId eq bookId) and (Chapters.index eq index) }
+                .firstOrNull()?.get(Chapters.variable)
+        } ?: return null to null
+        val map = GSON.fromJsonObject<Map<String, Any?>>(rawVar).getOrNull() ?: return null to null
+        val lyric = map["lyric"]?.toString()?.takeIf { it.isNotBlank() }?.take(2 * 1024 * 1024)
+        val danmaku = map["danmaku"]?.toString()?.takeIf { it.isNotBlank() }?.take(2 * 1024 * 1024)
+        return lyric to danmaku
+    }
+
+    internal suspend fun rawContentWithType(user: UserPrincipal, bookId: Long, index: Int, refresh: Boolean): Pair<Int, String> {
+        val row = bookRow(user, bookId)
+        val book = row.toEngineBook()
         val chapter = dbQuery {
             Chapters.selectAll().where { (Chapters.bookId eq bookId) and (Chapters.index eq index) }.firstOrNull()
         }?.toChapter(book.bookUrl) ?: throw NotFoundException("章节不存在")
@@ -721,10 +816,15 @@ class ShelfService(
                     .where { (ChapterContents.bookId eq bookId) and (ChapterContents.index eq index) }
                     .firstOrNull()
             }
-            if (cached != null && cached[ChapterContents.chapterUrl] == chapter.url) return cached[ChapterContents.content]
+            if (cached != null && cached[ChapterContents.chapterUrl] == chapter.url) {
+                return row[Books.type] to cached[ChapterContents.content]
+            }
         }
-        return fetchContent(user, bookId, book, chapter)
+        return row[Books.type] to fetchContent(user, bookId, book, chapter)
     }
+
+    suspend fun rawContent(user: UserPrincipal, bookId: Long, index: Int, refresh: Boolean): String =
+        rawContentWithType(user, bookId, index, refresh).second
 
     /**
      * 正文图片点击（段评气泡、本章说卡片等）的执行上下文。
@@ -745,6 +845,19 @@ class ShelfService(
         }?.toChapter(book.bookUrl) ?: throw NotFoundException("章节不存在")
         val source = sourceService.findByUrl(user, book.origin)?.source
             ?: throw NotFoundException("书源「${book.originName}」不存在")
+        return Triple(source, book, chapter)
+    }
+
+    /** 书源事件回调上下文（章节可为空，如详情页操作） */
+    suspend fun callbackContext(user: UserPrincipal, bookId: Long, index: Int?): Triple<BookSource, Book, BookChapter?> {
+        val book = bookRow(user, bookId).toEngineBook()
+        val source = sourceService.findByUrl(user, book.origin)?.source
+            ?: throw NotFoundException("书源「${book.originName}」不存在")
+        val chapter = index?.let { idx ->
+            dbQuery {
+                Chapters.selectAll().where { (Chapters.bookId eq bookId) and (Chapters.index eq idx) }.firstOrNull()
+            }?.toChapter(book.bookUrl)
+        }
         return Triple(source, book, chapter)
     }
 

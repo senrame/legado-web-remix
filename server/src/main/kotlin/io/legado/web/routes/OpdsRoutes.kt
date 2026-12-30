@@ -241,6 +241,7 @@ fun Route.opdsRoutes(apiKeyService: ApiKeyService, shelfService: ShelfService, l
             if (!file.isFile) throw NotFoundException("文件不存在")
             val ext = file.name.substringAfterLast('.').lowercase()
             call.response.header(HttpHeaders.ContentDisposition, attachment(book, ext))
+            if (ext == "pdf") call.response.header("X-Content-Type-Options", "nosniff")
             call.respond(LocalFileContent(file, ContentType.parse(BOOK_MIME[ext] ?: "application/octet-stream")))
         }
 
@@ -248,7 +249,7 @@ fun Route.opdsRoutes(apiKeyService: ApiKeyService, shelfService: ShelfService, l
             val u = call.opdsUser(apiKeyService) ?: return@get call.challenge()
             val id = call.longParam("id")
             val (bytes, type) = localBookService.cover(u.id, shelfService.localBookUrl(u, id))
-            call.response.header("X-Content-Type-Options", "nosniff")
+            call.localImageSecurityHeaders()
             call.respondBytes(bytes, ContentType.parse(type))
         }
     }

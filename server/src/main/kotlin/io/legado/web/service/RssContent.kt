@@ -23,6 +23,15 @@ data class RssArticle(
     val access: String? = null,
 )
 
+private val rssArticleKey = Regex("[0-9a-f]{64}")
+internal const val MAX_RSS_ARTICLE_HTML = 1_000_000
+
+internal fun RssArticle?.isValidSnapshot(): Boolean = this != null &&
+    isValidRssSnapshot(key, title, html)
+
+private fun isValidRssSnapshot(key: String?, title: String?, html: String?): Boolean =
+    key != null && rssArticleKey.matches(key) && !title.isNullOrBlank() && html != null && html.length <= MAX_RSS_ARTICLE_HTML
+
 internal val rssHtmlSafelist: Safelist = Safelist.relaxed()
     .addProtocols("a", "href", "legado")
     .addTags("details", "summary")

@@ -1,6 +1,6 @@
 package io.legado.web.routes
 
-import io.ktor.server.response.respondFile
+import io.ktor.server.http.content.LocalFileContent
 import io.ktor.utils.io.readRemaining
 import kotlinx.io.readByteArray
 import io.ktor.utils.io.readAvailable
@@ -8,6 +8,8 @@ import io.ktor.server.request.contentLength
 import io.ktor.server.request.receiveChannel
 import io.ktor.http.CacheControl
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
 import io.ktor.server.auth.authenticate
 import io.ktor.server.request.receive
 import io.ktor.server.request.receiveText
@@ -15,6 +17,7 @@ import io.ktor.server.response.cacheControl
 import io.ktor.server.response.respond
 import io.ktor.server.response.header
 import io.ktor.server.response.respondBytes
+import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
@@ -22,6 +25,8 @@ import io.ktor.server.routing.patch
 import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
+import io.legado.web.ErrorResponse
+import io.legado.app.utils.GSON
 import io.legado.web.auth.AUTH_JWT
 import io.legado.web.auth.BadRequestException
 import io.legado.web.auth.user
@@ -35,6 +40,7 @@ import io.legado.web.service.ReplaceRuleDto
 import io.legado.web.service.ReplaceRuleService
 import io.legado.web.service.SearchService
 import io.legado.web.service.ShelfService
+import io.legado.web.service.UpstreamImageException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -46,6 +52,7 @@ import org.jetbrains.exposed.v1.jdbc.upsert
 
 /** time：客户端记录进度的时间（毫秒）。离线阅读同步时传入，比服务器上的进度旧就忽略 */
 data class ImageClickRequest(val src: String = "")
+data class SourceCallbackRequest(val event: String = "", val index: Int? = null, val result: String? = null)
 /** time：客户端记录进度的时间（毫秒）。离线阅读同步时传入，比服务器上的进度旧就忽略 */
 data class ProgressRequest(val index: Int = 0, val pos: Int = 0, val title: String? = null, val time: Long? = null)
 data class GroupRequest(val name: String = "", val order: Int = 0)
@@ -163,7 +170,7 @@ fun Route.shelfRoutes(
                         val buf = ByteArray(64 * 1024)
                         var total = 0L
                         while (true) {
-                            val n = channel.readAvailable(buf, 0, buf.size)
+                            val n = channel.readAvailable(buf, 0, minOf(buf.size.toLong(), limit - total + 1).toInt())
                             if (n < 0) break
                             total += n
                             if (total > limit) throw BadRequestException("文件过大（最大 ${limit / 1024 / 1024}MB）")
@@ -190,8 +197,9 @@ fun Route.shelfRoutes(
                 val u = call.user
                 val bookUrl = shelfService.localBookUrl(u, call.longParam("id"))
                 val file = localBookService.pdfFile(u.id, bookUrl)
-                call.response.header(io.ktor.http.HttpHeaders.CacheControl, "private, max-age=86400")
-                call.respondFile(file)
+                call.response.header(HttpHeaders.CacheControl, "private, max-age=86400")
+                call.response.header("X-Content-Type-Options", "nosniff")
+                call.respond(LocalFileContent(file, ContentType.Application.Pdf))
             }
             /** PDF 封面：浏览器渲染第一页后上传（请求体为 JPEG / PNG） */
             post("/{id}/local/cover") {
@@ -239,6 +247,13 @@ fun Route.shelfRoutes(
                 val src = call.receive<ImageClickRequest>().src
                 val (source, book, chapter) = shelfService.imageClickContext(call.user, call.longParam("id"), call.intParam("index"), src)
                 call.respondLong { configService.clickImage(call.user, source, book, chapter, src) }
+            }
+            /** 书源事件回调（callBackJs：自定义按钮、阅读开始/结束、点击标签等），仅允许白名单事件并执行书源自身回调规则 */
+            post("/{id}/callback") {
+                val req = call.receive<SourceCallbackRequest>()
+                val bookId = call.longParam("id")
+                val (source, book, chapter) = shelfService.callbackContext(call.user, bookId, req.index)
+                call.respondLong { configService.runSourceCallback(call.user, source, book, chapter, req.event, req.result) }
             }
             put("/{id}/progress") {
                 val req = call.receive<ProgressRequest>()
@@ -338,16 +353,31 @@ fun Route.shelfRoutes(
          */
         get("/api/proxy/image") {
             val q = call.request.queryParameters
-            val url = q["url"] ?: throw BadRequestException("缺少 url")
-            val img = proxyService.image(
-                call.user, url, q["sourceId"]?.toLongOrNull(), q["origin"],
-                q["bookId"]?.toLongOrNull(), q["cover"] == "true"
-            )
-            call.response.cacheControl(CacheControl.MaxAge(maxAgeSeconds = 7 * 86400, visibility = CacheControl.Visibility.Private))
+            val img = try {
+                val url = q["url"] ?: throw BadRequestException("缺少 url")
+                proxyService.image(
+                    call.user, url, q["sourceId"]?.toLongOrNull(), q["origin"],
+                    q["bookId"]?.toLongOrNull(), q["cover"] == "true"
+                )
+            } catch (error: UpstreamImageException) {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                call.respondText(
+                    GSON.toJson(ErrorResponse(Messages.translate(call, error.message.orEmpty()))),
+                    ContentType.Application.Json,
+                    HttpStatusCode.fromValue(error.status),
+                )
+                return@get
+            } catch (error: Exception) {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                throw error
+            }
+            if (img.maxAgeSeconds > 0) {
+                call.response.cacheControl(CacheControl.MaxAge(maxAgeSeconds = img.maxAgeSeconds, visibility = CacheControl.Visibility.Private))
+            } else call.response.header(HttpHeaders.CacheControl, "no-store")
             // 书源图片可能是 SVG（段评气泡等），直接打开代理地址时禁止其中的脚本在本站运行
             call.response.header("Content-Security-Policy", "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'")
             call.response.header("X-Content-Type-Options", "nosniff")
-            call.respondBytes(img.bytes, img.contentType?.let { runCatching { ContentType.parse(it) }.getOrNull() })
+            call.respondBytes(img.bytes, ContentType.parse(img.contentType))
         }
     }
 }
@@ -355,7 +385,11 @@ fun Route.shelfRoutes(
 /** 本地书籍中的图片：只输出图片类型；SVG 等直接打开时禁止其中的脚本在本站运行 */
 private suspend fun respondLocalImage(call: io.ktor.server.application.ApplicationCall, bytes: ByteArray, type: String) {
     call.response.cacheControl(CacheControl.MaxAge(maxAgeSeconds = 7 * 86400, visibility = CacheControl.Visibility.Private))
-    call.response.header("Content-Security-Policy", "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'")
-    call.response.header("X-Content-Type-Options", "nosniff")
+    call.localImageSecurityHeaders()
     call.respondBytes(bytes, ContentType.parse(type))
+}
+
+internal fun io.ktor.server.application.ApplicationCall.localImageSecurityHeaders() {
+    response.header("Content-Security-Policy", "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'")
+    response.header("X-Content-Type-Options", "nosniff")
 }

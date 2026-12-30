@@ -40,8 +40,25 @@ class ChapterMediaTicketTest {
         val base = "http://127.0.0.1:${upstream.address.port}"
         upstream.createContext("/") { exchange ->
             exchange.use {
+                val redirect = when (it.requestURI.path) {
+                    "/alias.m3u8" -> "/track.mp4"
+                    "/hls-alias.m3u8", "/get-only.m3u8" -> "/master.m3u8"
+                    else -> null
+                }
+                if (it.requestMethod == "HEAD" && it.requestURI.path == "/get-only.m3u8") {
+                    it.sendResponseHeaders(405, -1)
+                    return@use
+                }
+                if (redirect != null) {
+                    it.responseHeaders.set("Location", redirect)
+                    it.sendResponseHeaders(302, -1)
+                    return@use
+                }
                 val playlist = when (it.requestURI.path) {
                     "/master.m3u8" -> "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000\nchild.m3u8\n"
+                    "/playlist" -> if (it.requestURI.query == "id=1" && it.requestHeaders.getFirst("X-Playback") == "enabled") {
+                        "#EXTM3U\n#EXTINF:1,\ntrack.mp4\n#EXT-X-ENDLIST\n"
+                    } else null
                     "/child.m3u8" -> "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXTINF:1,\ntrack.mp4\n#EXT-X-ENDLIST\n"
                     else -> null
                 }
@@ -49,8 +66,9 @@ class ChapterMediaTicketTest {
                 val body = (playlist ?: if (range) "234" else "0123456789").toByteArray()
                 it.responseHeaders.set("Content-Type", if (playlist != null) "application/vnd.apple.mpegurl" else "video/mp4")
                 if (range) it.responseHeaders.set("Content-Range", "bytes 2-4/10")
-                it.sendResponseHeaders(if (range) 206 else 200, body.size.toLong())
-                it.responseBody.write(body)
+                val head = it.requestMethod == "HEAD"
+                it.sendResponseHeaders(if (range) 206 else 200, if (head) -1 else body.size.toLong())
+                if (!head) it.responseBody.write(body)
             }
         }
         upstream.start()
@@ -82,7 +100,11 @@ class ChapterMediaTicketTest {
                         it[name] = "Media"
                         it[createdAt] = 0
                     }.value
-                    for ((index, target) in listOf("master.m3u8", "track.mp4").withIndex()) {
+                    val targets = listOf(
+                        "hls-alias.m3u8", "track.mp4", "alias.m3u8", "get-only.m3u8",
+                        """playlist?id=1,{"headers":{"X-Playback":"enabled"}}""",
+                    )
+                    for ((index, target) in targets.withIndex()) {
                         val url = "$base/chapter/$index"
                         Chapters.insert {
                             it[bookId] = id
@@ -127,6 +149,21 @@ class ChapterMediaTicketTest {
                 val segmentUrl = child.lineSequence().first { it.startsWith('/') }
                 val mp4 = info(1)
                 assertFalse(mp4["hls"].asBoolean)
+                val alias = info(2)
+                assertFalse(alias["hls"].asBoolean)
+                val aliasUrl = alias["src"].asString
+                val redirected = client.get(aliasUrl)
+                assertEquals(HttpStatusCode.OK, redirected.status)
+                assertEquals("video/mp4", redirected.headers[HttpHeaders.ContentType])
+                assertEquals("0123456789", redirected.bodyAsText())
+                assertRange(aliasUrl)
+                val getOnly = info(3)
+                assertTrue(getOnly["hls"].asBoolean)
+                assertTrue(playlist(getOnly["src"].asString).startsWith("#EXTM3U"))
+                val suffixless = info(4)
+                val rewritten = playlist(suffixless["src"].asString)
+                assertTrue(rewritten.lineSequence().any { it.startsWith('/') })
+                assertTrue(suffixless["hls"].asBoolean, "A suffixless playlist with an HLS MIME type needs HLS playback")
                 for (url in listOf(masterUrl, childUrl, keyUrl, segmentUrl, mp4["src"].asString)) {
                     assertEquals(null, "http://localhost$url".toHttpUrl().queryParameter("token"))
                 }

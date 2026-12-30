@@ -107,6 +107,9 @@ fun main(args: Array<String>) {
 fun Application.module() {
     val log = LoggerFactory.getLogger("legado.web")
     val appSettings = AppSettings.from(environment.config)
+    val loginClientIp = io.legado.web.auth.LoginClientIp(
+        environment.config.propertyOrNull("legado.auth.trustedProxies")?.getString().orEmpty(),
+    )
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     io.legado.web.webview.ChallengeSolver.scope = scope
 
@@ -185,6 +188,8 @@ fun Application.module() {
     // 书源脚本的内置浏览器 / 验证码：推送给用户页面并等待操作结果
     val browserBridge = BrowserBridge()
     SourceVerificationHelp.handler = browserBridge
+    val directVideoService = io.legado.web.service.DirectVideoService(browserBridge, audioService)
+    io.legado.app.help.source.SourceHelp.videoPlayerHandler = directVideoService
     // 网站账号：登录失效时推送提示
     val siteAccountService = io.legado.web.service.SiteAccountService(browserBridge, browserBridge::notifyLoginExpired)
     Engine.siteAccounts = siteAccountService
@@ -237,6 +242,11 @@ fun Application.module() {
             }
             allowHeader(HttpHeaders.Authorization)
             allowHeader(HttpHeaders.ContentType)
+            allowHeader("X-Client-Id")
+            allowHeader("X-Backup-Password")
+            allowHeader("X-API-Key")
+            exposeHeader(HttpHeaders.ContentDisposition)
+            exposeHeader("X-Media-Refreshed")
             allowMethod(HttpMethod.Put)
             allowMethod(HttpMethod.Patch)
             allowMethod(HttpMethod.Delete)
@@ -265,7 +275,12 @@ fun Application.module() {
                 is TooManyRequestsException -> HttpStatusCode.TooManyRequests to cause.message
                 is KtorBadRequest -> HttpStatusCode.BadRequest to (cause.cause?.message ?: cause.message)
                 is JsonSyntaxException -> HttpStatusCode.BadRequest to "JSON 格式错误"
-                is TimeoutCancellationException -> HttpStatusCode.GatewayTimeout to "书源响应超时"
+                is TimeoutCancellationException, is java.net.SocketTimeoutException -> HttpStatusCode.GatewayTimeout to "书源响应超时"
+                is java.io.InterruptedIOException -> if (cause.message?.contains("timeout", ignoreCase = true) == true) {
+                    HttpStatusCode.GatewayTimeout to "书源响应超时"
+                } else {
+                    HttpStatusCode.BadGateway to "网络错误: ${cause.message}"
+                }
                 is NoStackTraceException -> HttpStatusCode.BadGateway to cause.message
                 is java.io.IOException -> HttpStatusCode.BadGateway to "网络错误: ${cause.message}"
                 else -> {
@@ -300,7 +315,7 @@ fun Application.module() {
     configureSecurity(jwtService, userService)
 
     routing {
-        authRoutes(userService, jwtService, settingService, captchaService, updateService)
+        authRoutes(userService, jwtService, settingService, captchaService, updateService, loginClientIp)
         longCallRoutes()
         aiRoutes(aiModels, aiRepair)
         privateSubscriptionRoutes("/api/tts/subscriptions", ttsSubscriptions)
@@ -309,7 +324,7 @@ fun Application.module() {
         openApiRoutes(apiKeyService, shelfService, readingStatsService, progressEvents)
         opdsRoutes(apiKeyService, shelfService, localBookService)
         backupRoutes(backupService, webDavService)
-        mediaRoutes(audioService, ttsService, io.legado.web.service.FontService(appSettings.dataDir), userService)
+        mediaRoutes(audioService, ttsService, io.legado.web.service.FontService(appSettings.dataDir), userService, directVideoService)
         continuousTtsRoutes(continuousSpeech)
         pwaIconRoutes(PwaIconService(appSettings.dataDir))
         bookmarkRoutes(bookmarkService)
@@ -355,6 +370,13 @@ fun Application.module() {
     monitor.subscribe(io.ktor.server.application.ApplicationStopped) {
         scope.cancel()
         browserRouter.close()
+        if (Engine.webViewProvider === browserRouter) Engine.webViewProvider = null
+        if (io.legado.app.help.source.SourceHelp.videoPlayerHandler === directVideoService) {
+            io.legado.app.help.source.SourceHelp.videoPlayerHandler = null
+        }
+        if (SourceVerificationHelp.handler === browserBridge) {
+            SourceVerificationHelp.handler = null
+        }
     }
     log.info("阅读 Web 服务已启动，数据目录: {}", appSettings.dataDir)
 }

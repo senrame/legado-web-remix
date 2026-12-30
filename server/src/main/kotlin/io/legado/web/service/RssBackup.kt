@@ -48,7 +48,7 @@ internal class RssBackup(private val rss: RssService) {
         val sources = rss.prepareBackupSources(user, entries, canAdd)
         stage(STATES)
         val states = files[STATES]?.let { GSON.fromJsonArray<State>(it).getOrThrow() }.orEmpty().map {
-            require(it.sourceUrl.isNotBlank() && it.article.key.matches(Regex("[0-9a-f]{64}")))
+            require(it.sourceUrl.isNotBlank())
             it.copy(article = sanitize(it.article))
         }
         val webStars = states.filter { it.article.starred }.map { it.sourceUrl to it.article.link }.toSet()
@@ -88,7 +88,7 @@ internal class RssBackup(private val rss: RssService) {
     }
 
     private fun sanitize(article: RssArticle): RssArticle {
-        require(article.title.isNotBlank() && article.html.length <= 1_000_000)
+        require(article.isValidSnapshot())
         val link = rssHttpUrl("", article.link)
         return article.copy(link = link, html = cleanRssHtml(article.html, link.orEmpty()),
             image = rssHttpUrl(link.orEmpty(), article.image), access = null)

@@ -3,10 +3,6 @@ package io.legado.web.service
 import io.legado.web.security.ScriptUrls
 import io.legado.app.utils.NetworkUtils
 import io.legado.app.help.http.CookieStore
-import java.io.StringReader
-import com.google.gson.Strictness
-import com.google.gson.JsonParser
-import com.google.gson.stream.JsonReader
 import io.legado.app.model.analyzeRule.AnalyzeRule.Companion.setChapter
 import io.legado.app.model.analyzeRule.AnalyzeRule
 import io.legado.app.model.analyzeRule.AnalyzeUrl
@@ -21,6 +17,7 @@ import io.legado.app.data.entities.rule.RowUi
 import io.legado.app.help.engine.DebugSink
 import io.legado.app.help.engine.EngineContext
 import io.legado.app.help.source.clearExploreKindsCache
+import io.legado.app.help.source.clearSharedGlobalState
 import io.legado.app.help.source.exploreInfoMap
 import io.legado.app.help.source.exploreKinds
 import io.legado.app.model.Debug
@@ -77,6 +74,8 @@ data class ActionResult(
     val uiData: Map<String, String?> = emptyMap(),
     /** 脚本通过 copyText 要复制的文本 */
     val clipboard: String? = null,
+    /** 脚本通过 java.showPhoto 请求预览的图片地址 */
+    val photos: List<String> = emptyList(),
 )
 
 /** 登录界面 v2 的渲染结果 */
@@ -125,6 +124,7 @@ class SourceConfigService(private val sourceService: SourceService) {
         events = ctx.events.distinct(),
         uiData = ctx.uiData.toMap(),
         clipboard = ctx.clipboard,
+        photos = ctx.photos.distinct(),
     )
 
     private fun effectsOf(ctx: EngineContext) = ActionResult(true, null, null).withEffects(ctx)
@@ -220,6 +220,7 @@ class SourceConfigService(private val sourceService: SourceService) {
         val r = runEngine(user.id, 120_000, ctx = ctx) {
             if (info.isEmpty()) {
                 src.removeLoginInfo()
+                src.clearSharedGlobalState()
                 return@runEngine ActionResult(true, "已清除登录信息", null)
             }
             if (!src.putLoginInfo(GSON.toJson(info))) {
@@ -307,13 +308,10 @@ class SourceConfigService(private val sourceService: SourceService) {
         val matcher = AnalyzeUrl.paramPattern.matcher(src)
         if (!matcher.find()) return ActionResult(false, "该图片没有点击操作", null)
         val urlNoOption = src.substring(0, matcher.start())
-        val option = runCatching {
-            val reader = JsonReader(StringReader(src.substring(matcher.end()))).apply { strictness = Strictness.LENIENT }
-            JsonParser.parseReader(reader).asJsonObject
-        }.getOrNull() ?: return ActionResult(false, "图片参数格式错误", null)
-        fun opt(key: String) = option.get(key)?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() }
-        val click = opt("click")
-        val js = opt("js")
+        val option = ScriptUrls.decodeImageOptions(src.substring(matcher.end()))
+            ?: return ActionResult(false, "图片参数格式错误", null)
+        val click = ScriptUrls.imageScript(option, "click")
+        val js = ScriptUrls.imageScript(option, "js")
         if (click == null && js == null) return ActionResult(false, "该图片没有点击操作", null)
         val ctx = EngineContext(user.id)
         val r = runEngine(user.id, 120_000, ctx = ctx) {
@@ -339,6 +337,59 @@ class SourceConfigService(private val sourceService: SourceService) {
     }
 
     data class CookieInfo(val url: String, val domain: String, val cookie: String)
+
+    /**
+     * 书源事件回调（对应 Android SourceCallBack.callBackBtn / callBackBook）：
+     * 仅允许白名单内的事件名，且只执行书源自身配置的 ruleContent.callBackJs，不接受前端提交任意脚本。
+     */
+    suspend fun runSourceCallback(
+        user: UserPrincipal,
+        source: BookSource,
+        book: Book,
+        chapter: BookChapter?,
+        event: String,
+        resultParam: String? = null,
+    ): ActionResult {
+        if (event !in ALLOWED_CALLBACK_EVENTS) {
+            throw BadRequestException("不支持的回调事件")
+        }
+        val jsStr = source.ruleContent?.callBackJs?.takeIf { it.isNotBlank() }
+        if (!source.eventListener || jsStr == null) {
+            return ActionResult(true, null, null)
+        }
+        val safeParam = resultParam?.take(1024)
+        val ctx = EngineContext(user.id)
+        val r = runEngine(user.id, 60_000, ctx = ctx) {
+            try {
+                val res = runScriptWithContext {
+                    source.evalJS(jsStr) {
+                        put("event", event)
+                        put("java", SourceUiJs(source))
+                        put("result", safeParam)
+                        put("book", book)
+                        put("chapter", chapter)
+                    }
+                }
+                ActionResult(true, null, res.normalized())
+            } catch (e: Throwable) {
+                ActionResult(false, e.message ?: e.javaClass.simpleName, null)
+            }
+        }
+        return r.withEffects(ctx)
+    }
+
+    companion object {
+        private val ALLOWED_CALLBACK_EVENTS = setOf(
+            "clickAuthor", "longClickAuthor",
+            "clickBookName", "longClickBookName",
+            "clickCustomButton", "longClickCustomButton",
+            "clickShareBook", "clickClearCache",
+            "clickCopyBookUrl", "clickCopyTocUrl", "clickCopyPlayUrl",
+            "clickBookLabel", "longClickBookLabel",
+            "addBookShelf", "delBookShelf",
+            "saveRead", "startRead", "endRead",
+        )
+    }
 
     /**
      * 手动设置 Cookie：网页版无法读取用户浏览器里的 Cookie，需要“在网页中登录”的书源由用户粘贴 Cookie。
@@ -420,6 +471,7 @@ class SourceConfigService(private val sourceService: SourceService) {
         runEngine(user.id, ctx = loginContext(user)) {
             src.removeLoginInfo()
             src.removeLoginHeader()
+            src.clearSharedGlobalState()
         }
     }
 

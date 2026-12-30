@@ -13,6 +13,7 @@ import io.ktor.server.routing.route
 import io.legado.web.auth.AUTH_JWT
 import io.legado.web.auth.BadRequestException
 import io.legado.web.auth.JwtService
+import io.legado.web.auth.LoginClientIp
 import io.legado.web.auth.LoginGuard
 import io.legado.web.auth.requireAdmin
 import io.legado.web.auth.user
@@ -61,8 +62,9 @@ fun Route.authRoutes(
     settings: SettingService,
     captcha: CaptchaService,
     updates: io.legado.web.service.UpdateService,
+    loginClientIp: LoginClientIp,
 ) {
-    val loginGuard = LoginGuard(settings)
+    val loginGuard = LoginGuard(settings, loginClientIp)
     route("/api/auth") {
         get("/config") {
             call.respond(
@@ -197,6 +199,33 @@ fun Route.authRoutes(
                     throw io.legado.web.auth.BadRequestException("连接失败：${e.message ?: e.javaClass.simpleName}")
                 }
                 call.respond(mapOf("browser" to (info["Browser"] ?: ""), "userAgent" to (info["User-Agent"] ?: "")))
+            }
+            /** 测试代理连通性（仅校验格式、内网白名单和 TCP 握手延时，不暴露凭据且不转发任意目标） */
+            post("/proxy/test") {
+                call.requireAdmin()
+                val rawUrl = call.receive<Map<String, String>>()["url"]?.trim().orEmpty()
+                if (rawUrl.isEmpty()) throw io.legado.web.auth.BadRequestException("请填写代理地址")
+                val spec = io.legado.web.security.ProxyResolver.parse(rawUrl)
+                    ?: throw io.legado.web.auth.BadRequestException("代理地址格式不正确，支持 http/socks4/socks5://[账号:密码@]主机:端口")
+                val elapsedMs = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    try {
+                        io.legado.web.security.NetworkGuard.checkBrowserHost(spec.host)
+                    } catch (_: io.legado.web.security.NetworkGuard.BlockedException) {
+                        throw io.legado.web.auth.BadRequestException("代理地址 ${spec.host} 被内网防护拦截，请先将其加入「允许访问的内网地址」后再试")
+                    } catch (e: Exception) {
+                        throw io.legado.web.auth.BadRequestException("无法解析代理地址：${e.message ?: e.javaClass.simpleName}")
+                    }
+                    val start = System.currentTimeMillis()
+                    try {
+                        java.net.Socket().use { socket ->
+                            socket.connect(java.net.InetSocketAddress(spec.host, spec.port), 5_000)
+                        }
+                    } catch (e: Exception) {
+                        throw io.legado.web.auth.BadRequestException("代理连接失败：${e.message ?: e.javaClass.simpleName}")
+                    }
+                    System.currentTimeMillis() - start
+                }
+                call.respond(mapOf("type" to spec.type, "host" to spec.host, "port" to spec.port, "ms" to elapsedMs))
             }
         }
     }
