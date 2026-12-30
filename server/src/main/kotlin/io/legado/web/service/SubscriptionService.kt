@@ -35,9 +35,18 @@ data class SubscriptionDto(
     val lastUpdateAt: Long,
     val lastResult: String?,
     val owned: Boolean,
+    val groupMode: String = "keep",
+    val customGroup: String? = null,
 )
 
-data class SubscriptionRequest(val name: String = "", val url: String = "", val isPublic: Boolean = false, val autoUpdate: Boolean = true)
+data class SubscriptionRequest(
+    val name: String = "",
+    val url: String = "",
+    val isPublic: Boolean = false,
+    val autoUpdate: Boolean = true,
+    val groupMode: String = "keep",
+    val customGroup: String? = null,
+)
 
 enum class SubscriptionKind(val stored: String) {
     SOURCE("source"), TTS("tts"), REPLACE("replace"), DICT("dict"), TXT_TOC("txtToc"), RSS("rss"),
@@ -88,13 +97,24 @@ class SubscriptionService(private val sourceService: SourceService, private val 
                     lastUpdateAt = it[SourceSubscriptions.lastUpdateAt],
                     lastResult = it[SourceSubscriptions.lastResult],
                     owned = it[SourceSubscriptions.ownerId] == user.id,
+                    groupMode = it[SourceSubscriptions.groupMode],
+                    customGroup = it[SourceSubscriptions.customGroup],
                 )
             }
     }
 
-    suspend fun create(user: UserPrincipal, name: String, url: String, isPublic: Boolean, autoUpdate: Boolean): Long {
+    suspend fun create(
+        user: UserPrincipal,
+        name: String,
+        url: String,
+        isPublic: Boolean,
+        autoUpdate: Boolean,
+        groupMode: String = "keep",
+        customGroup: String? = null,
+    ): Long {
         if (!sourceService.canAddSource(user)) throw ForbiddenException("管理员未开放用户添加书源")
         if (url.length > 2048 || (!url.startsWith("https://") && !url.startsWith("http://"))) throw BadRequestException("订阅链接无效")
+        val (mode, group) = sourceService.normalizeGroupPolicy(groupMode, customGroup)
         val id = dbQuery {
             SourceSubscriptions.insertAndGetId {
                 it[ownerId] = user.id
@@ -103,6 +123,8 @@ class SubscriptionService(private val sourceService: SourceService, private val 
                 it[SourceSubscriptions.url] = url.take(2048)
                 it[SourceSubscriptions.isPublic] = this@SubscriptionService.kind == "source" && isPublic && user.isAdmin
                 it[SourceSubscriptions.autoUpdate] = autoUpdate
+                it[SourceSubscriptions.groupMode] = if (this@SubscriptionService.kind == "source") mode else "keep"
+                it[SourceSubscriptions.customGroup] = if (this@SubscriptionService.kind == "source" && mode == "replace") group else null
                 it[createdAt] = System.currentTimeMillis()
             }.value
         }
@@ -121,6 +143,7 @@ class SubscriptionService(private val sourceService: SourceService, private val 
     }
 
     suspend fun update(user: UserPrincipal, id: Long, input: SubscriptionRequest) {
+        val (mode, group) = sourceService.normalizeGroupPolicy(input.groupMode, input.customGroup)
         dbQuery {
             val row = SourceSubscriptions.selectAll().where { rowFilter(id) }.firstOrNull()
                 ?: throw NotFoundException()
@@ -133,6 +156,8 @@ class SubscriptionService(private val sourceService: SourceService, private val 
                 it[SourceSubscriptions.url] = url.take(2048)
                 it[isPublic] = this@SubscriptionService.kind == "source" && input.isPublic
                 it[autoUpdate] = input.autoUpdate
+                it[groupMode] = if (this@SubscriptionService.kind == "source") mode else "keep"
+                it[customGroup] = if (this@SubscriptionService.kind == "source" && mode == "replace") group else null
             }
         }
     }
@@ -159,6 +184,13 @@ class SubscriptionService(private val sourceService: SourceService, private val 
                 SubscriptionImport.Source -> {
                 val text = sourceService.fetchText(row[SourceSubscriptions.url])
                 val parsed = sourceService.parseAny(principal, text)
+                val fallbackGroup = row[SourceSubscriptions.name].trim().replace(Regex("[,;，；]+"), " ").trim().take(255)
+                sourceService.applyGroupPolicy(
+                    parsed,
+                    row[SourceSubscriptions.groupMode],
+                    row[SourceSubscriptions.customGroup],
+                    fallbackGroup = fallbackGroup,
+                )
                 val imported = sourceService.import(principal, parsed, row[SourceSubscriptions.isPublic])
                 replaceItems(id, principal.id, parsed.map { it.bookSourceUrl })
                 imported

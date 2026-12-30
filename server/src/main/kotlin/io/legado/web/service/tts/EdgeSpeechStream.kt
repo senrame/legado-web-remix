@@ -12,7 +12,9 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import java.io.EOFException
+import java.io.InterruptedIOException
 import java.net.SocketException
+import java.net.SocketTimeoutException
 
 internal class SpeechConnectionInterrupted(message: String) : NoStackTraceException(message)
 internal class EdgeSpeechEmpty : NoStackTraceException("Edge 朗读没有返回音频")
@@ -61,9 +63,13 @@ internal class EdgeSpeechStream(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                val error = failure(t, response)
-                close(if (opened && (t is EOFException || t is SocketException))
-                    SpeechConnectionInterrupted(error.message.orEmpty()) else error)
+                val error = when {
+                    t is SocketTimeoutException || (t is InterruptedIOException && t.message == "timeout") -> SpeechUpstreamTimeout()
+                    opened && (t is EOFException || t is SocketException) -> SpeechConnectionInterrupted(failure(t, response).message.orEmpty())
+                    else -> failure(t, response)
+                }
+                close(error)
+                response?.close()
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {

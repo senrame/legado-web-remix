@@ -178,7 +178,7 @@ class AiRepairService(private val sources: SourceService, private val models: Ai
         val candidate = BookSource(bookSourceUrl = url.toString(), bookSourceName = url.host, enabled = true)
         candidate.searchUrl = json["searchUrl"].asString
         val initial = AiRepairPayload.patch(RepairStage.search, candidate, json["ruleSearch"].toString())
-        if (Regex("(?i)@(?:web)?js:|<js>|\\{\\{(?!key\\}\\}|page\\}\\})|javascript:").containsMatchIn(initial.searchUrl.orEmpty()) || risks(user, AiRepairPayload.diff(candidate, initial)).isNotEmpty()) {
+        if (AiRepairPayload.searchUrlNeedsConfirmation(initial.searchUrl, request.keyword.trim()) || risks(user, AiRepairPayload.diff(candidate, initial)).isNotEmpty()) {
             awaitCreateConfirmation(user, request, initial, emptyMap(), emit)
             return@withTimeout
         }
@@ -202,9 +202,10 @@ class AiRepairService(private val sources: SourceService, private val models: Ai
         if (pendingCreates.size >= 128) throw BadRequestException("待确认候选过多")
         val token = UUID.randomUUID().toString()
         pendingCreates[token] = PendingCreate(user.id, request.copy(confirmationToken = null), source, rounds.toMap(), now + 600_000)
+        val diff = AiRepairPayload.diff(BookSource(), source, request.keyword.trim())
         emit(mapOf("type" to "awaiting-confirmation", "source" to GSON.toJson(source),
-            "diff" to AiRepairPayload.diff(BookSource(), source), "confirmationToken" to token,
-            "risks" to (risks(user, AiRepairPayload.diff(BookSource(), source)) + "候选书源包含需要确认的执行规则")))
+            "diff" to diff, "confirmationToken" to token,
+            "risks" to (risks(user, diff) + "候选书源包含需要确认的执行规则")))
         emit(mapOf("type" to "end"))
     }
 
@@ -248,7 +249,8 @@ class AiRepairService(private val sources: SourceService, private val models: Ai
             evidence = inspect(user, source, request.keyword, emit).evidence
         }
         emit(mapOf("type" to "evidence", "evidence" to evidence.copy(page = "")))
-        emit(mapOf("type" to "result", "source" to GSON.toJson(source), "diff" to AiRepairPayload.diff(BookSource(), source)))
+        emit(mapOf("type" to "result", "source" to GSON.toJson(source),
+            "diff" to AiRepairPayload.diff(BookSource(), source, request.keyword.trim())))
         emit(mapOf("type" to "end"))
     }
 

@@ -31,11 +31,13 @@ fun Route.ruleRoutes(dictService: DictRuleService, tocService: TxtTocRuleService
             val input = call.receive<ImportUrlRequest>()
             val type = call.parameters["type"]
             if (type !in setOf("replace", "dict", "txt-toc")) throw io.legado.web.auth.BadRequestException("规则类型无效")
-            val text = sources.fetchText(input.url.trim())
+            val user = call.user
+            if (type == "dict") dictService.requireEdit(user)
+            val text = sources.fetchText(input.url)
             val count = when (type) {
-                "replace" -> replace.import(call.user.id, text)
-                "dict" -> dictService.import(call.user, text)
-                else -> tocService.import(call.user, text)
+                "replace" -> replace.import(user.id, text)
+                "dict" -> dictService.import(user, text)
+                else -> tocService.import(user, text)
             }
             call.respond(CountResponse(count))
         }

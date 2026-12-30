@@ -42,7 +42,10 @@ import io.legado.web.auth.AUTH_JWT
 import io.legado.web.routes.continuousTtsRoutes
 
 class ContinuousSpeechTest {
-    private suspend fun fixture(run: suspend (ContinuousSpeech, UserPrincipal, ContinuousRequest, HttpServer) -> Unit) {
+    private suspend fun fixture(
+        timeoutMs: Long = 90_000,
+        run: suspend (ContinuousSpeech, UserPrincipal, ContinuousRequest, HttpServer, TtsService, HttpTTS) -> Unit,
+    ) {
         val dir = Files.createTempDirectory("continuous-speech-").toFile()
         val db = DbSettings("sqlite", "jdbc:sqlite:${dir.absolutePath}/t.db", "", "", 1)
         DatabaseFactory.init(db)
@@ -57,15 +60,19 @@ class ContinuousSpeechTest {
         }
         val settings = SettingService()
         val sources = SourceService(settings, UserService(settings))
-        val tts = TtsService(sources)
+        val tts = TtsService(sources, timeoutMs)
         val shelf = ShelfService(sources, ReplaceRuleService(), AppSettings(dir, db, "j", "e", "i", 1, emptyList(), true))
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.start()
         val user = UserPrincipal(uid, "speaker", "admin")
-        val engine = tts.save(user, null, HttpTTS(name = "stream", url = "http://127.0.0.1:${server.address.port}/speech"))
+        val script = HttpTTS(
+            name = "stream", url = "http://127.0.0.1:${server.address.port}/speech",
+            loginCheckJs = "if (!speakText || speakSpeed != 10) throw 'Missing speech bindings'; result;",
+        )
+        val engine = tts.save(user, null, script)
         val service = ContinuousSpeech(shelf, tts, scope)
-        try { run(service, user, ContinuousRequest(book, 0, listOf(SpeechPart(0, 0, "first")), engine.id), server) }
+        try { run(service, user, ContinuousRequest(book, 0, listOf(SpeechPart(0, 0, "first")), engine.id), server, tts, script) }
         finally { scope.cancel(); server.stop(0); dir.deleteRecursively() }
     }
 
@@ -73,7 +80,7 @@ class ContinuousSpeechTest {
 
     @Test
     fun firstFrameArrivesBeforeProviderCompletesAndCancellationStopsFurtherOutput() = runBlocking {
-        fixture { service, user, request, server ->
+        fixture { service, user, request, server, _, _ ->
             val release = CountDownLatch(1)
             server.createContext("/speech") { exchange ->
                 exchange.responseHeaders.set("Content-Type", "audio/mpeg")
@@ -104,7 +111,7 @@ class ContinuousSpeechTest {
 
     @Test
     fun truncatedUpstreamResponseReportsConnectionInterruption() = runBlocking {
-        fixture { service, user, request, server ->
+        fixture { service, user, request, server, _, _ ->
             server.createContext("/speech") { exchange ->
                 exchange.sendResponseHeaders(200, 288)
                 try {
@@ -120,8 +127,66 @@ class ContinuousSpeechTest {
     }
 
     @Test
+    fun pausedPlaybackOutlivesSynthesisDeadline() = runBlocking {
+        fixture(timeoutMs = 1_000) { service, user, request, server, _, _ ->
+            server.createContext("/speech") { exchange ->
+                exchange.sendResponseHeaders(200, 0)
+                exchange.responseBody.use { output ->
+                    repeat(8) { output.write(frame()); output.flush(); Thread.sleep(30) }
+                }
+            }
+            val id = service.create(user, request)
+            val paused = CompletableDeferred<Unit>()
+            var count = 0
+            val playback = launch(Dispatchers.IO) {
+                service.audio(user, id) {
+                    if (++count == 1) {
+                        service.pause(user, id, true)
+                        paused.complete(Unit)
+                    }
+                }
+            }
+            try {
+                withTimeout(3_000) { paused.await() }
+                delay(1_200)
+                assertFalse(service.status(user, id, 0).done)
+                service.pause(user, id, false)
+                withTimeout(5_000) { playback.join() }
+                assertEquals(24, count)
+                assertNull(service.status(user, id, 0).error)
+            } finally { playback.cancelAndJoin() }
+        }
+    }
+
+    @Test
+    fun stalledUpstreamReportsTimeoutAndDownstreamFailureKeepsItsOwnAttribution() = runBlocking {
+        fixture(timeoutMs = 1_000) { service, user, request, server, _, _ ->
+            val release = CountDownLatch(1)
+            server.createContext("/speech") { exchange ->
+                exchange.sendResponseHeaders(200, 0)
+                exchange.responseBody.use { output ->
+                    output.write(frame()); output.flush()
+                    release.await(5, TimeUnit.SECONDS)
+                }
+            }
+            try {
+                val id = service.create(user, request)
+                withTimeout(4_000) { service.audio(user, id) {} }
+                val timedOut = service.status(user, id, 0)
+                assertEquals("upstream_timeout", timedOut.errorCode, timedOut.error)
+                release.countDown()
+                val disconnected = service.create(user, request)
+                withTimeout(4_000) { service.audio(user, disconnected) { throw java.net.SocketException("player closed") } }
+                val status = service.status(user, disconnected, 0)
+                assertEquals("player closed", status.error)
+                assertNull(status.errorCode)
+            } finally { release.countDown() }
+        }
+    }
+
+    @Test
     fun probedAudioStillStreamsWithCompleteProgressEvents() = runBlocking {
-        fixture { service, user, request, server ->
+        fixture { service, user, request, server, _, _ ->
             server.createContext("/speech") { exchange ->
                 exchange.sendResponseHeaders(200, 144)
                 exchange.responseBody.use { it.write(frame()) }
@@ -170,7 +235,7 @@ class ContinuousSpeechTest {
 
     @Test
     fun singleAudioRequestIncludesNextChapterAndRejectsOtherUsers() = runBlocking {
-        fixture { service, user, request, server ->
+        fixture { service, user, request, server, _, _ ->
             server.createContext("/speech") { exchange ->
                 exchange.responseHeaders.set("Content-Type", "audio/mpeg")
                 exchange.sendResponseHeaders(200, 144)
@@ -187,6 +252,25 @@ class ContinuousSpeechTest {
             assertEquals(listOf("first", "Chapter 1", "Paragraph 1"), status.cues.map { it.part.text })
             assertEquals(432, output.size())
             assertEquals(0.072, status.seconds, 0.0000001)
+        }
+    }
+
+    @Test
+    fun sameHttpScriptWorksForPreviewSavedAndContinuousSynthesis() = runBlocking {
+        fixture { service, user, request, server, tts, script ->
+            server.createContext("/speech") { exchange ->
+                exchange.responseHeaders.set("Content-Type", "audio/mpeg")
+                exchange.sendResponseHeaders(200, 144)
+                exchange.responseBody.use { it.write(frame()) }
+            }
+            val text = request.parts.single().text
+            assertContentEquals(frame(), tts.test(user, script, text, request.speed).bytes)
+            assertContentEquals(frame(), tts.speak(user, checkNotNull(request.engineId), text, request.speed).bytes)
+            val id = service.create(user, request)
+            val output = java.io.ByteArrayOutputStream()
+            withTimeout(5_000) { service.audio(user, id) { output.write(it) } }
+            assertContentEquals(frame() + frame() + frame(), output.toByteArray())
+            assertNull(service.status(user, id, 0).error)
         }
     }
 }

@@ -5,6 +5,8 @@ import io.legado.web.security.NetworkGuard
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Credentials
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -14,7 +16,6 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import org.jsoup.parser.Parser
 import java.net.URI
-import java.net.URLDecoder
 import java.nio.file.Path
 import okio.buffer
 import okio.sink
@@ -56,21 +57,22 @@ class WebDavClient(
          * 服务端代替用户访问 WebDAV 地址：校验地址合法；非管理员先按内网规则拒绝一次给出友好提示，
          * 真正的拦截由 [guardedClient] 在连接时按真实 IP 完成（防 DNS 重绑定）
          */
-        fun checkUrl(url: String, allowPrivate: Boolean) {
+        internal fun checkUrl(url: String, allowPrivate: Boolean): HttpUrl {
             val uri = runCatching { URI(url) }.getOrNull()
-            if (uri == null || (uri.scheme != "http" && uri.scheme != "https") || uri.host.isNullOrBlank()) {
+            val parsed = url.toHttpUrlOrNull()
+            if (uri == null || (uri.scheme != "http" && uri.scheme != "https") || uri.host.isNullOrBlank() || parsed == null) {
                 throw BadRequestException("WebDAV 地址无效，应以 http:// 或 https:// 开头")
             }
-            if (allowPrivate) return
-            if (NetworkGuard.isBlockedHost(uri.host)) {
+            if (!allowPrivate && NetworkGuard.isBlockedHost(parsed.host)) {
                 throw BadRequestException("不允许使用内网或本机的 WebDAV 地址（请联系管理员）")
             }
+            return parsed
         }
     }
 
     private val http: OkHttpClient get() = if (allowPrivate) client else guardedClient
 
-    private fun request(url: String) = Request.Builder().url(url)
+    private fun request(url: HttpUrl) = Request.Builder().url(url)
         .header("Authorization", Credentials.basic(account, password, Charsets.UTF_8))
 
     private suspend fun <T> exec(req: Request, block: (Response) -> T): T = withContext(Dispatchers.IO) {
@@ -93,14 +95,14 @@ class WebDavClient(
     )
 
     /** 检查地址和账号是否可用 */
-    suspend fun check(url: String) {
+    internal suspend fun check(url: HttpUrl) {
         val req = request(url).method("PROPFIND", PROPFIND_BODY.toRequestBody("application/xml".toMediaType()))
             .header("Depth", "0").build()
         exec(req) { if (!it.isSuccessful && it.code != 404) it.fail("连接") }
     }
 
     /** 创建目录（已存在时忽略） */
-    suspend fun makeDir(url: String) {
+    internal suspend fun makeDir(url: HttpUrl) {
         val req = request(url).method("MKCOL", null).build()
         exec(req) {
             // 201 创建成功；405 已存在；部分服务器已存在时返回 409 以外的错误
@@ -108,7 +110,7 @@ class WebDavClient(
         }
     }
 
-    suspend fun list(url: String): List<WebDavFile> {
+    internal suspend fun list(url: HttpUrl): List<WebDavFile> {
         val req = request(url).method("PROPFIND", PROPFIND_BODY.toRequestBody("application/xml".toMediaType()))
             .header("Depth", "1").build()
         val xml = exec(req) {
@@ -116,15 +118,15 @@ class WebDavClient(
             if (!it.isSuccessful) it.fail("列出文件")
             it.body.string()
         } ?: return emptyList()
-        val selfPath = URI(url).path.trimEnd('/')
+        val selfPath = url.pathSegments.dropLastWhile { it.isEmpty() }
         val doc = Jsoup.parse(xml, "", Parser.xmlParser())
         return doc.getAllElements().filter { it.localName() == "response" }.mapNotNull { r ->
             val href = r.child("href")?.text() ?: return@mapNotNull null
-            val path = URLDecoder.decode(runCatching { URI(href).rawPath ?: href }.getOrDefault(href), "UTF-8").trimEnd('/')
+            val path = url.resolve(href)?.pathSegments?.dropLastWhile { it.isEmpty() } ?: return@mapNotNull null
             if (path == selfPath || path.isEmpty()) return@mapNotNull null
             val isDir = r.getAllElements().any { it.localName() == "collection" }
             WebDavFile(
-                name = path.substringAfterLast('/'),
+                name = path.last(),
                 size = r.child("getcontentlength")?.text()?.toLongOrNull() ?: 0,
                 lastModified = r.child("getlastmodified")?.text()?.let { parseDate(it) } ?: 0,
                 isDir = isDir,
@@ -132,12 +134,12 @@ class WebDavClient(
         }
     }
 
-    suspend fun upload(url: String, bytes: ByteArray, contentType: String = "application/zip") {
+    internal suspend fun upload(url: HttpUrl, bytes: ByteArray, contentType: String = "application/zip") {
         val req = request(url).put(bytes.toRequestBody(contentType.toMediaType())).build()
         exec(req) { if (!it.isSuccessful) it.fail("上传") }
     }
 
-    internal suspend fun download(url: String, destination: Path, maxSize: Long) {
+    internal suspend fun download(url: HttpUrl, destination: Path, maxSize: Long) {
         exec(request(url).get().build()) { res ->
             if (!res.isSuccessful) res.fail("下载")
             if (res.body.contentLength() > maxSize) throw BadRequestException("文件过大")
@@ -155,7 +157,7 @@ class WebDavClient(
         }
     }
 
-    suspend fun downloadOrNull(url: String, maxSize: Long): ByteArray? {
+    internal suspend fun downloadOrNull(url: HttpUrl, maxSize: Long): ByteArray? {
         val req = request(url).get().build()
         return exec(req) { res ->
             if (res.code == 404) return@exec null

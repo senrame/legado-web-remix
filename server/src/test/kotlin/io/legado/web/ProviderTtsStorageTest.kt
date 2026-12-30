@@ -24,6 +24,29 @@ import kotlin.test.assertTrue
 
 class ProviderTtsStorageTest {
     @Test
+    fun doubaoAndTencentDefaultsSurviveSaveAndLoad() = runBlocking {
+        val dir = Files.createTempDirectory("tts-defaults-").toFile().apply { deleteOnExit() }
+        DatabaseFactory.init(DbSettings("sqlite", "jdbc:sqlite:${dir.absolutePath}/test.db", "", "", 1))
+        val settings = SettingService()
+        val service = TtsService(SourceService(settings, UserService(settings)))
+        val user = UserPrincipal(1, "owner", "admin")
+        val doubao = TtsService.ProviderEngineInput(name = "Doubao", provider = "doubao", voice = " ", apiKey = " test-key ")
+        val tencent = TtsService.ProviderEngineInput(
+            name = "Tencent", provider = "tencent", voice = " ", apiKey = " test-key ", secretId = " test-id ", region = " ",
+        )
+        service.saveProvider(user, null, doubao)
+        service.saveProvider(user, null, tencent)
+
+        val loaded = service.list(user).associate { it.name to service.getProvider(user, it.id) }
+        assertEquals(doubao.copy(voice = "zh_female_cancan_uranus_bigtts", apiKey = "", hasApiKey = true), loaded["Doubao"])
+        assertEquals(
+            tencent.copy(voice = "501002", apiKey = "", secretId = "test-id", region = "ap-guangzhou", hasApiKey = true),
+            loaded["Tencent"],
+        )
+        assertEquals(listOf("test-key", "test-key"), service.backup(user).map { it.provider!!.apiKey })
+    }
+
+    @Test
     fun legacyVoicesRemainListableAndEditableWithoutReplacingSavedKeys() = runBlocking {
         val dir = Files.createTempDirectory("tts-legacy-").toFile().apply { deleteOnExit() }
         DatabaseFactory.init(DbSettings("sqlite", "jdbc:sqlite:${dir.absolutePath}/test.db", "", "", 1))

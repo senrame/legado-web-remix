@@ -10,8 +10,11 @@ import com.google.gson.stream.JsonToken
 import java.io.StringReader
 import com.google.gson.JsonObject
 import io.legado.app.data.entities.BookSource
+import io.legado.app.model.analyzeRule.AnalyzeUrl
+import io.legado.app.model.analyzeRule.RuleAnalyzer
 import io.legado.app.utils.GSON
 import io.legado.web.auth.BadRequestException
+import io.legado.web.security.ScriptUrls
 import org.jsoup.Jsoup
 
 enum class RepairStage(val rule: String, val fields: Set<String>) {
@@ -37,6 +40,7 @@ object AiRepairPayload {
     const val PROMPT_LIMIT = 60000
     private val credentials = Regex("(?i)(authorization|proxy-authorization|cookie|set-cookie|api[-_]?key|access[-_]?token|password|secret|loginUrl)")
     private val executableRule = Regex("(?i)@(?:web)?js:|<js>|\\{\\{|javascript:|^\\s*<|[,，]\\s*\\{")
+    private val executableSearchTemplate = Regex("(?i:@(?:web)?js:|<js>|javascript:)|\\{\\{(?!key\\}\\}|page\\}\\})")
     private val headerValue = Regex("(?i)([\\\"']?(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[-_]?key|access[-_]?token|password|secret)[\\\"']?\\s*[:=]\\s*)([\\\"'][^\\\"']*[\\\"']|[^,;\\r\\n}]+)")
 
     fun redact(text: String): String = Regex("(?i)\\bBearer\\s+[^\\s\"',;}]+|\\bsk-[A-Za-z0-9_-]+").replace(
@@ -227,10 +231,25 @@ object AiRepairPayload {
         return checks
     }
 
-    fun diff(old: BookSource, new: BookSource): List<RepairDiff> {
+    private fun renderSearchTemplate(url: String, keyword: String): String =
+        RuleAnalyzer(url).innerRule("{{", "}}") { if (it == "key") keyword else "1" }
+
+    internal fun searchUrlNeedsConfirmation(url: String?, keyword: String = "sample"): Boolean {
+        if (url == null) return false
+        if (executableSearchTemplate.containsMatchIn(url)) return true
+        return listOf("sample", keyword).distinct().any { key ->
+            val rendered = renderSearchTemplate(url, key)
+            ScriptUrls.hasOptionScript(rendered) || ScriptUrls.hasOptionScript(AnalyzeUrl.replacePageOptions(rendered, 1))
+        }
+    }
+
+    fun diff(old: BookSource, new: BookSource, searchKeyword: String = "sample"): List<RepairDiff> {
         val before = GSON.toJsonTree(old).asJsonObject
         val after = GSON.toJsonTree(new).asJsonObject
-        return RepairStage.entries.flatMap { stage ->
+        val searchUrl = if (old.searchUrl == new.searchUrl) emptyList() else listOf(
+            RepairDiff("searchUrl", old.searchUrl, new.searchUrl, searchUrlNeedsConfirmation(new.searchUrl, searchKeyword))
+        )
+        return searchUrl + RepairStage.entries.flatMap { stage ->
             stage.fields.mapNotNull { field ->
                 val a = before.getAsJsonObject(stage.rule)?.get(field)?.takeUnless { it.isJsonNull }?.asString
                 val b = after.getAsJsonObject(stage.rule)?.get(field)?.takeUnless { it.isJsonNull }?.asString

@@ -68,7 +68,7 @@ class DictRuleService(private val sourceService: SourceService) {
     private fun insertRow(userId: Long, r: DictRule) {
         DictRules.insert {
             it[DictRules.userId] = userId
-            it[name] = r.name.take(255)
+            it[name] = r.name.truncateStorageKey(255)
             it[urlRule] = r.urlRule
             it[showRule] = r.showRule
             it[enabled] = r.enabled
@@ -77,7 +77,8 @@ class DictRuleService(private val sourceService: SourceService) {
     }
 
     private fun upsert(userId: Long, r: DictRule) {
-        val n = DictRules.update({ (DictRules.userId eq userId) and (DictRules.name eq r.name) }) {
+        val key = r.name.truncateStorageKey(255)
+        val n = DictRules.update({ (DictRules.userId eq userId) and (DictRules.name eq key) }) {
             it[urlRule] = r.urlRule
             it[showRule] = r.showRule
             it[enabled] = r.enabled
@@ -95,7 +96,7 @@ class DictRuleService(private val sourceService: SourceService) {
 
     fun canEdit(user: UserPrincipal) = sourceService.canAddSource(user)
 
-    private fun requireEdit(user: UserPrincipal) {
+    internal fun requireEdit(user: UserPrincipal) {
         if (!canEdit(user)) throw ForbiddenException("字典规则会在服务器上请求网址、执行 JS，需要“添加书源”的权限")
     }
 
@@ -104,14 +105,14 @@ class DictRuleService(private val sourceService: SourceService) {
      * 没有编辑权限时只能修改启用状态和排序。
      */
     suspend fun save(user: UserPrincipal, rule: DictRule, oldName: String?): DictRule {
-        val name = rule.name.trim()
+        val name = rule.name.trim().truncateStorageKey(255)
         if (name.isEmpty()) throw BadRequestException("名称不能为空")
         if (rule.urlRule.isBlank()) throw BadRequestException("网址规则不能为空")
         val r = rule.copy(name = name)
         val editable = canEdit(user)
         dbQuery {
             seedIfEmpty(user.id)
-            val key = oldName?.takeIf { it.isNotEmpty() } ?: name
+            val key = oldName?.takeIf { it.isNotEmpty() }?.truncateStorageKey(255) ?: name
             val old = DictRules.selectAll().where { (DictRules.userId eq user.id) and (DictRules.name eq key) }
                 .firstOrNull()?.toRule()
             val onlyToggle = old != null && old.name == r.name && old.urlRule == r.urlRule && old.showRule == r.showRule

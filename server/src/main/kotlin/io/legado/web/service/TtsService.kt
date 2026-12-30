@@ -19,6 +19,7 @@ import io.legado.app.help.engine.Engine
 import io.legado.web.service.tts.EdgeTts
 import io.legado.web.service.tts.ProviderTts
 import io.legado.web.service.tts.ProviderVoiceDiscovery
+import io.legado.web.service.tts.SpeechUpstreamTimeout
 import io.legado.web.service.tts.StoredTtsEngine
 import okhttp3.Response
 import org.jetbrains.exposed.v1.core.SortOrder
@@ -39,6 +40,10 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.buffer
 
@@ -48,7 +53,8 @@ import kotlinx.coroutines.flow.buffer
  * 规则中可以执行 JavaScript、访问任意网址，与书源相同，所以只有能添加书源的用户可以导入；
  * 管理员导入的引擎所有用户都可以使用。
  */
-class TtsService(private val sourceService: SourceService) {
+class TtsService internal constructor(private val sourceService: SourceService, private val synthesisTimeoutMs: Long) {
+    constructor(sourceService: SourceService) : this(sourceService, 90_000)
     data class BackupEngine(val name: String, val http: String? = null, val provider: ProviderEngineInput? = null)
 
     suspend fun backup(user: UserPrincipal): List<BackupEngine> {
@@ -107,6 +113,11 @@ class TtsService(private val sourceService: SourceService) {
                     root.addProperty("id", id)
                     root.toString()
                 }
+            }
+            if (old != null) {
+                val oldLib = (storedEngine(old[TtsEngines.json]) as? StoredTtsEngine.Http)?.engine?.jsLib
+                val newLib = (storedEngine(engine.json) as? StoredTtsEngine.Http)?.engine?.jsLib
+                if (oldLib != newLib) clearJsLibAfterCommit(HttpTTS::class.java, old[TtsEngines.id].value)
             }
             parsed.remove(id)
         }
@@ -364,9 +375,13 @@ class TtsService(private val sourceService: SourceService) {
         return t
     }
 
+    internal fun requireImportPermission(user: UserPrincipal) {
+        if (!sourceService.canAddSource(user)) throw ForbiddenException("没有导入朗读引擎的权限（与添加书源的权限相同）")
+    }
+
     /** 导入 App 导出的 httpTTS（数组或单个对象）；同名的覆盖 */
     suspend fun import(user: UserPrincipal, text: String): ImportResult {
-        if (!sourceService.canAddSource(user)) throw ForbiddenException("没有导入朗读引擎的权限（与添加书源的权限相同）")
+        requireImportPermission(user)
         val t = text.trim()
         val list = when {
             t.startsWith("[") -> GSON.fromJsonArray<HttpTTS>(t).getOrNull()
@@ -379,13 +394,17 @@ class TtsService(private val sourceService: SourceService) {
         var updated = 0
         dbQuery {
             val existing = TtsEngines.selectAll().where { TtsEngines.userId eq user.id }
-                .associate { it[TtsEngines.name] to it[TtsEngines.id].value }
+                .associateBy { it[TtsEngines.name] }
             var order = existing.size
             valid.forEach { tts ->
                 val name = tts.name.take(255)
-                val oldId = existing[name]
-                if (oldId != null) {
+                val old = existing[name]
+                if (old != null) {
+                    val oldId = old[TtsEngines.id].value
                     TtsEngines.update({ TtsEngines.id eq oldId }) { it[json] = GSON.toJson(tts.copy(id = oldId)) }
+                    if ((storedEngine(old[TtsEngines.json]) as? StoredTtsEngine.Http)?.engine?.jsLib != tts.jsLib) {
+                        clearJsLibAfterCommit(HttpTTS::class.java, oldId)
+                    }
                     updated++
                 } else {
                     val id = TtsEngines.insertAndGetId {
@@ -406,6 +425,7 @@ class TtsService(private val sourceService: SourceService) {
     suspend fun delete(user: UserPrincipal, id: Long) {
         val n = dbQuery { TtsEngines.deleteWhere { (TtsEngines.id eq id) and (TtsEngines.userId eq user.id) } }
         if (n == 0) throw NotFoundException("朗读引擎不存在")
+        com.script.ScriptBindings.removeSharedGlobalStatesBySource(HttpTTS::class.java, id)
         parsed.remove(id)
     }
 
@@ -432,11 +452,14 @@ class TtsService(private val sourceService: SourceService) {
                 .any { it[TtsEngines.id].value != id }
             if (sameName) throw BadRequestException("已有同名的朗读引擎")
             if (id != null) {
+                val previous = TtsEngines.selectAll().where { (TtsEngines.id eq id) and (TtsEngines.userId eq user.id) }
+                    .firstOrNull()?.let { (storedEngine(it[TtsEngines.json]) as? StoredTtsEngine.Http)?.engine?.jsLib }
                 val n = TtsEngines.update({ (TtsEngines.id eq id) and (TtsEngines.userId eq user.id) }) {
                     it[TtsEngines.name] = name
                     it[json] = GSON.toJson(tts.copy(id = id, name = name, lastUpdateTime = System.currentTimeMillis()))
                 }
                 if (n == 0) throw NotFoundException("朗读引擎不存在")
+                if (previous != tts.jsLib) clearJsLibAfterCommit(HttpTTS::class.java, id)
                 id
             } else {
                 val order = TtsEngines.selectAll().where { TtsEngines.userId eq user.id }.count().toInt()
@@ -479,15 +502,33 @@ class TtsService(private val sourceService: SourceService) {
 
     suspend fun requireUsable(user: UserPrincipal, id: Long?) { if (id != null) usableJson(user, id) }
 
+    // Each part is capped at MAX_AUDIO. Paused or paced playback can drain it at its own rate.
     fun stream(user: UserPrincipal, id: Long?, text: String, voice: String, speed: Int): kotlinx.coroutines.flow.Flow<ByteArray> = kotlinx.coroutines.flow.channelFlow {
         val checked = checkText(text)
-        if (id == null) {
-            kotlinx.coroutines.withTimeout(90_000) { EdgeTts.synthesizeStream(checked, voice.ifBlank { EdgeTts.DEFAULT_VOICE }, speed).collect { send(it) } }
-        } else when (val engine = storedEngine(usableJson(user, id))) {
-            is StoredTtsEngine.Http -> synthesize(user, engine.engine.copy(id = id), checked, speed) { send(it) }
-            is StoredTtsEngine.Provider -> ProviderTts.stream(engine.config.copy(apiKey = decrypt(engine.config.apiKey)), checked, speed).collect { send(it) }
+        var total = 0L
+        suspend fun forward(bytes: ByteArray) {
+            total += bytes.size
+            if (total > MAX_AUDIO) throw NoStackTraceException("朗读引擎返回的音频过大")
+            send(bytes)
         }
-    }.buffer(2)
+        try {
+            if (id == null) {
+                kotlinx.coroutines.withTimeout(synthesisTimeoutMs) {
+                    EdgeTts.synthesizeStream(checked, voice.ifBlank { EdgeTts.DEFAULT_VOICE }, speed).collect { forward(it) }
+                }
+            } else when (val engine = storedEngine(usableJson(user, id))) {
+                is StoredTtsEngine.Http -> synthesize(user, engine.engine.copy(id = id), checked, speed, ::forward)
+                is StoredTtsEngine.Provider -> ProviderTts.stream(engine.config.copy(apiKey = decrypt(engine.config.apiKey)), checked, speed).collect { forward(it) }
+            }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            // Close with the synthesis error so already queued audio can still be delivered.
+            channel.close(SpeechUpstreamTimeout())
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            channel.close(e)
+        }
+    }.buffer(Channel.UNLIMITED)
 
     /** 用还没保存的引擎试听（编辑页）：规则在服务器上执行，需要添加书源的权限 */
     suspend fun test(user: UserPrincipal, tts: HttpTTS, text: String, speed: Int): SpeechAudio {
@@ -501,7 +542,7 @@ class TtsService(private val sourceService: SourceService) {
         val speakText = checkText(text)
         // 朗读时不应弹出书源网页
         val ctx = EngineContext(user.id).apply { suppressUi = true }
-        return runEngine(user.id, 90_000, ctx = ctx) {
+        return runEngine(user.id, synthesisTimeoutMs, ctx = ctx) {
             val analyzeUrl = AnalyzeUrl(
                 tts.url,
                 speakText = speakText,
@@ -511,46 +552,53 @@ class TtsService(private val sourceService: SourceService) {
                 coroutineContext = coroutineContext,
             )
             var upstream: okhttp3.Call? = null
-            var response = analyzeUrl.getResponseAwait { upstream = it }
-            tts.loginCheckJs?.takeIf { it.isNotBlank() }?.let { js ->
-                response = analyzeUrl.evalJS(js, response) as? Response ?: response
-            }
-            response.use { res ->
-                val type = res.header("Content-Type")?.substringBefore(";")?.trim().orEmpty()
-                fun fail(prefix: String): Nothing =
-                    throw NoStackTraceException(prefix + res.body.string().take(300))
-                if (!res.isSuccessful) fail("朗读引擎返回错误（${res.code}）：")
-                if (type == "application/json" || type.startsWith("text/")) fail("朗读引擎返回错误：")
-                val ct = tts.contentType
-                if (!ct.isNullOrBlank() && type.isNotEmpty() && !type.matches(ct.toRegex())) fail("朗读引擎返回错误：")
-                val len = res.body.contentLength()
-                if (len > MAX_AUDIO) throw NoStackTraceException("朗读引擎返回的音频过大")
-                if (emit != null) {
-                    kotlinx.coroutines.coroutineScope {
-                        val closer = launch(kotlinx.coroutines.Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-                            try { kotlinx.coroutines.awaitCancellation() } finally { upstream?.cancel(); res.close() }
-                        }
-                        try {
-                            val input = res.body.byteStream()
-                            val buffer = ByteArray(8192)
-                            var total = 0L
-                            while (true) {
-                                val n = input.read(buffer)
-                                if (n < 0) break
-                                total += n
-                                if (total > MAX_AUDIO) throw NoStackTraceException("朗读引擎返回的音频过大")
-                                emit(buffer.copyOf(n))
-                            }
-                            if (total == 0L) throw NoStackTraceException("朗读引擎没有返回音频")
-                        } finally { closer.cancel() }
-                    }
-                    return@use SpeechAudio(ByteArray(0), type)
+            val original = analyzeUrl.getResponseAwait { upstream = it }
+            kotlinx.coroutines.coroutineScope {
+                val closer = launch(kotlinx.coroutines.Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                    try { kotlinx.coroutines.awaitCancellation() } finally { upstream?.cancel() }
                 }
-                val bytes = res.body.byteStream().use { it.readNBytes((MAX_AUDIO + 1).toInt()) }
-                if (bytes.size > MAX_AUDIO) throw NoStackTraceException("朗读引擎返回的音频过大")
-                if (bytes.isEmpty()) throw NoStackTraceException("朗读引擎没有返回音频")
-                SpeechAudio(bytes, type.takeIf { it.startsWith("audio/") || it.startsWith("video/") } ?: "audio/mpeg")
+                try {
+                    original.use {
+                        val response = tts.loginCheckJs?.takeIf { it.isNotBlank() }
+                            ?.let { js -> analyzeUrl.evalJS(js, original) as? Response } ?: original
+                        if (response.body === original.body) readAudio(response, tts, emit)
+                        else response.use { readAudio(it, tts, emit) }
+                    }
+                } catch (e: Exception) {
+                    // A cancelled call can unblock a body read with IOException.
+                    currentCoroutineContext().ensureActive()
+                    throw e
+                } finally { closer.cancel() }
             }
         }
+    }
+
+    private suspend fun readAudio(res: Response, tts: HttpTTS, emit: (suspend (ByteArray) -> Unit)?): SpeechAudio {
+        val type = res.header("Content-Type")?.substringBefore(";")?.trim().orEmpty()
+        fun fail(prefix: String): Nothing = throw NoStackTraceException(prefix + res.body.string().take(300))
+        if (!res.isSuccessful) fail("朗读引擎返回错误（${res.code}）：")
+        if (type == "application/json" || type.startsWith("text/")) fail("朗读引擎返回错误：")
+        val ct = tts.contentType
+        if (!ct.isNullOrBlank() && type.isNotEmpty() && !type.matches(ct.toRegex())) fail("朗读引擎返回错误：")
+        if (res.body.contentLength() > MAX_AUDIO) throw NoStackTraceException("朗读引擎返回的音频过大")
+        val input = res.body.byteStream()
+        if (emit != null) {
+            val buffer = ByteArray(8192)
+            var total = 0L
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val count = input.read(buffer)
+                if (count < 0) break
+                total += count
+                if (total > MAX_AUDIO) throw NoStackTraceException("朗读引擎返回的音频过大")
+                emit(buffer.copyOf(count))
+            }
+            if (total == 0L) throw NoStackTraceException("朗读引擎没有返回音频")
+            return SpeechAudio(ByteArray(0), type)
+        }
+        val bytes = input.readNBytes((MAX_AUDIO + 1).toInt())
+        if (bytes.size > MAX_AUDIO) throw NoStackTraceException("朗读引擎返回的音频过大")
+        if (bytes.isEmpty()) throw NoStackTraceException("朗读引擎没有返回音频")
+        return SpeechAudio(bytes, type.takeIf { it.startsWith("audio/") || it.startsWith("video/") } ?: "audio/mpeg")
     }
 }

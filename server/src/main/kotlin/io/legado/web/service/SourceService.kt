@@ -4,12 +4,13 @@ import org.jetbrains.exposed.v1.jdbc.select
 import com.google.gson.JsonParser
 import io.legado.app.constant.AppPattern
 import io.legado.app.data.entities.BookSource
-import io.legado.app.help.http.newCallStrResponse
+import io.legado.app.help.http.newCallResponse
 import io.legado.app.help.http.okHttpClient
+import io.legado.app.utils.EncodingDetect
 import io.legado.app.utils.GSON
+import io.legado.app.utils.Utf8BomUtils
 import io.legado.app.utils.fromJsonArray
 import io.legado.app.utils.fromJsonObject
-import io.legado.app.utils.isAbsUrl
 import io.legado.app.utils.isJsonArray
 import io.legado.app.utils.isJsonObject
 import io.legado.app.model.jsSource.JsSourceConfig
@@ -27,6 +28,12 @@ import io.legado.web.db.Users
 import io.legado.web.security.ScriptUrls
 import io.legado.web.db.UserSourcePrefs
 import io.legado.web.db.dbQuery
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.jetbrains.exposed.v1.core.JoinType
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
@@ -42,6 +49,8 @@ import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.update
 import org.jetbrains.exposed.v1.jdbc.upsert
 import java.util.concurrent.ConcurrentHashMap
+
+private const val MAX_URL_IMPORT_BYTES = 16 * 1024 * 1024
 
 data class SourceSummary(
     val id: Long,
@@ -84,6 +93,15 @@ data class ImportPreviewItem(
 
 data class ImportResult(val added: Int, val updated: Int, val failed: Int, val errors: List<String>)
 
+internal fun String.truncateStorageKey(length: Int): String {
+    if (this.length <= length) return this
+    // A partial surrogate pair cannot be written by the PostgreSQL JDBC driver.
+    val end = if (this[length - 1].isHighSurrogate() && this[length].isLowSurrogate()) length - 1 else length
+    return substring(0, end)
+}
+
+internal fun sourceUrlKey(url: String): String = url.truncateStorageKey(1024)
+
 class SourceService(
     private val settings: SettingService,
     private val userService: UserService,
@@ -120,11 +138,11 @@ class SourceService(
     private fun ResultRow.toSource(): BookSource {
         val id = this[BookSources.id].value
         val ts = this[BookSources.lastUpdateTime]
-        parsedCache[id]?.let { if (it.first == ts) return it.second.copy() }
+        parsedCache[id]?.let { if (it.first == ts) return it.second.copy().also { source -> source.runtimeId = id } }
         val src = GSON.fromJsonObject<BookSource>(this[BookSources.json]).getOrNull()
             ?: BookSource(bookSourceUrl = this[BookSources.url], bookSourceName = this[BookSources.name])
         parsedCache[id] = ts to src
-        return src.copy()
+        return src.copy().also { it.runtimeId = id }
     }
 
     private fun visibleOp(user: UserPrincipal) =
@@ -216,7 +234,7 @@ class SourceService(
      */
     suspend fun findByUrl(user: UserPrincipal, url: String): StoredSource? = dbQuery {
         BookSources.selectAll()
-            .where { (BookSources.url eq url) and visibleOp(user) }
+            .where { (BookSources.url eq sourceUrlKey(url)) and visibleOp(user) }
             .sortedByDescending { it[BookSources.ownerId] == user.id && !it[BookSources.isPublic] }
             .firstOrNull()
             ?.let { StoredSource(it[BookSources.id].value, it[BookSources.ownerId], it[BookSources.isPublic], it.toSource()) }
@@ -241,11 +259,24 @@ class SourceService(
         return list.filter { it.bookSourceUrl.isNotBlank() && it.bookSourceName.isNotBlank() }
     }
 
-    suspend fun fetchText(url: String): String {
-        if (!url.isAbsUrl()) throw BadRequestException("链接无效")
-        val res = okHttpClient.newCallStrResponse { url(url) }
-        if (!res.isSuccessful()) throw BadRequestException("下载失败: HTTP ${res.code()}")
-        return res.body ?: throw BadRequestException("下载内容为空")
+    internal suspend fun fetchBookSourceImportText(user: UserPrincipal, url: String): String {
+        if (!canAddSource(user)) throw ForbiddenException("管理员未开放用户添加书源")
+        return fetchText(url)
+    }
+
+    suspend fun fetchText(url: String): String = fetchText(url, MAX_URL_IMPORT_BYTES)
+
+    internal suspend fun fetchText(url: String, maxBytes: Int): String = withContext(Dispatchers.IO) {
+        val target = url.trim().toHttpUrlOrNull() ?: throw BadRequestException("链接无效")
+        okHttpClient.newCallResponse { url(target) }.use { res ->
+            if (!res.isSuccessful) throw BadRequestException("下载失败: HTTP ${res.code}")
+            val body = res.body
+            val bytes = body.readBounded(maxBytes) { throw BadRequestException("下载内容过大") }
+            val clean = Utf8BomUtils.removeUTF8BOM(bytes)
+            if (clean.isEmpty()) throw BadRequestException("下载内容为空")
+            val charset = body.contentType()?.charset() ?: charset(EncodingDetect.getHtmlEncode(clean))
+            String(clean, charset)
+        }
     }
 
     /**
@@ -262,9 +293,45 @@ class SourceService(
         }
     }
 
-    suspend fun importFromUrl(user: UserPrincipal, url: String, isPublic: Boolean): ImportResult {
-        val text = fetchText(url.trim())
-        return import(user, parseAny(user, text), isPublic)
+    suspend fun importFromUrl(
+        user: UserPrincipal,
+        url: String,
+        isPublic: Boolean,
+        groupMode: String = "keep",
+        customGroup: String? = null,
+    ): ImportResult {
+        val text = fetchBookSourceImportText(user, url)
+        val parsed = parseAny(user, text)
+        applyGroupPolicy(parsed, groupMode, customGroup)
+        return import(user, parsed, isPublic)
+    }
+
+    /** 校验并规范化导入/订阅分组策略：keep（保留原分组）/ replace（替换为统一分组）/ clear（清空原分组） */
+    fun normalizeGroupPolicy(groupMode: String?, customGroup: String?): Pair<String, String?> {
+        val mode = groupMode?.trim()?.lowercase().orEmpty().ifEmpty { "keep" }
+        if (mode !in setOf("keep", "replace", "clear")) throw BadRequestException("分组策略无效")
+        val group = customGroup?.trim()?.takeIf { it.isNotEmpty() }?.take(255)
+        if (group != null && group.contains(AppPattern.splitGroupRegex)) {
+            throw BadRequestException("分组名不能包含逗号或分号")
+        }
+        return mode to if (mode == "replace") group else null
+    }
+
+    fun applyGroupPolicy(
+        sources: List<BookSource>,
+        groupMode: String?,
+        customGroup: String?,
+        fallbackGroup: String? = null,
+    ) {
+        val (mode, group) = normalizeGroupPolicy(groupMode, customGroup)
+        when (mode) {
+            "clear" -> sources.forEach { it.bookSourceGroup = null }
+            "replace" -> {
+                val target = group ?: fallbackGroup?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: throw BadRequestException("分组名不能为空")
+                sources.forEach { it.bookSourceGroup = target }
+            }
+        }
     }
 
     /**
@@ -272,7 +339,7 @@ class SourceService(
      */
     suspend fun previewImport(user: UserPrincipal, sources: List<BookSource>): List<ImportPreviewItem> {
         if (!canAddSource(user)) throw ForbiddenException("管理员未开放用户添加书源")
-        val urls = sources.map { it.bookSourceUrl.take(1024) }.distinct()
+        val urls = sources.map { sourceUrlKey(it.bookSourceUrl) }.distinct()
         val existing = dbQuery {
             // 分批查询，避免书源很多时超出 SQL 参数个数上限
             urls.chunked(500).flatMap { part ->
@@ -281,7 +348,7 @@ class SourceService(
             }.toMap()
         }
         return sources.map { src ->
-            val old = existing[src.bookSourceUrl.take(1024)]
+            val old = existing[sourceUrlKey(src.bookSourceUrl)]
             val status = when {
                 old == null -> "new"
                 src.lastUpdateTime > old -> "update"
@@ -293,8 +360,12 @@ class SourceService(
 
     suspend fun import(user: UserPrincipal, sources: List<BookSource>, isPublic: Boolean?): ImportResult {
         if (!canAddSource(user)) throw ForbiddenException("管理员未开放用户添加书源")
-        val changedIds = mutableSetOf<Long>()
-        val result = dbQuery { writeImport(user.id, sources, changedIds) }
+        val context = currentCoroutineContext()
+        val (result, changedIds) = dbQuery {
+            val changed = mutableSetOf<Long>()
+            val result = writeImport(this, user.id, sources, changed, continueOnFailure = true) { context.ensureActive() }
+            result to changed
+        }
         invalidateSearch(changedIds)
         return result
     }
@@ -305,35 +376,44 @@ class SourceService(
      * 只写库，必须在调用方的事务里执行，权限由调用方先校验。
      * 搜索缓存要等事务提交后再用 [invalidateSearch] 清除：提交前清除时，并发搜索会在提交前把旧结果重新写回缓存。
      */
-    internal fun writeImport(userId: Long, sources: List<BookSource>, changedIds: MutableSet<Long>): ImportResult {
-        val public = false
+    internal fun writeImport(
+        transaction: JdbcTransaction,
+        userId: Long,
+        sources: List<BookSource>,
+        changedIds: MutableSet<Long>,
+        continueOnFailure: Boolean,
+        checkActive: () -> Unit,
+    ): ImportResult {
         var added = 0
         var updated = 0
         var failed = 0
         val errors = mutableListOf<String>()
-        run {
-            val existing = BookSources.selectAll().where { (BookSources.ownerId eq userId) and (BookSources.isPublic eq false) }
-                .associate { it[BookSources.url] to it[BookSources.id].value }
-                .toMutableMap()
-            sources.forEach { src ->
-                try {
-                    // 导入的书源可能来自旧版本或别的实例：不认识的代理设置改为跟随设置
-                    src.proxyMode = runCatching { checkProxyMode(src.proxyMode) }.getOrNull()
-                    val id = existing[src.bookSourceUrl]
-                    if (id != null) {
-                        writeSource(id, src, public)
-                        changedIds.add(id)
-                        updated++
-                    } else {
-                        // 同一批里有重复 URL 时后者覆盖前者（与阅读 App 一致），否则会撞唯一约束
-                        existing[src.bookSourceUrl] = insertSource(userId, src, public == true)
-                        added++
-                    }
-                } catch (e: Exception) {
-                    failed++
-                    if (errors.size < 20) errors.add("${src.bookSourceName}: ${e.message}")
-                }
+        val existing = BookSources.selectAll().where { (BookSources.ownerId eq userId) and (BookSources.isPublic eq false) }
+            .associate { it[BookSources.url] to it[BookSources.id].value }
+            .toMutableMap()
+        for (src in sources) {
+            checkActive()
+            val key = sourceUrlKey(src.bookSourceUrl)
+            val oldId = existing[key]
+            // A PostgreSQL statement failure aborts the transaction until the savepoint is rolled back.
+            val connection = transaction.connection
+            val savepoint = if (continueOnFailure) connection.setSavepoint("source_import_record") else null
+            val id = try {
+                src.proxyMode = runCatching { checkProxyMode(src.proxyMode) }.getOrNull()
+                if (oldId == null) insertSource(userId, src, false)
+                else oldId.also { writeSource(it, src, false) }
+            } catch (e: Exception) {
+                if (savepoint == null || e is CancellationException) throw e
+                connection.rollback(savepoint)
+                connection.releaseSavepoint(savepoint)
+                failed++
+                if (errors.size < 20) errors.add("${src.bookSourceName}: ${e.message}")
+                continue
             }
+            if (savepoint != null) connection.releaseSavepoint(savepoint)
+            existing[key] = id
+            changedIds.add(id)
+            if (oldId == null) added++ else updated++
         }
         return ImportResult(added, updated, failed, errors)
     }
@@ -345,16 +425,20 @@ class SourceService(
         if (src.lastUpdateTime == 0L) src.lastUpdateTime = now
         return BookSources.insertAndGetId {
             it[BookSources.ownerId] = ownerId
-            it[url] = src.bookSourceUrl.take(1024)
+            it[url] = sourceUrlKey(src.bookSourceUrl)
             it[createdAt] = now
             fill(it, src, public)
         }.value
     }
 
     private fun writeSource(id: Long, src: BookSource, public: Boolean?) {
+        val previous = BookSources.selectAll().where { BookSources.id eq id }.firstOrNull()?.toSource()
         BookSources.update({ BookSources.id eq id }) {
-            it[url] = src.bookSourceUrl.take(1024)
+            it[url] = sourceUrlKey(src.bookSourceUrl)
             fill(it, src, public)
+        }
+        if (previous != null && (previous.jsLib != src.jsLib || previous.getKey() != src.getKey())) {
+            org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager.current().clearJsLibAfterCommit(BookSource::class.java, id)
         }
         parsedCache.remove(id)
     }
@@ -409,7 +493,7 @@ class SourceService(
             if (id == null) {
                 if (!canAddSource(user)) throw ForbiddenException("管理员未开放用户添加书源")
                 val dup = BookSources.selectAll()
-                    .where { (BookSources.ownerId eq user.id) and (BookSources.isPublic eq false) and (BookSources.url eq src.bookSourceUrl) }
+                    .where { (BookSources.ownerId eq user.id) and (BookSources.isPublic eq false) and (BookSources.url eq sourceUrlKey(src.bookSourceUrl)) }
                     .firstOrNull()
                 if (dup != null) {
                     writeSource(dup[BookSources.id].value, src, false)
@@ -443,6 +527,7 @@ class SourceService(
                 val row = BookSources.selectAll().where { BookSources.id eq id }.firstOrNull() ?: return@forEach
                 if (!row.canEdit(user)) throw ForbiddenException("只能删除自己的书源")
                 BookSources.deleteWhere { BookSources.id eq id }
+                clearJsLibAfterCommit(BookSource::class.java, id)
                 UserSourcePrefs.deleteWhere { UserSourcePrefs.sourceId eq id }
                 SourceSubscriptionItems.deleteWhere { SourceSubscriptionItems.sourceId eq id }
                 parsedCache.remove(id)
@@ -460,6 +545,7 @@ class SourceService(
             for (part in targets.chunked(500)) {
                 val removed = BookSources.deleteWhere { (BookSources.id inList part) and (BookSources.isPublic eq true) }
                 if (removed != part.size) throw BadRequestException("所选公共书源已变化，请刷新后重试")
+                part.forEach { clearJsLibAfterCommit(BookSource::class.java, it) }
                 UserSourcePrefs.deleteWhere { sourceId inList part }
                 SourceSubscriptionItems.deleteWhere { sourceId inList part }
             }
@@ -547,6 +633,7 @@ class SourceService(
             if (apply) removed.forEach { row ->
                 val id = row[BookSources.id].value
                 BookSources.deleteWhere { BookSources.id eq id }
+                clearJsLibAfterCommit(BookSource::class.java, id)
                 UserSourcePrefs.deleteWhere { UserSourcePrefs.sourceId eq id }
                 SourceSubscriptionItems.deleteWhere { SourceSubscriptionItems.sourceId eq id }
                 parsedCache.remove(id)
@@ -640,6 +727,44 @@ class SourceService(
                 src.bookSourceGroup = src.bookSourceGroup?.split(AppPattern.splitGroupRegex)
                     ?.map { it.trim() }?.filter { it.isNotEmpty() }
                     ?.map { if (it == old) new else it }?.filter { it.isNotEmpty() }
+                    ?.distinct()?.joinToString(",")?.ifEmpty { null }
+                writeSource(s.id, src, null)
+            }
+        }
+        editable.forEach { searchCache.invalidateSource(it.id) }
+        return GroupChangeResult(editable.size, readonly.size)
+    }
+
+    /**
+     * 批量清理或合并分组：
+     * - action = "remove"：从可编辑书源中一次性移除 [groups] 中的所有分组（书源保留）
+     * - action = "merge"：将 [groups] 中的所有分组一次性合并替换为 [target]
+     */
+    suspend fun batchGroups(user: UserPrincipal, groups: List<String>, action: String, target: String?): GroupChangeResult {
+        val selected = groups.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (selected.isEmpty()) throw BadRequestException("请先勾选分组")
+        if (action !in setOf("remove", "merge")) throw BadRequestException("未知操作 $action")
+        val mergedTarget = if (action == "merge") {
+            val t = target?.trim().orEmpty()
+            if (t.isEmpty()) throw BadRequestException("分组名不能为空")
+            if (t.contains(AppPattern.splitGroupRegex)) throw BadRequestException("分组名不能包含逗号或分号")
+            t.take(255)
+        } else {
+            ""
+        }
+        val visible = list(user).filter { s ->
+            s.bookSourceGroup?.split(AppPattern.splitGroupRegex)?.any { it.trim() in selected } == true
+        }
+        val (editable, readonly) = visible.partition { it.canEdit }
+        dbQuery {
+            editable.forEach { s ->
+                val row = BookSources.selectAll().where { BookSources.id eq s.id }.firstOrNull() ?: return@forEach
+                val src = row.toSource()
+                src.bookSourceGroup = src.bookSourceGroup?.split(AppPattern.splitGroupRegex)
+                    ?.map { it.trim() }?.filter { it.isNotEmpty() }
+                    ?.mapNotNull { g ->
+                        if (g in selected) mergedTarget.takeIf { it.isNotEmpty() } else g
+                    }
                     ?.distinct()?.joinToString(",")?.ifEmpty { null }
                 writeSource(s.id, src, null)
             }

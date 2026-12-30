@@ -4,17 +4,93 @@ import com.google.gson.JsonParser
 import io.legado.web.service.tts.ProviderTts
 import io.legado.web.service.tts.ProviderVoiceDiscovery
 import io.legado.web.service.tts.StoredTtsEngine
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import java.io.StringReader
+import java.util.concurrent.atomic.AtomicReference
 import javax.xml.parsers.DocumentBuilderFactory
 import org.xml.sax.InputSource
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ProviderTtsTest {
+    @Test
+    fun doubaoSynthesisUsesDefaultStoredSpeakerAndTrimmedPreviewSpeaker() = runBlocking {
+        val legacy = """{"provider":{"provider":"doubao","voice":" ","apiKey":"encrypted","secretId":"","region":""}}"""
+        val stored = StoredTtsEngine.parse(legacy) as StoredTtsEngine.Provider
+        val preview = ProviderTts.Config("doubao", " zh_female_xiaohe_uranus_bigtts ", " test-key ")
+        val configs = listOf(stored.config.copy(apiKey = "test-key"), preview)
+        val speakers = listOf("zh_female_cancan_uranus_bigtts", "zh_female_xiaohe_uranus_bigtts")
+
+        configs.zip(speakers).forEach { (config, speaker) ->
+            val response = """
+                {"code":0,"data":"AQID"}
+                {"code":20000000}
+            """.trimIndent()
+            val request = synthesizeWithResponse(config, response)
+            assertEquals("https://openspeech.bytedance.com/api/v3/tts/unidirectional", request.url.toString())
+            assertEquals("test-key", request.header("X-Api-Key"))
+            assertEquals("seed-tts-2.0", request.header("X-Api-Resource-Id"))
+            val params = JsonParser.parseString(requestBody(request)).asJsonObject.getAsJsonObject("req_params")
+            assertEquals(speaker, params.get("speaker").asString)
+            assertEquals("Sample text", params.get("text").asString)
+        }
+    }
+
+    @Test
+    fun tencentSynthesisUsesStoredDefaultsAndSignsWithTrimmedPreviewCredentials() = runBlocking {
+        val legacy = """{"provider":{"provider":"tencent","voice":"","apiKey":"encrypted","secretId":" test-id ","region":" "}}"""
+        val stored = StoredTtsEngine.parse(legacy) as StoredTtsEngine.Provider
+        val preview = ProviderTts.Config("tencent", " 601009 ", " test-key ", " test-id ", " ap-shanghai ")
+        val configs = listOf(stored.config.copy(apiKey = "test-key"), preview)
+        val expected = listOf(501002L to "ap-guangzhou", 601009L to "ap-shanghai")
+
+        configs.zip(expected).forEach { (config, voiceAndRegion) ->
+            val (voice, region) = voiceAndRegion
+            val request = synthesizeWithResponse(config, """{"Response":{"Audio":"AQID"}}""")
+            assertEquals("tts.tencentcloudapi.com", request.url.host)
+            assertEquals("TextToVoice", request.header("X-TC-Action"))
+            assertEquals(region, request.header("X-TC-Region"))
+            val payload = requestBody(request)
+            val body = JsonParser.parseString(payload).asJsonObject
+            assertTrue(body.getAsJsonPrimitive("VoiceType").isNumber)
+            assertEquals(voice, body.get("VoiceType").asLong)
+            assertEquals("Sample text", body.get("Text").asString)
+            val timestamp = request.header("X-TC-Timestamp")!!.toLong()
+            assertEquals(
+                ProviderTts.tencentAuthorization("test-id", "test-key", "tts.tencentcloudapi.com", "TextToVoice", payload, timestamp),
+                request.header("Authorization"),
+            )
+        }
+    }
+
+    private fun requestBody(request: Request): String = Buffer().also { request.body!!.writeTo(it) }.readUtf8()
+
+    private suspend fun synthesizeWithResponse(config: ProviderTts.Config, body: String): Request {
+        val captured = AtomicReference<Request>()
+        val calls = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            captured.set(request)
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body(body.toResponseBody()).build()
+        }.build()
+        try {
+            assertContentEquals(byteArrayOf(1, 2, 3), ProviderTts.synthesize(config, "Sample text", 10, calls = calls))
+            return checkNotNull(captured.get())
+        } finally {
+            calls.dispatcher.executorService.shutdown()
+        }
+    }
+
     @Test
     fun mimoChineseVoiceAndSeparatedMessagesFollowOfficialProtocol() {
         val config = ProviderTts.validate(ProviderTts.Config("xiaomi", "冰糖", "test-key"))

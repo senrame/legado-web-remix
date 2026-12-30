@@ -336,12 +336,14 @@ class BackupService(
                 .map { Triple(it[Bookmarks.bookId], it[Bookmarks.chapterIndex], it[Bookmarks.bookText]) }
                 .toMutableSet()
             for (b in list) {
-                val bookId = books[b.bookName to b.bookAuthor]
+                val bookId = books[b.bookName.ifBlank { "未知书名" }.truncateStorageKey(255) to b.bookAuthor.truncateStorageKey(255)]
                 if (bookId == null) {
                     missing++
                     continue
                 }
-                val key = Triple(bookId, b.chapterIndex, b.bookText)
+                val chapter = b.chapterIndex.coerceAtLeast(0)
+                val text = b.bookText.truncateStorageKey(BookmarkService.MAX_TEXT)
+                val key = Triple(bookId, chapter, text)
                 if (key in existing) continue
                 val ratio = cachedLength(bookId, b.chapterIndex)
                     ?.takeIf { it > 0 }
@@ -349,10 +351,10 @@ class BackupService(
                 Bookmarks.insert {
                     it[Bookmarks.userId] = user.id
                     it[Bookmarks.bookId] = bookId
-                    it[chapterIndex] = b.chapterIndex.coerceAtLeast(0)
+                    it[chapterIndex] = chapter
                     it[chapterName] = b.chapterName.take(500)
                     it[chapterPos] = ratio
-                    it[bookText] = b.bookText.take(BookmarkService.MAX_TEXT)
+                    it[bookText] = text
                     it[content] = b.content.take(BookmarkService.MAX_TEXT)
                     it[createdAt] = if (b.time > 0) b.time else System.currentTimeMillis()
                 }
@@ -550,9 +552,10 @@ class BackupService(
             if (plan.canAddSource) dbQuery {
                 data.subscriptions.forEach { sub ->
                     if (sub.kind !in subscriptionKinds) throw BadRequestException("订阅类型无效")
-                    val existing = SourceSubscriptions.selectAll().where { (SourceSubscriptions.ownerId eq user.id) and (SourceSubscriptions.kind eq sub.kind) and (SourceSubscriptions.url eq sub.url) }.firstOrNull()
+                    val key = sub.url.truncateStorageKey(2048)
+                    val existing = SourceSubscriptions.selectAll().where { (SourceSubscriptions.ownerId eq user.id) and (SourceSubscriptions.kind eq sub.kind) and (SourceSubscriptions.url eq key) }.firstOrNull()
                     if (existing == null) SourceSubscriptions.insert {
-                        it[ownerId] = user.id; it[kind] = sub.kind; it[name] = sub.name.take(255); it[url] = sub.url.take(2048)
+                        it[ownerId] = user.id; it[kind] = sub.kind; it[name] = sub.name.take(255); it[url] = key
                         it[autoUpdate] = sub.autoUpdate; it[isPublic] = false; it[createdAt] = System.currentTimeMillis()
                     }
                 }
@@ -560,7 +563,7 @@ class BackupService(
         }
         if (plan.canAddSource && plan.sourceLinks != null && plan.sources != null) {
             stage("webSourceSubscriptionLinks.json")
-            val restoredUrls = plan.sources.map { it.bookSourceUrl }.toSet()
+            val restoredUrls = plan.sources.map { sourceUrlKey(it.bookSourceUrl) }.toSet()
             dbQuery {
                 val sources = BookSources.selectAll().where {
                     (BookSources.ownerId eq user.id) and (BookSources.isPublic eq false)
@@ -569,9 +572,10 @@ class BackupService(
                     (SourceSubscriptions.ownerId eq user.id) and (SourceSubscriptions.kind eq "source")
                 }.groupBy { it[SourceSubscriptions.kind] to it[SourceSubscriptions.url] }
                 for (link in plan.sourceLinks) {
-                    if (link.bookSourceUrl !in restoredUrls) continue
-                    val sourceId = sources[link.bookSourceUrl] ?: continue
-                    for (sub in subscriptions[link.kind to link.subscriptionUrl].orEmpty()) {
+                    val key = sourceUrlKey(link.bookSourceUrl)
+                    if (key !in restoredUrls) continue
+                    val sourceId = sources[key] ?: continue
+                    for (sub in subscriptions[link.kind to link.subscriptionUrl.truncateStorageKey(2048)].orEmpty()) {
                         SourceSubscriptionItems.insertIgnore {
                             it[SourceSubscriptionItems.subscriptionId] = sub[SourceSubscriptions.id].value
                             it[SourceSubscriptionItems.sourceId] = sourceId
@@ -651,26 +655,28 @@ class BackupService(
         val visible = sourceService.list(user)
         val own = visible.filter { it.owned }.map { it.bookSourceUrl }.toSet()
         val public = if (user.isAdmin) emptySet() else visible.filter { !it.owned }.map { it.bookSourceUrl }.toSet()
-        val (skip, toImport) = list.partition { it.bookSourceUrl in public && it.bookSourceUrl !in own }
+        val (skip, toImport) = list.partition { sourceUrlKey(it.bookSourceUrl).let { key -> key in public && key !in own } }
         s.sourcesSkipped += skip.size
         if (skip.isNotEmpty()) s.warnings.add("${skip.size} 个书源与公共书源地址相同，已使用公共书源")
         if (toImport.isEmpty()) return
-        val r = dbQuery { sourceService.writeImport(user.id, toImport, changedSources) }
-        if (r.failed > 0) throw BadRequestException("书源导入失败")
+        val context = currentCoroutineContext()
+        val r = dbQuery {
+            sourceService.writeImport(this, user.id, toImport, changedSources, continueOnFailure = false) { context.ensureActive() }
+        }
         s.sourcesAdded += r.added
         s.sourcesUpdated += r.updated
-        s.sourcesSkipped += r.failed
-        r.errors.take(5).forEach { s.warnings.add("书源导入失败 $it") }
     }
 
     /** 返回 App 分组 id -> 网页版分组 id */
     private suspend fun importGroups(user: UserPrincipal, list: List<AppBookGroup>, s: ImportSummary): Map<Long, Long> {
         // 只导入用户自建分组（id 为正数）；负数是“全部”“本地”等内置分组
-        val existing = shelfService.groups(user).associateBy { it.name }
+        val existing = shelfService.groups(user).associate { it.name to it.id }.toMutableMap()
         val map = mutableMapOf<Long, Long>()
         list.filter { it.groupId > 0 && it.groupName.isNotBlank() }.sortedBy { it.order }.forEach { g ->
-            val id = existing[g.groupName]?.id ?: shelfService.saveGroup(user, null, g.groupName.take(64), g.order).id.also {
+            val key = g.groupName.truncateStorageKey(64)
+            val id = existing.getOrPut(key) {
                 s.groupsAdded++
+                shelfService.saveGroup(user, null, key, g.order).id
             }
             map[g.groupId] = id
         }
@@ -700,21 +706,22 @@ class BackupService(
                 // App 的 group 是按位或，取第一个能对应上的分组
                 val groupId = groupMap.entries.sortedBy { it.key }.firstOrNull { b.group and it.key != 0L }?.value ?: 0L
                 val type = b.type and (BookType.notShelf or BookType.updateError).inv()
-                val old = existing[b.bookUrl]
+                val key = b.bookUrl.truncateStorageKey(2048)
+                val old = existing[key]
                 if (old == null) {
                     // 备份里同一 bookUrl 出现多次时只导入第一条（唯一索引 user_id + book_url）
-                    if (!inserted.add(b.bookUrl.take(2048))) return@forEach
+                    if (!inserted.add(key)) return@forEach
                     Books.insert {
                         it[userId] = user.id
                         it[createdAt] = now
                         it[inShelf] = true
                         it[Books.groupId] = groupId
-                        it[bookUrl] = b.bookUrl.take(2048)
+                        it[bookUrl] = key
                         it[tocUrl] = b.tocUrl.take(2048)
-                        it[origin] = b.origin.take(1024)
+                        it[origin] = sourceUrlKey(b.origin)
                         it[originName] = b.originName.take(255)
-                        it[name] = b.name.ifBlank { "未知书名" }.take(255)
-                        it[author] = b.author.take(255)
+                        it[name] = b.name.ifBlank { "未知书名" }.truncateStorageKey(255)
+                        it[author] = b.author.truncateStorageKey(255)
                         it[kind] = b.kind
                         it[coverUrl] = b.coverUrl
                         it[customCoverUrl] = b.customCoverUrl?.takeIf { u -> u.startsWith("http") }
@@ -803,15 +810,16 @@ class BackupService(
             val existing = SourceSubscriptions.selectAll().where { (SourceSubscriptions.ownerId eq user.id) and (SourceSubscriptions.kind eq "source") }
                 .map { it[SourceSubscriptions.url] }.toMutableSet()
             book.forEach { sub ->
-                if (sub.url in existing) return@forEach
+                val key = sub.url.truncateStorageKey(2048)
+                if (key in existing) return@forEach
                 SourceSubscriptions.insertAndGetId {
                     it[ownerId] = user.id
                     it[name] = sub.name.ifBlank { sub.url }.take(255)
-                    it[url] = sub.url.take(2048)
+                    it[url] = key
                     it[autoUpdate] = sub.autoUpdate
                     it[createdAt] = System.currentTimeMillis()
                 }
-                existing.add(sub.url)
+                existing.add(key)
                 s.subsAdded++
             }
         }

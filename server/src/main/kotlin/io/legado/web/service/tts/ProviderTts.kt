@@ -145,8 +145,8 @@ object ProviderTts {
             .callTimeout(90, java.util.concurrent.TimeUnit.SECONDS).build()
     }
 
-    private suspend fun request(req: Request, read: (Response) -> ByteArray): ByteArray = suspendCancellableCoroutine { continuation ->
-        val call = client.newCall(req)
+    private suspend fun request(req: Request, calls: Call.Factory = client, read: (Response) -> ByteArray): ByteArray = suspendCancellableCoroutine { continuation ->
+        val call = calls.newCall(req)
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: java.io.IOException) { continuation.resumeWithException(e) }
@@ -184,7 +184,7 @@ object ProviderTts {
         if (p == Provider.xiaomi) {
             if (p.voices.none { it.first == voice }) throw NoStackTraceException("不支持的 MiMo 音色")
         } else if (voice.isNotEmpty() && !voiceIdRe.matches(voice)) throw NoStackTraceException("音色 ID 格式不正确")
-        if (p == Provider.tencent && !voice.all(Char::isDigit)) throw NoStackTraceException("腾讯云的音色 ID（VoiceType）应为数字")
+        if (p == Provider.tencent && voice.toLongOrNull() == null) throw NoStackTraceException("腾讯云的音色 ID（VoiceType）应为数字")
         val region = c.region.trim().ifEmpty { "ap-guangzhou" }
         if (p == Provider.tencent && !regionRe.matches(region)) throw NoStackTraceException("地域格式不正确，例如 ap-guangzhou")
         if (p == Provider.azure && !Regex("^[a-z][a-z0-9]{1,39}$").matches(c.region.trim())) throw NoStackTraceException("请填写 Azure 地域，例如 eastus")
@@ -209,7 +209,7 @@ object ProviderTts {
         val config = validate(c)
         val pct = (speed.coerceIn(1, 50) - 10) * 10
         when (provider(c.provider)) {
-            Provider.doubao -> doubao(config, text, pct.coerceIn(-50, 100)) { send(it) }
+            Provider.doubao -> doubao(config, text, pct.coerceIn(-50, 100), client) { send(it) }
             Provider.fishaudio, Provider.azure -> {
                 val request = if (c.provider == "azure") ProviderVoiceDiscovery.azureRequest(config, text, pct)
                     else fishRequest(config, text, (speed / 10.0).coerceIn(0.5, 2.0))
@@ -231,29 +231,38 @@ object ProviderTts {
         }
     }.buffer(2)
 
-    suspend fun synthesize(c: Config, text: String, speed: Int, p: Provider = provider(c.provider)): ByteArray {
+    suspend fun synthesize(c: Config, text: String, speed: Int, p: Provider = provider(c.provider)): ByteArray =
+        synthesize(c, text, speed, p, client)
+
+    internal suspend fun synthesize(
+        c: Config,
+        text: String,
+        speed: Int,
+        p: Provider = provider(c.provider),
+        calls: Call.Factory,
+    ): ByteArray {
         val config = validate(c)
-        if (c.apiKey.isBlank() || (p == Provider.tencent && c.secretId.isBlank())) {
+        if (config.apiKey.isEmpty() || (p == Provider.tencent && config.secretId.isEmpty())) {
             throw NoStackTraceException("${p.label}：没有填写 API Key")
         }
         // 与 legado-tts-server 相同的换算：正常为 0，每 1 倍 = 100%
         val pct = (speed.coerceIn(1, 50) - 10) * 10
         return withContext(Dispatchers.IO) {
             when (p) {
-                Provider.doubao -> doubao(c, text, pct.coerceIn(-50, 100))
+                Provider.doubao -> doubao(config, text, pct.coerceIn(-50, 100), calls)
                 Provider.tencent -> {
                     // 腾讯云单次最多 150 个汉字
                     val out = ByteArrayOutputStream()
                     chunks(text, 150).forEach {
-                        val bytes = tencent(c, it, (pct / 50.0).coerceIn(-2.0, 6.0))
+                        val bytes = tencent(config, it, (pct / 50.0).coerceIn(-2.0, 6.0), calls)
                         if (out.size() + bytes.size > MAX_AUDIO) throw NoStackTraceException("腾讯云返回的音频过大")
                         out.write(bytes)
                     }
                     out.toByteArray()
                 }
-                Provider.xiaomi -> xiaomi(config, text, (1.0 + pct / 100.0).coerceIn(0.2, 3.0))
-                Provider.fishaudio -> fishAudio(config, text, (1.0 + pct / 100.0).coerceIn(0.5, 2.0))
-                Provider.azure -> request(ProviderVoiceDiscovery.azureRequest(config, text, pct)) { res ->
+                Provider.xiaomi -> xiaomi(config, text, (1.0 + pct / 100.0).coerceIn(0.2, 3.0), calls)
+                Provider.fishaudio -> fishAudio(config, text, (1.0 + pct / 100.0).coerceIn(0.5, 2.0), calls)
+                Provider.azure -> request(ProviderVoiceDiscovery.azureRequest(config, text, pct), calls) { res ->
                     if (!res.isSuccessful) throw NoStackTraceException("Azure Speech 返回错误（${res.code}）")
                     if (res.header("Content-Type").orEmpty().let { it.startsWith("text/") || it.startsWith("application/json") }) throw NoStackTraceException("Azure Speech 没有返回音频")
                     res.body.bytes()
@@ -264,7 +273,13 @@ object ProviderTts {
 
     // ───────────── 火山引擎 v3 单向流式 HTTP 接口 ─────────────
 
-    private suspend fun doubao(c: Config, text: String, speechRate: Int, emit: (suspend (ByteArray) -> Unit)? = null): ByteArray {
+    private suspend fun doubao(
+        c: Config,
+        text: String,
+        speechRate: Int,
+        calls: Call.Factory,
+        emit: (suspend (ByteArray) -> Unit)? = null,
+    ): ByteArray {
         val body = JsonObject().apply {
             add("req_params", JsonObject().apply {
                 addProperty("text", text)
@@ -283,7 +298,7 @@ object ProviderTts {
             .post(body.toString().toRequestBody(JSON))
             .build()
         val out = ByteArrayOutputStream()
-        TtsHttpStream.read(req) { res ->
+        TtsHttpStream.read(req, calls) { res ->
             if (!res.isSuccessful) throw NoStackTraceException("火山引擎返回错误（${res.code}）：${res.body.byteStream().readNBytes(1200).toString(Charsets.UTF_8).take(300)}")
             var total = 0
             var completed = false
@@ -316,7 +331,7 @@ object ProviderTts {
 
     // ───────────── 腾讯云 TextToVoice（TC3-HMAC-SHA256 签名） ─────────────
 
-    private suspend fun tencent(c: Config, text: String, speed: Double): ByteArray {
+    private suspend fun tencent(c: Config, text: String, speed: Double, calls: Call.Factory): ByteArray {
         val host = "tts.tencentcloudapi.com"
         val action = "TextToVoice"
         val payload = JsonObject().apply {
@@ -337,7 +352,7 @@ object ProviderTts {
             .header("X-TC-Region", c.region)
             .post(payload.toRequestBody(JSON))
             .build()
-        return request(req) { res ->
+        return request(req, calls) { res ->
             val body = res.body.string()
             val r = runCatching { JsonParser.parseString(body).asJsonObject.getAsJsonObject("Response") }.getOrNull()
                 ?: throw NoStackTraceException("腾讯云返回错误（${res.code}）：${body.take(300)}")
@@ -388,8 +403,8 @@ object ProviderTts {
             .build()
     }
 
-    private suspend fun xiaomi(c: Config, text: String, ratio: Double): ByteArray {
-        return request(xiaomiRequest(c, text, ratio)) { res ->
+    private suspend fun xiaomi(c: Config, text: String, ratio: Double, calls: Call.Factory): ByteArray {
+        return request(xiaomiRequest(c, text, ratio), calls) { res ->
             val text2 = res.body.string()
             if (!res.isSuccessful) throw NoStackTraceException("小米 MiMo 返回错误（${res.code}）：${text2.take(300)}")
             val data = runCatching {
@@ -417,8 +432,8 @@ object ProviderTts {
             .build()
     }
 
-    private suspend fun fishAudio(c: Config, text: String, speed: Double): ByteArray {
-        return request(fishRequest(c, text, speed)) { res ->
+    private suspend fun fishAudio(c: Config, text: String, speed: Double, calls: Call.Factory): ByteArray {
+        return request(fishRequest(c, text, speed), calls) { res ->
             if (!res.isSuccessful) throw NoStackTraceException("Fish Audio 返回错误（${res.code}）：${res.body.byteStream().readNBytes(1200).toString(Charsets.UTF_8).take(300)}")
             val type = res.header("Content-Type").orEmpty()
             if (type.startsWith("application/json") || type.startsWith("text/")) {

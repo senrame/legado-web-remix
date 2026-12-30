@@ -17,12 +17,16 @@ import kotlinx.coroutines.launch
 import java.io.EOFException
 import java.net.ProtocolException
 import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.io.InterruptedIOException
 import java.util.UUID
 
 data class ContinuousRequest(val bookId: Long, val chapter: Int, val parts: List<SpeechPart>,
     val engineId: Long? = null, val voice: String = "", val speed: Int = 10)
 data class SpeechCue(val sequence: Long, val chapter: Int, val part: SpeechPart, val start: Double, val end: Double, val complete: Boolean = false)
 data class SpeechStatus(val cues: List<SpeechCue>, val done: Boolean, val error: String?, val seconds: Double, val errorCode: String?)
+
+internal class SpeechUpstreamTimeout : Exception("朗读引擎请求超时")
 
 class ContinuousSpeech(private val shelf: ShelfService, private val tts: TtsService, scope: CoroutineScope) {
     private class Session(val user: UserPrincipal, val request: ContinuousRequest, val chapters: List<Int>) {
@@ -48,13 +52,17 @@ class ContinuousSpeech(private val shelf: ShelfService, private val tts: TtsServ
                 while (true) {
                     delay(30_000)
                     synchronized(sessions) {
-                        val expired = sessions.filterValues { session ->
-                            synchronized(session) { (session.done || !session.opened || session.pausedAt != 0L) && System.nanoTime() - session.touched > 300_000_000_000L }
+                        sessions.values.removeIf { session ->
+                            synchronized(session) {
+                                val expired = (session.done || !session.opened || session.pausedAt != 0L) &&
+                                    System.nanoTime() - session.touched > 300_000_000_000L
+                                if (expired) stopSession(session)
+                                expired
+                            }
                         }
-                        expired.forEach { (id, session) -> sessions.remove(id); session.job?.cancel() }
                     }
                 }
-            } finally { synchronized(sessions) { sessions.values.forEach { it.job?.cancel() }; sessions.clear() } }
+            } finally { synchronized(sessions) { sessions.values.forEach(::stopSession); sessions.clear() } }
         }
     }
 
@@ -97,7 +105,12 @@ class ContinuousSpeech(private val shelf: ShelfService, private val tts: TtsServ
     fun stop(user: UserPrincipal, id: String) {
         val session = session(user, id)
         synchronized(sessions) { sessions.remove(id) }
-        synchronized(session) { session.stopped = true; session.job?.cancel() }
+        stopSession(session)
+    }
+
+    private fun stopSession(session: Session): Unit = synchronized(session) {
+        session.stopped = true
+        session.job?.cancel()
     }
 
     suspend fun audio(user: UserPrincipal, id: String, write: suspend (ByteArray) -> Unit) {
@@ -110,6 +123,7 @@ class ContinuousSpeech(private val shelf: ShelfService, private val tts: TtsServ
             session.job = job
         }
         val parser = Mp3Stream()
+        var upstreamCode: String? = null
         try {
             for (chapter in session.chapters) {
                 val parts = if (chapter == session.request.chapter) session.request.parts else {
@@ -125,7 +139,10 @@ class ContinuousSpeech(private val shelf: ShelfService, private val tts: TtsServ
                     var receivedAudio = false
                     var silentEdgePart = false
                     tts.stream(user, session.request.engineId, part.text, session.request.voice, session.request.speed).catch { error ->
-                        if (error !is EdgeSpeechEmpty || receivedAudio || SpeechText.hasWords(part.text)) throw error
+                        if (error !is EdgeSpeechEmpty || receivedAudio || SpeechText.hasWords(part.text)) {
+                            upstreamCode = upstreamErrorCode(error)
+                            throw error
+                        }
                         silentEdgePart = true
                     }.collect { bytes ->
                         receivedAudio = true
@@ -151,16 +168,22 @@ class ContinuousSpeech(private val shelf: ShelfService, private val tts: TtsServ
             }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
             synchronized(session) {
                 session.error = e.message ?: e.javaClass.simpleName
-                if (e is SpeechConnectionInterrupted || e is EOFException ||
-                    (e is SocketException && e !is java.net.ConnectException && e !is java.net.NoRouteToHostException) ||
-                    (e is ProtocolException && e.message == "unexpected end of stream")) {
-                    session.errorCode = "upstream_disconnected"
-                }
+                session.errorCode = upstreamCode
             }
         }
         finally { synchronized(session) { session.done = true; session.job = null; session.touched = System.nanoTime() } }
+    }
+
+    private fun upstreamErrorCode(error: Throwable): String? = when {
+        error is SpeechUpstreamTimeout || error is SocketTimeoutException ||
+            (error is InterruptedIOException && error.message == "timeout") -> "upstream_timeout"
+        error is SpeechConnectionInterrupted || error is EOFException ||
+            (error is SocketException && error !is java.net.ConnectException && error !is java.net.NoRouteToHostException) ||
+            (error is ProtocolException && error.message == "unexpected end of stream") -> "upstream_disconnected"
+        else -> null
     }
 
     private suspend fun pace(session: Session) {

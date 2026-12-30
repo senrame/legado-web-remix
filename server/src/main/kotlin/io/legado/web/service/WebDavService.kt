@@ -16,12 +16,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.upsert
 import org.jetbrains.exposed.v1.jdbc.update
 import org.slf4j.LoggerFactory
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.nio.file.Path
 import java.security.SecureRandom
@@ -103,6 +105,7 @@ class WebDavService(
         private const val DAY = 24L * 3600 * 1000
         private const val MAX_PROGRESS = 64L * 1024
         private const val PROGRESS_DIR = "bookProgress/"
+        private val invalidPercentEscape = Regex("%(?![0-9a-fA-F]{2})")
         /** 翻页时进度保存很频繁，停止变化一段时间后再上传 */
         private const val UPLOAD_DELAY = 10_000L
 
@@ -175,24 +178,32 @@ class WebDavService(
         store(user.id, StoredConfig())
     }
 
-    private fun rootUrl(c: StoredConfig): String {
-        var url = c.url.trim().ifEmpty { DEFAULT_URL }
-        if (!url.endsWith("/")) url += "/"
-        if (c.dir.isNotBlank()) url += c.dir.trim('/') + "/"
-        return url
+    private data class DavLocation(val client: WebDavClient, val base: HttpUrl, val root: HttpUrl) {
+        val progressDir: HttpUrl get() = root.newBuilder().addPathSegments(PROGRESS_DIR).build()
+
+        suspend fun ensureBackupDir() {
+            if (root != base) client.makeDir(root)
+        }
+    }
+
+    private fun location(user: UserPrincipal, c: StoredConfig): DavLocation {
+        val url = WebDavClient.checkUrl(c.url.trim().ifEmpty { DEFAULT_URL }, allowPrivate = user.isAdmin)
+        val base = if (url.encodedPath.endsWith('/')) url else url.newBuilder().addPathSegment("").build()
+        val dir = c.dir.trim('/')
+        // Configured directories can contain both existing URL escapes and literal characters.
+        val root = if (dir.isBlank()) base else base.newBuilder()
+            .addEncodedPathSegments(dir.replace(invalidPercentEscape, "%25").replace("+", "%2B") + "/")
+            .build()
+        return DavLocation(WebDavClient(c.account, decrypt(c.password), allowPrivate = user.isAdmin), base, root)
     }
 
     /** 建立连接：检查地址、账号，并确保备份目录存在 */
-    private suspend fun connect(user: UserPrincipal, c: StoredConfig): Pair<WebDavClient, String> {
+    private suspend fun connect(user: UserPrincipal, c: StoredConfig): DavLocation {
         if (c.account.isEmpty() || c.password.isEmpty()) throw BadRequestException("还没有配置 WebDAV")
-        WebDavClient.checkUrl(c.url, allowPrivate = user.isAdmin)
-        val client = WebDavClient(c.account, decrypt(c.password), allowPrivate = user.isAdmin)
-        val root = rootUrl(c)
-        var base = c.url.trim().ifEmpty { DEFAULT_URL }
-        if (!base.endsWith("/")) base += "/"
-        client.check(base)
-        if (root != base) client.makeDir(root)
-        return client to root
+        return location(user, c).also {
+            it.client.check(it.base)
+            it.ensureBackupDir()
+        }
     }
 
     private suspend fun requireConfig(user: UserPrincipal): StoredConfig =
@@ -207,13 +218,17 @@ class WebDavService(
         return "backup${LocalDate.now()}${if (device.isNotEmpty()) "-$device" else ""}-$suffix.zip"
     }
 
+    private fun HttpUrl.backupUrl(name: String): HttpUrl = newBuilder()
+        .addEncodedPathSegment(URLEncoder.encode(name, Charsets.UTF_8).replace("+", "%20"))
+        .build()
+
     suspend fun backup(user: UserPrincipal, parts: BackupService.Parts = BackupService.Parts()): BackupResult {
         val c = requireConfig(user)
         try {
-            val (client, root) = connect(user, c)
+            val dav = connect(user, c)
             val bytes = backupService.export(user, parts)
             val name = backupName(c)
-            client.upload(root + name, bytes)
+            dav.client.upload(dav.root.backupUrl(name), bytes)
             storeResult(user.id, System.currentTimeMillis(), null)
             return BackupResult(name, bytes.size)
         } catch (e: Exception) {
@@ -224,8 +239,8 @@ class WebDavService(
 
     /** 云端的备份文件（App 和网页版的都会列出），最新的在前 */
     suspend fun list(user: UserPrincipal): List<WebDavFile> {
-        val (client, root) = connect(user, requireConfig(user))
-        return client.list(root)
+        val dav = connect(user, requireConfig(user))
+        return dav.client.list(dav.root)
             .filter { !it.isDir && it.name.startsWith("backup") && it.name.endsWith(".zip", true) }
             .sortedWith(compareByDescending<WebDavFile> { it.lastModified }.thenByDescending { it.name })
     }
@@ -234,8 +249,8 @@ class WebDavService(
         if (!name.startsWith("backup") || name.contains('/') || name.contains('\\') || name.contains("..")) {
             throw BadRequestException("备份文件名无效")
         }
-        val (client, root) = connect(user, requireConfig(user))
-        client.download(root + java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20"), archive, BackupService.MAX_ARCHIVE_SIZE)
+        val dav = connect(user, requireConfig(user))
+        dav.client.download(dav.root.backupUrl(name), archive, BackupService.MAX_ARCHIVE_SIZE)
     }
 
     suspend fun preview(user: UserPrincipal, name: String) = withBackupArchive { archive ->
@@ -250,18 +265,21 @@ class WebDavService(
 
     private val pendingUploads = ConcurrentHashMap<Pair<Long, Long>, Job>()
 
-    private suspend fun progressClient(user: UserPrincipal): Pair<WebDavClient, String>? {
+    private suspend fun progressLocation(user: UserPrincipal): DavLocation? {
         val c = load(user.id)?.takeIf { it.syncProgress && it.account.isNotEmpty() && it.password.isNotEmpty() } ?: return null
-        WebDavClient.checkUrl(c.url, allowPrivate = user.isAdmin)
-        return WebDavClient(c.account, decrypt(c.password), allowPrivate = user.isAdmin) to rootUrl(c) + PROGRESS_DIR
+        return location(user, c)
     }
+
+    private fun HttpUrl.progressUrl(name: String, author: String): HttpUrl = newBuilder()
+        .addEncodedPathSegment(progressFileName(name, author)).build()
 
     /** 读取云端进度；未开启同步或云端没有这本书时返回 null */
     suspend fun pullProgress(user: UserPrincipal, bookId: Long): RemoteProgress? {
-        val (client, dir) = progressClient(user) ?: return null
+        val dav = progressLocation(user) ?: return null
         val row = dbQuery { Books.selectAll().where { (Books.id eq bookId) and (Books.userId eq user.id) }.firstOrNull() }
             ?: return null
-        val bytes = client.downloadOrNull(dir + progressFileName(row[Books.name], row[Books.author]), MAX_PROGRESS) ?: return null
+        val url = dav.progressDir.progressUrl(row[Books.name], row[Books.author])
+        val bytes = dav.client.downloadOrNull(url, MAX_PROGRESS) ?: return null
         val p = GSON.fromJsonObject<AppBookProgress>(String(bytes, Charsets.UTF_8)).getOrNull() ?: return null
         val index = p.durChapterIndex.coerceAtLeast(0)
         val pos = backupService.charPosToRatio(bookId, row[Books.type], index, p.durChapterPos)
@@ -284,7 +302,7 @@ class WebDavService(
     }
 
     suspend fun uploadProgress(user: UserPrincipal, bookId: Long) {
-        val (client, dir) = progressClient(user) ?: return
+        val dav = progressLocation(user) ?: return
         val row = dbQuery { Books.selectAll().where { (Books.id eq bookId) and (Books.userId eq user.id) }.firstOrNull() }
             ?: return
         val index = row[Books.durChapterIndex]
@@ -296,9 +314,10 @@ class WebDavService(
             durChapterTime = row[Books.durChapterTime],
             durChapterTitle = row[Books.durChapterTitle],
         )
-        client.makeDir(dir.removeSuffix(PROGRESS_DIR))
-        client.makeDir(dir)
-        client.upload(dir + progressFileName(progress.name, progress.author), GSON.toJson(progress).toByteArray(), "application/json")
+        dav.ensureBackupDir()
+        val dir = dav.progressDir
+        dav.client.makeDir(dir)
+        dav.client.upload(dir.progressUrl(progress.name, progress.author), GSON.toJson(progress).toByteArray(), "application/json")
     }
 
     /** 定时任务：开启自动备份的用户每天备份一次 */

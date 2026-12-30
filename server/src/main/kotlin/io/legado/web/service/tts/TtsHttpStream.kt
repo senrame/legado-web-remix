@@ -14,9 +14,13 @@ import okhttp3.Response
 import kotlin.coroutines.resumeWithException
 
 internal object TtsHttpStream {
-    suspend fun read(request: Request, consume: suspend (Response) -> Unit) = coroutineScope {
-        val call = EdgeTts.client.newBuilder().followRedirects(false).followSslRedirects(false)
-            .callTimeout(90, java.util.concurrent.TimeUnit.SECONDS).build().newCall(request)
+    private val client by lazy {
+        EdgeTts.client.newBuilder().followRedirects(false).followSslRedirects(false)
+            .callTimeout(90, java.util.concurrent.TimeUnit.SECONDS).build()
+    }
+
+    suspend fun read(request: Request, calls: Call.Factory = client, consume: suspend (Response) -> Unit) = coroutineScope {
+        val call = calls.newCall(request)
         val response = suspendCancellableCoroutine { cont ->
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {

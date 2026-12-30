@@ -30,9 +30,20 @@ import io.legado.web.service.SourceConfigService
 import io.legado.web.service.SourceService
 import io.legado.web.service.SubscriptionService
 
-data class ImportUrlRequest(val url: String = "", val isPublic: Boolean = false)
-data class ImportTextRequest(val text: String = "", val isPublic: Boolean = false)
+data class ImportUrlRequest(
+    val url: String = "",
+    val isPublic: Boolean = false,
+    val groupMode: String = "keep",
+    val customGroup: String? = null,
+)
+data class ImportTextRequest(
+    val text: String = "",
+    val isPublic: Boolean = false,
+    val groupMode: String = "keep",
+    val customGroup: String? = null,
+)
 data class GroupRenameRequest(val from: String = "", val to: String? = null)
+data class GroupBatchRequest(val groups: List<String> = emptyList(), val action: String = "", val target: String? = null)
 data class BatchRequest(val ids: List<Long> = emptyList(), val action: String = "", val value: String? = null)
 data class PublicSourceRemovalRequest(val ids: List<Long> = emptyList())
 data class SaveSourceRequest(val source: String = "", val isPublic: Boolean? = null)
@@ -82,6 +93,10 @@ fun Route.sourceRoutes(
                 val req = call.receive<GroupRenameRequest>()
                 call.respond(sourceService.renameGroup(call.user, req.from, req.to))
             }
+            post("/groups/batch") {
+                val req = call.receive<GroupBatchRequest>()
+                call.respond(sourceService.batchGroups(call.user, req.groups, req.action, req.target))
+            }
             get("/export") {
                 val ids = call.request.queryParameters["ids"]?.split(',')?.mapNotNull { it.trim().toLongOrNull() }
                 val scope = when (call.request.queryParameters["scope"]) {
@@ -104,16 +119,18 @@ fun Route.sourceRoutes(
             }
             post("/import") {
                 val req = call.receive<ImportTextRequest>()
-                call.respond(sourceService.import(call.user, sourceService.parseAny(call.user, req.text), req.isPublic))
+                val parsed = sourceService.parseAny(call.user, req.text)
+                sourceService.applyGroupPolicy(parsed, req.groupMode, req.customGroup)
+                call.respond(sourceService.import(call.user, parsed, req.isPublic))
             }
             post("/import-preview") {
                 val req = call.receive<ImportUrlRequest>()
                 val u = call.user
-                call.respond(sourceService.previewImport(u, sourceService.parseAny(u, sourceService.fetchText(req.url.trim()))))
+                call.respond(sourceService.previewImport(u, sourceService.parseAny(u, sourceService.fetchBookSourceImportText(u, req.url))))
             }
             post("/import-url") {
                 val req = call.receive<ImportUrlRequest>()
-                call.respond(sourceService.importFromUrl(call.user, req.url, req.isPublic))
+                call.respond(sourceService.importFromUrl(call.user, req.url, req.isPublic, req.groupMode, req.customGroup))
             }
             post {
                 val req = call.receive<SaveSourceRequest>()
@@ -263,7 +280,19 @@ fun Route.sourceRoutes(
             get { call.respond(subscriptionService.list(call.user)) }
             post {
                 val req = call.receive<SubscriptionRequest>()
-                call.respond(mapOf("id" to subscriptionService.create(call.user, req.name, req.url, req.isPublic, req.autoUpdate)))
+                call.respond(
+                    mapOf(
+                        "id" to subscriptionService.create(
+                            call.user,
+                            req.name,
+                            req.url,
+                            req.isPublic,
+                            req.autoUpdate,
+                            req.groupMode,
+                            req.customGroup,
+                        )
+                    )
+                )
             }
             post("/{id}/refresh") {
                 call.respond(subscriptionService.refresh(call.user, call.longParam("id")))
