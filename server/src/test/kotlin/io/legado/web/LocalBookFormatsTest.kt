@@ -1,5 +1,7 @@
 package io.legado.web
 
+import io.legado.app.lib.mobi.KF6Book
+import io.legado.app.lib.mobi.MobiReader
 import io.legado.web.local.LocalBookCache
 import io.legado.web.local.MobiParser
 import io.legado.web.local.PdfParser
@@ -7,6 +9,10 @@ import io.legado.web.local.UmdParser
 import me.ag2s.umdlib.domain.UmdBook
 import me.ag2s.umdlib.domain.UmdCover
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.channels.ClosedChannelException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -14,7 +20,6 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/** UMD、PDF 的解析（MOBI / AZW3 没有能在测试里生成的工具，用真实文件手动验证） */
 class LocalBookFormatsTest {
 
     private fun tmp(suffix: String) = File.createTempFile("lbfmt-", suffix).apply { deleteOnExit() }
@@ -24,6 +29,63 @@ class LocalBookFormatsTest {
         0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0, 0x10, 'J'.code.toByte(), 'F'.code.toByte(),
         'I'.code.toByte(), 'F'.code.toByte(), 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xFF.toByte(), 0xD9.toByte(),
     )
+
+    private fun mobiFixture(): File {
+        val title = "Fixture".toByteArray()
+        val text = "<html><title>Opening</title><p>Chapter body</p><img recindex='1'><mbp:pagebreak/>End</html>".toByteArray()
+        val header = ByteBuffer.allocate(272 + title.size).apply {
+            putShort(0, 1) // Uncompressed PalmDOC, one text record.
+            putShort(8, 1)
+            putShort(10, 4096)
+            position(16); put("MOBI".toByteArray())
+            putInt(20, 232); putInt(28, 65001); putInt(36, 6)
+            putInt(84, 272); putInt(88, title.size); putInt(108, 2)
+            putInt(128, 64); putInt(244, -1)
+            position(248); put("EXTH".toByteArray())
+            putInt(24); putInt(1); putInt(201); putInt(12); putInt(0)
+            put(title)
+        }.array()
+        val records = listOf(header, text, jpeg)
+        val pdb = ByteBuffer.allocate(78 + 8 * records.size).apply {
+            position(60); put("BOOKMOBI".toByteArray())
+            position(76); putShort(records.size.toShort())
+            var offset = capacity()
+            for (record in records) {
+                putInt(offset); putInt(0)
+                offset += record.size
+            }
+        }.array()
+        return tmp(".mobi").apply { writeBytes(pdb + header + text + jpeg) }
+    }
+
+    @Test
+    fun mobiChapterAndCoverRemainReadableDuringLruEviction() {
+        val file = mobiFixture()
+        val others = List(4) { mobiFixture() }
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            assertEquals("Fixture", MobiParser.meta(file).title)
+            val chapter = MobiParser.chapters(file).single()
+            assertEquals("Opening", chapter.title)
+            assertTrue(MobiParser.content(file, chapter.url, null).contains("Chapter body"))
+            assertContentEquals(jpeg, MobiParser.cover(file))
+            assertContentEquals(jpeg, MobiParser.image(file, "recindex:1"))
+
+            val retired = LocalBookCache.read(file, MobiReader()::readMobi) { book ->
+                worker.submit { others.forEach { assertContentEquals(jpeg, MobiParser.cover(it)) } }
+                    .get(5, TimeUnit.SECONDS)
+                assertContentEquals(jpeg, book.getCover())
+                val kf6 = book as KF6Book
+                assertTrue(kf6.getSectionText(kf6.sections.first()).contains("Chapter body"))
+                book
+            }
+            assertFailsWith<ClosedChannelException> { retired.getCover() }
+            assertContentEquals(jpeg, MobiParser.cover(file))
+        } finally {
+            worker.shutdownNow()
+            (others + file).forEach { LocalBookCache.evict(it); it.delete() }
+        }
+    }
 
     @Test
     fun parseUmd() {

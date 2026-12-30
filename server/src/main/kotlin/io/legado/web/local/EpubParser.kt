@@ -94,6 +94,7 @@ class EpubParser(file: File) : Closeable {
                 val mime = zip.getEntry("mimetype")?.let { e -> zip.getInputStream(e).use { String(it.readNBytes(64), Charsets.UTF_8) } }
                     ?.removePrefix("﻿")?.trim()
                 if (mime.equals("application/epub+zip", ignoreCase = true)) return@use true
+                if (zip.size() > MAX_ENTRIES) return@use false
                 zip.entries().asSequence().map { entryKey(it.name) }
                     .any { it.equals("META-INF/container.xml", ignoreCase = true) || it.endsWith(".opf", ignoreCase = true) }
             }
@@ -167,10 +168,10 @@ class EpubParser(file: File) : Closeable {
 
     init {
         try {
-            val list = zip.entries().toList()
-            if (list.size > MAX_ENTRIES) throw LocalBookException("EPUB 中的文件过多")
+            if (zip.size() > MAX_ENTRIES) throw LocalBookException("EPUB 中的文件过多")
             var total = 0L
-            for (e in list) {
+            val files = LinkedHashMap<String, ZipEntry>()
+            for (e in zip.entries().asSequence()) {
                 val size = e.size
                 if (size > MAX_ENTRY_SIZE) throw LocalBookException("EPUB 中有过大的文件：${e.name}")
                 if (size > 0) total += size
@@ -179,13 +180,14 @@ class EpubParser(file: File) : Closeable {
                 if (size > 1024 * 1024 && compressed > 0 && size / compressed > MAX_RATIO) {
                     throw LocalBookException("EPUB 文件异常（压缩比过高）")
                 }
+                if (!e.isDirectory) files[entryKey(e.name)] = e
             }
-            entries = list.filter { !it.isDirectory }.associateBy { entryKey(it.name) }
+            entries = files
             lowerKeys = buildMap { this@EpubParser.entries.keys.forEach { putIfAbsent(it.lowercase(), it) } }
             // 与 App 一样不强制要求 mimetype（缺失、带 BOM、内容不标准的都很常见），能找到 OPF 就按 EPUB 解析
             parsePackage()
-        } catch (e: Exception) {
-            zip.close()
+        } catch (e: Throwable) {
+            runCatching { zip.close() }.exceptionOrNull()?.let(e::addSuppressed)
             throw e
         }
     }
@@ -194,20 +196,25 @@ class EpubParser(file: File) : Closeable {
 
     // ---------------- zip 读取 ----------------
 
-    private fun readBytes(entry: ZipEntry, limit: Long = MAX_ENTRY_SIZE): ByteArray =
-        zip.getInputStream(entry).use { input ->
+    private fun readBytes(entry: ZipEntry, limit: Long = MAX_ENTRY_SIZE): ByteArray {
+        fun tooLarge(): Nothing = throw LocalBookException("EPUB 中的文件过大：${entry.name}")
+        if (entry.size > limit) tooLarge()
+        // Entry sizes contribute to the archive-wide budget, so reads must stay within them too.
+        val readLimit = if (entry.size >= 0) entry.size else limit
+        return zip.getInputStream(entry).use { input ->
             val out = java.io.ByteArrayOutputStream()
             val buf = ByteArray(64 * 1024)
             var total = 0L
             while (true) {
-                val n = input.read(buf)
+                val n = input.read(buf, 0, minOf(buf.size.toLong(), readLimit - total + 1).toInt())
                 if (n < 0) break
                 total += n
-                if (total > limit) throw LocalBookException("EPUB 中的文件过大：${entry.name}")
+                if (total > readLimit) tooLarge()
                 out.write(buf, 0, n)
             }
             out.toByteArray()
         }
+    }
 
     private fun readText(entry: ZipEntry, limit: Long = MAX_ENTRY_SIZE): String = decodeText(readBytes(entry, limit))
 

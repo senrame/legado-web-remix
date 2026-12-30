@@ -148,9 +148,11 @@ class LocalBookService(
             if (!enabled()) throw ForbiddenException("管理员已关闭本地书籍上传")
             val size = upload.length()
             if (size == 0L) throw BadRequestException("文件是空的")
-            if (size > maxBytes()) throw BadRequestException("文件过大（最大 ${settings.getInt(SettingService.LOCAL_BOOK_MAX_MB)}MB）")
+            val inputLimit = maxBytes()
+            if (size > inputLimit) throw BadRequestException("文件过大（最大 ${inputLimit / 1024 / 1024}MB）")
             val used = usedBytes(user.id)
-            if (used + size > quotaBytes()) {
+            val remainingQuota = quotaBytes() - used
+            if (size > remainingQuota) {
                 throw BadRequestException("本地书籍空间不足（已用 ${used / 1024 / 1024}MB / ${settings.getInt(SettingService.LOCAL_BOOK_QUOTA_MB)}MB）")
             }
             val displayName = originalName.substringAfterLast('/').substringAfterLast('\\').take(200).ifBlank { "未命名" }
@@ -179,7 +181,7 @@ class LocalBookService(
             val rules = if (kind == "txt") tocRules.enabled(user.id) else emptyList()
             try {
                 val parsed = try {
-                    parse(kind, upload, dest, displayName, rules, options.pdfPages)
+                    parse(kind, upload, dest, displayName, rules, options.pdfPages, inputLimit, remainingQuota)
                 } catch (e: LocalBookException) {
                     throw BadRequestException(e.message ?: "文件格式错误")
                 }
@@ -196,6 +198,7 @@ class LocalBookService(
      */
     private fun parse(
         kind: String, src: File, dest: File, displayName: String, rules: List<TxtTocRule>, pdfPages: Int?,
+        inputLimit: Long, remainingQuota: Long,
     ): Triple<Book, List<BookChapter>, String?> {
         val bookUrl = SCHEME + dest.name
         val baseName = displayName.substringBeforeLast('.')
@@ -211,13 +214,12 @@ class LocalBookService(
         }
         return when (kind) {
             "epub" -> {
-                src.copyTo(dest, overwrite = true)
-                EpubParser(dest).use { epub ->
+                EpubParser(src).use { epub ->
                     val meta = epub.metadata()
                     val chapters = epub.chapters()
                     if (chapters.isEmpty()) throw LocalBookException("EPUB 中没有章节")
                     Triple(newBook(meta.title ?: baseName, meta.author.orEmpty(), meta.intro), epubChapters(chapters, bookUrl), meta.coverPath)
-                }
+                }.also { src.copyTo(dest, overwrite = true) }
             }
             "umd" -> {
                 src.copyTo(dest, overwrite = true)
@@ -240,7 +242,7 @@ class LocalBookService(
             }
             else -> {
                 val charset = TxtParser.detectCharset(src)
-                TxtParser.convert(src, dest, charset)
+                TxtParser.convert(src, dest, charset, inputLimit, remainingQuota)
                 val (name, author) = parseTxtName(baseName)
                 val book = newBook(name, author)
                 // 自动选择目录规则，选中的规则保存在 book.tocUrl（与 App 相同）

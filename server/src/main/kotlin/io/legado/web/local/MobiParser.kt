@@ -33,39 +33,35 @@ object MobiParser {
         }
     }.getOrDefault(false)
 
-    private fun book(file: File): MobiBook = LocalBookCache.get(file) {
+    private fun open(file: File): MobiBook =
         try {
-            MobiReader().readMobi(it)
+            MobiReader().readMobi(file)
         } catch (e: Exception) {
             throw LocalBookException("不是有效的 MOBI / AZW3 文件：${e.message}")
         }
-    }
 
-    fun meta(file: File): Meta {
-        val m = book(file).metadata
-        return Meta(
+    fun meta(file: File): Meta = LocalBookCache.read(file, ::open) { mobi ->
+        val m = mobi.metadata
+        Meta(
             title = m.title,
             author = m.author.firstOrNull().orEmpty(),
             intro = m.description.takeIf { it.isNotBlank() }?.let { HtmlFormatter.formatKeepImg(it).replace(Regex("<img[^>]*>"), "").trim() },
         )
     }
 
-    fun cover(file: File): ByteArray? = runCatching { book(file).getCover() }.getOrNull()
+    fun cover(file: File): ByteArray? = runCatching { LocalBookCache.read(file, ::open, MobiBook::getCover) }.getOrNull()
 
-    fun chapters(file: File): List<Chapter> {
-        val mobi = book(file)
-        return synchronized(mobi) {
-            when (mobi) {
-                is KF8Book -> chapterList(mobi.toc, mobi.sectionIdMap[0] == null) {
-                    val section = mobi.sections.firstOrNull { it.href.isNotEmpty() } ?: return@chapterList null
-                    titleOf(mobi.getSectionText(section)) to section.href
-                }
-                is KF6Book -> chapterList(mobi.toc, mobi.sectionIdMap[0] == null) {
-                    val section = mobi.sections.firstOrNull() ?: return@chapterList null
-                    titleOf(mobi.getSectionText(section)) to section.href
-                }
-                else -> emptyList()
+    fun chapters(file: File): List<Chapter> = LocalBookCache.read(file, ::open) { mobi ->
+        when (mobi) {
+            is KF8Book -> chapterList(mobi.toc, mobi.sectionIdMap[0] == null) {
+                val section = mobi.sections.firstOrNull { it.href.isNotEmpty() } ?: return@chapterList null
+                titleOf(mobi.getSectionText(section)) to section.href
             }
+            is KF6Book -> chapterList(mobi.toc, mobi.sectionIdMap[0] == null) {
+                val section = mobi.sections.firstOrNull() ?: return@chapterList null
+                titleOf(mobi.getSectionText(section)) to section.href
+            }
+            else -> emptyList()
         }
     }
 
@@ -97,8 +93,7 @@ object MobiParser {
         val u = url.removePrefix(PREFIX)
         if (u.startsWith("skip:")) return ""
         val next = nextUrl?.removePrefix(PREFIX)?.removePrefix("skip:").orEmpty()
-        val mobi = book(file)
-        val html = synchronized(mobi) {
+        val html = LocalBookCache.read(file, ::open) { mobi ->
             when (mobi) {
                 is KF8Book -> contentKF8(mobi, u, next)
                 is KF6Book -> contentKF6(mobi, u, next)
@@ -161,16 +156,13 @@ object MobiParser {
     private val embedRegex = Regex("kindle:embed:\\w+(\\?mime=[\\w/+.-]+)?")
 
     /** 书内图片（KF6：recindex:N；KF8：kindle:embed:…） */
-    fun image(file: File, href: String): ByteArray? {
-        val mobi = book(file)
-        return synchronized(mobi) {
-            runCatching {
-                when (mobi) {
-                    is KF8Book -> mobi.getResourceByHref(href)
-                    is KF6Book -> mobi.getResourceByHref(href)
-                    else -> null
-                }
-            }.getOrNull()
-        }
+    fun image(file: File, href: String): ByteArray? = LocalBookCache.read(file, ::open) { mobi ->
+        runCatching {
+            when (mobi) {
+                is KF8Book -> mobi.getResourceByHref(href)
+                is KF6Book -> mobi.getResourceByHref(href)
+                else -> null
+            }
+        }.getOrNull()
     }
 }

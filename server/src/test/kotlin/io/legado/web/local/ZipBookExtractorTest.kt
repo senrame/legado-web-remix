@@ -98,13 +98,57 @@ class ZipBookExtractorTest {
     }
 
     @Test fun bytesReadFromRejectedFilesCountTowardsTotalLimit() {
+        val short = "A quiet morning\n".repeat(96).toByteArray() // 1.5 KiB, below the TXT import minimum
+        val valid = book.toByteArray()
         val archive = zip("rejected.zip") {
-            add("large.txt", ByteArray(128 * 1024))
-            add("book.txt", book.toByteArray())
+            add("note.txt", short)
+            add("book.txt", valid)
         }
-        val (got, skipped) = run(archive, maxFile = 32L * 1024, maxTotal = 40L * 1024)
+        // Both probes and the book would fit if the rejected note's extraction were refunded.
+        val (got, skipped) = run(archive, maxTotal = 2 * 1024L + valid.size)
         assertTrue(got.isEmpty())
-        assertEquals(listOf("large.txt", "book.txt"), skipped.map { it.name })
+        assertEquals(listOf(
+            ZipBookExtractor.Skipped("note.txt", "文件太小，可能是说明文件"),
+            ZipBookExtractor.Skipped("book.txt", "压缩包解压后过大"),
+        ), skipped)
+        assertTrue(work.listFiles().isNullOrEmpty())
+    }
+
+    @Test fun rejectsDeclaredOversizeAfterOnlyTheProbeAndContinuesWithinBudget() {
+        val valid = book.toByteArray()
+        val archive = zip("oversize.zip") {
+            add("long.txt", "A quiet morning\n".repeat(2000).toByteArray())
+            add("book.txt", valid)
+        }
+        val budget = 2 * 1024L + valid.size // Two probes and one full extraction.
+        val (got, skipped) = run(archive, maxFile = valid.size.toLong(), maxTotal = budget)
+        assertEquals(listOf("book.txt"), got.map { it.name })
+        assertEquals(valid.size.toLong(), got.single().size)
+        assertEquals(listOf("long.txt"), skipped.map { it.name })
+        assertTrue(skipped.single().reason.startsWith("文件过大"))
+
+        val (tooTight, tightSkipped) = run(archive, maxFile = valid.size.toLong(), maxTotal = budget - 1)
+        assertTrue(tooTight.isEmpty())
+        assertEquals(skipped + ZipBookExtractor.Skipped("book.txt", "压缩包解压后过大"), tightSkipped)
+        assertTrue(work.listFiles().isNullOrEmpty())
+    }
+
+    @Test fun chargesOnlyBytesReturnedByShortIgnoredProbe() {
+        val note = "Notes for the reader.".toByteArray()
+        val valid = book.toByteArray()
+        val archive = zip("short-probe.zip") {
+            add("notes.md", note)
+            add("book.txt", valid)
+        }
+        val budget = note.size + 1024L + valid.size
+        val (got, skipped) = run(archive, maxTotal = budget)
+        assertEquals(listOf("book.txt"), got.map { it.name })
+        assertTrue(skipped.isEmpty())
+
+        val (tooTight, tightSkipped) = run(archive, maxTotal = budget - 1)
+        assertTrue(tooTight.isEmpty())
+        assertEquals(listOf(ZipBookExtractor.Skipped("book.txt", "压缩包解压后过大")), tightSkipped)
+        assertTrue(work.listFiles().isNullOrEmpty())
     }
 
     @Test fun nestedArchivesAreNotExtracted() {

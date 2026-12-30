@@ -18,11 +18,11 @@ class MobiReader {
 
     /** 服务端移植：参数从 ParcelFileDescriptor 改为文件；解析失败时关闭文件 */
     fun readMobi(file: File): MobiBook {
-        val pdbFile = PDBFile(RandomAccessFile(file, "r").channel)
+        val input = RandomAccessFile(file, "r")
         return try {
-            readMobi(pdbFile)
+            readMobi(PDBFile(input.channel))
         } catch (e: Throwable) {
-            pdbFile.close()
+            runCatching { input.close() }.exceptionOrNull()?.let(e::addSuppressed)
             throw e
         }
     }

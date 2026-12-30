@@ -35,7 +35,7 @@ class ZipBookExtractor(
     private val workDir: File,
     /** 单个文件的上限（与直接上传相同） */
     private val maxFileBytes: Long,
-    /** 解压总量的上限 */
+    /** 解压总量的上限（包含格式识别读取的字节） */
     private val maxTotalBytes: Long,
 ) {
     data class Skipped(val name: String, val reason: String)
@@ -66,8 +66,18 @@ class ZipBookExtractor(
     private enum class Kind { BOOK, TEXT, PDF, ARCHIVE }
 
     /** 读文件头判断：EPUB/zip、MOBI、UMD、PDF、RAR/7z；没有特征的按扩展名，只有 .txt（或没有扩展名）当作文本 */
-    private fun classify(zip: ZipFile, entry: ZipEntry, name: String): Kind? {
-        val head = zip.getInputStream(entry).use { it.readNBytes(1024) }
+    private fun classify(zip: ZipFile, entry: ZipEntry, name: String, budget: Long, account: (Int) -> Unit): Kind? {
+        val head = zip.getInputStream(entry).use { input ->
+            val buffer = ByteArray(minOf(1024L, budget).toInt())
+            var read = 0
+            while (read < buffer.size) {
+                val n = input.read(buffer, read, buffer.size - read)
+                if (n < 0) break
+                account(n)
+                read += n
+            }
+            if (read == buffer.size) buffer else buffer.copyOf(read)
+        }
         fun at(vararg sig: Int) = head.size >= sig.size && sig.indices.all { (head[it].toInt() and 0xFF) == sig[it] }
         return when {
             at(0x50, 0x4B, 0x03, 0x04) -> Kind.BOOK // EPUB（是不是 EPUB 解压后再判断）
@@ -83,18 +93,20 @@ class ZipBookExtractor(
     /** 解压一个条目到 [dest]，边读边计数（不信任包里声明的大小） */
     private fun extract(zip: ZipFile, entry: ZipEntry, dest: File, budget: Long, account: (Int) -> Unit) {
         val limit = minOf(maxFileBytes, budget)
+        fun tooLarge(size: Long): Nothing = throw TooLarge(
+            if (size > maxFileBytes) "文件过大（最大 ${maxFileBytes / 1024 / 1024}MB）" else "压缩包解压后过大",
+        )
+        if (entry.size > limit) tooLarge(entry.size)
         var total = 0L
         zip.getInputStream(entry).use { input ->
             dest.outputStream().use { out ->
                 val buf = ByteArray(64 * 1024)
                 while (true) {
-                    val n = input.read(buf)
+                    val n = input.read(buf, 0, minOf(buf.size.toLong(), limit - total + 1).toInt())
                     if (n < 0) break
                     account(n)
                     total += n
-                    if (total > limit) {
-                        throw TooLarge(if (total > maxFileBytes) "文件过大（最大 ${maxFileBytes / 1024 / 1024}MB）" else "压缩包解压后过大")
-                    }
+                    if (total > limit) tooLarge(total)
                     val compressed = entry.compressedSize
                     if (total > RATIO_CHECK_AFTER && compressed > 0 && total / compressed > MAX_RATIO) {
                         throw TooLarge("文件异常（压缩比过高）")
@@ -127,7 +139,7 @@ class ZipBookExtractor(
                 if (name.isBlank()) continue
                 if (used >= maxTotalBytes) { skipped += Skipped(name, "压缩包解压后过大"); break }
                 val kind = try {
-                    classify(zip, entry, name)
+                    classify(zip, entry, name, maxTotalBytes - used) { used += it }
                 } catch (e: Exception) {
                     // 加密（JDK 不支持）、损坏的条目
                     skipped += Skipped(name, if (e.message?.contains("encrypt", true) == true) "加密的文件，无法解压" else "无法读取（文件损坏）")

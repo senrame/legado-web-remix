@@ -74,7 +74,9 @@ class LocalBookCompatTest {
             val bytes = txt.toByteArray(Charset.forName(cs))
             f.writeBytes(if (bom) byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + bytes else bytes)
             val c = TxtParser.detectCharset(f)
-            assertEquals(txt, String(f.readBytes(), c).removePrefix("﻿"), "TXT $label：识别为 $c 后乱码")
+            val converted = File(dir, "normalized.txt")
+            TxtParser.convert(f, converted, c, 1024 * 1024L, 1024 * 1024L)
+            assertEquals(txt, converted.readText(), "TXT $label：识别为 $c 后乱码")
         }
         // 二进制文件仍应被拒绝
         val rnd = java.util.Random(1)

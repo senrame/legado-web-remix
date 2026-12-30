@@ -6,6 +6,8 @@ import io.legado.app.data.entities.TxtTocRule
 import io.legado.app.lib.icu4j.CharsetDetector
 import io.legado.app.model.localBook.TextFile
 import java.io.File
+import java.io.FilterInputStream
+import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
@@ -127,10 +129,72 @@ object TxtParser {
     }
 
     /** 把 [src] 转为 UTF-8（无 BOM、换行统一为 \n）保存到 [dest] */
-    fun convert(src: File, dest: File, charset: Charset) {
-        val text = String(src.readBytes(), charset).removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n')
-        if (text.isBlank()) throw LocalBookException("文件是空的")
-        dest.writeText(text, Charsets.UTF_8)
+    fun convert(src: File, dest: File, charset: Charset, maxInputBytes: Long, maxStoredBytes: Long) {
+        fun inputTooLarge(): Nothing = throw LocalBookException("文件过大（最大 ${maxInputBytes / 1024 / 1024}MB）")
+        if (src.length() > maxInputBytes) inputTooLarge()
+        val input = object : FilterInputStream(src.inputStream()) {
+            private var remaining = maxInputBytes
+
+            private fun account(count: Int) {
+                if (count > remaining) inputTooLarge()
+                remaining -= count
+            }
+
+            override fun read() = super.read().also { if (it >= 0) account(1) }
+
+            override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+                if (length == 0) return 0
+                val request = 1 + minOf(length - 1L, remaining).toInt()
+                return super.read(bytes, offset, request).also { if (it > 0) account(it) }
+            }
+        }
+        input.reader(charset).use { reader ->
+            dest.outputStream().use { file ->
+                val limited = object : OutputStream() {
+                    private var remaining = maxStoredBytes
+
+                    private fun reserve(count: Int) {
+                        if (count > remaining) throw LocalBookException("本地书籍空间不足")
+                        remaining -= count
+                    }
+
+                    override fun write(byte: Int) {
+                        reserve(1)
+                        file.write(byte)
+                    }
+
+                    override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                        reserve(length)
+                        file.write(bytes, offset, length)
+                    }
+                }
+                limited.writer(Charsets.UTF_8).use { writer ->
+                    val buffer = CharArray(8192)
+                    var first = true
+                    var afterCr = false
+                    var hasText = false
+                    while (true) {
+                        val count = reader.read(buffer)
+                        if (count < 0) break
+                        var end = 0
+                        for (i in 0 until count) {
+                            val c = buffer[i]
+                            if (first) {
+                                first = false
+                                if (c == '\uFEFF') continue
+                            }
+                            val skipLf = afterCr && c == '\n'
+                            afterCr = c == '\r'
+                            if (skipLf) continue
+                            if (!hasText && !c.isWhitespace()) hasText = true
+                            buffer[end++] = if (afterCr) '\n' else c
+                        }
+                        writer.write(buffer, 0, end)
+                    }
+                    if (!hasText) throw LocalBookException("文件是空的")
+                }
+            }
+        }
     }
 
     /**

@@ -168,7 +168,7 @@ class LocalBookParserTest {
         val charset = TxtParser.detectCharset(src)
         assertEquals("GB18030", charset.name())
         val dest = tmp(".txt")
-        TxtParser.convert(src, dest, charset)
+        TxtParser.convert(src, dest, charset, src.length(), 1024L * 1024)
         val (book, chapters) = split(dest)
         // 与 App 相同：第一章之前有内容时单独作为“前言”，同时作为简介
         assertEquals(listOf("前言", "第1章 标题1", "第2章 标题2", "第3章 标题3", "第4章 标题4", "第5章 标题5"), chapters.map { it.title })
@@ -193,6 +193,19 @@ class LocalBookParserTest {
         // UTF-8 文件
         val utf8 = tmp(".txt").apply { writeText(text) }
         assertEquals(Charsets.UTF_8, TxtParser.detectCharset(utf8))
+    }
+
+    @Test
+    fun convertsTxtAcrossBufferBoundaries() {
+        val source = "\uFEFF" + "x".repeat(8190) + "\r\n第一章😀\r正文\n末尾\r"
+        val expected = "x".repeat(8190) + "\n第一章😀\n正文\n末尾\n"
+        val src = tmp(".txt").apply { writeText(source, Charsets.UTF_16LE) }
+        val dest = tmp(".txt")
+        val charset = TxtParser.detectCharset(src)
+        TxtParser.convert(src, dest, charset, src.length(), expected.toByteArray().size.toLong())
+        assertEquals(expected, dest.readText())
+        assertFailsWith<LocalBookException> { TxtParser.convert(src, dest, charset, src.length() - 1, 1024L * 1024) }
+        assertEquals(expected, dest.readText())
     }
 
     @Test
