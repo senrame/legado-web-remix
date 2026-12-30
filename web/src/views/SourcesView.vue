@@ -154,12 +154,28 @@ onActivated(() => {
 })
 
 const {
-  groups, showGroups, groupStats, renaming, renameInput, doRenameGroup, deleteGroup,
+  groups, showGroups, groupStats, filteredGroupStats, groupSearch, groupSort,
+  selectedGroups, groupBusy, singleGroupCount, disabledGroupCount, junkGroupCount,
+  toggleGroupSelect, selectGroupsMatching, selectAllFilteredGroups, clearSelectedGroups,
+  batchDeleteGroups, showMergeGroup, mergeTarget, openMergeGroup, doMergeGroups,
+  renaming, renameInput, doRenameGroup, deleteGroup,
 } = useSourceGroups({ sources, group, reload: load, message, dialog })
 
 const {
-  showImport, importTab, importUrl, importText, importFile, importing, previewItems, previewSelected, doImport, onFile,
+  showImport, importTab, importUrl, importText, importFile, importGroupMode, importCustomGroup,
+  importing, previewItems, previewSelected, doImport, onFile,
 } = useSourceImport({ reload: load, message, dialog })
+
+const groupSortOptions = computed(() => [
+  { label: t('按名称'), value: 'name' },
+  { label: t('书源少→多'), value: 'countAsc' },
+  { label: t('书源多→少'), value: 'countDesc' },
+])
+const importGroupModeOptions = computed(() => [
+  { label: t('保留原分组'), value: 'keep' },
+  { label: t('替换为统一分组'), value: 'replace' },
+  { label: t('清空原分组'), value: 'clear' },
+])
 
 const filtered = computed(() => {
   const k = debouncedKeyword.value.trim().toLowerCase()
@@ -315,7 +331,7 @@ function sourceActions(s: SourceSummary): SourceAction[] {
   return actions
 }
 
-const typeNames = [t('文本'), t('音频'), t('图片'), t('文件')]
+const typeNames = [t('文本'), t('音频'), t('图片'), t('文件'), t('视频')]
 
 /** 书源来自订阅时显示订阅名（可能多个），否则显示添加者 */
 function ownerTags(s: SourceSummary) {
@@ -648,6 +664,17 @@ function onMoreMenu(key: string) {
           <n-input v-else v-model:value="importText" type="textarea" :autosize="{ minRows: 6, maxRows: 14 }" :placeholder="t('粘贴书源 JSON')" class="mono" style="margin-top: 10px" />
         </n-tab-pane>
       </n-tabs>
+      <div v-if="importTab !== 'url' || previewItems" class="import-group-bar">
+        <span class="muted small">{{ t('分组处理') }}</span>
+        <n-select v-model:value="importGroupMode" size="small" :options="importGroupModeOptions" style="width: 150px" />
+        <n-input
+          v-if="importGroupMode === 'replace'"
+          v-model:value="importCustomGroup"
+          size="small"
+          :placeholder="t('输入统一分组名')"
+          style="flex: 1; min-width: 140px"
+        />
+      </div>
       <template #footer>
         <n-space justify="space-between" align="center">
           <span />
@@ -668,28 +695,93 @@ function onMoreMenu(key: string) {
     </n-modal>
 
     <!-- 分组管理 -->
-    <n-modal v-model:show="showGroups" preset="card" :title="t('分组管理')" style="max-width: 520px">
+    <n-modal v-model:show="showGroups" preset="card" :title="t('分组管理 ({0})', [groupStats.length])" style="max-width: 600px">
       <n-empty v-if="!groupStats.length" :description="t('暂无分组')" style="padding: 24px 0" />
-      <div v-for="g in groupStats" :key="g.name" class="group-row">
-        <div class="group-main">
-          <n-input v-if="renaming === g.name" v-model:value="renameInput" size="small" autofocus
-            @keyup.enter="doRenameGroup" @keyup.esc="renaming = null" />
-          <template v-else>
-            <b class="ellipsis">{{ g.name }}</b>
-            <span class="muted small">{{ t('{0} 个书源，已启用 {1}', [g.total, g.enabled]) }}</span>
-          </template>
+      <template v-else>
+        <div class="group-tools">
+          <n-input v-model:value="groupSearch" size="small" clearable :placeholder="t('搜索分组名')" style="flex: 1; min-width: 140px">
+            <template #prefix><n-icon :component="SearchOutline" /></template>
+          </n-input>
+          <n-select v-model:value="groupSort" size="small" :options="groupSortOptions" style="width: 126px" />
         </div>
-        <n-space :size="6" :wrap="false">
-          <template v-if="renaming === g.name">
-            <n-button size="small" type="primary" @click="doRenameGroup">{{ t('确定') }}</n-button>
-            <n-button size="small" @click="renaming = null">{{ t('取消') }}</n-button>
-          </template>
-          <template v-else>
-            <n-button size="small" @click="group = g.name; showGroups = false">{{ t('筛选') }}</n-button>
-            <n-button size="small" :disabled="!g.editable" @click="renaming = g.name; renameInput = g.name">{{ t('重命名') }}</n-button>
-            <n-button size="small" type="error" ghost :disabled="!g.editable" @click="deleteGroup(g.name)">{{ t('删除') }}</n-button>
-          </template>
-        </n-space>
+        <div class="group-quick">
+          <n-button size="tiny" secondary @click="selectAllFilteredGroups">{{ t('全选当前') }}</n-button>
+          <n-button size="tiny" secondary :disabled="!singleGroupCount" @click="selectGroupsMatching((g) => g.total <= 1)">
+            {{ t('单源分组 ({0})', [singleGroupCount]) }}
+          </n-button>
+          <n-button size="tiny" secondary :disabled="!disabledGroupCount" @click="selectGroupsMatching((g) => g.enabled === 0)">
+            {{ t('全禁用 ({0})', [disabledGroupCount]) }}
+          </n-button>
+          <n-button size="tiny" secondary :disabled="!junkGroupCount" @click="selectGroupsMatching((g) => /(失效|超时|错误|异常|失败|挂了|待修|测试|无效|废弃|校验|403|404)/i.test(g.name))">
+            {{ t('疑似失效/临时 ({0})', [junkGroupCount]) }}
+          </n-button>
+          <n-button v-if="selectedGroups.size" size="tiny" quaternary @click="clearSelectedGroups">{{ t('清空勾选') }}</n-button>
+        </div>
+        <div class="group-list">
+          <n-empty v-if="!filteredGroupStats.length" :description="t('没有匹配的分组')" style="padding: 20px 0" />
+          <div v-for="g in filteredGroupStats" :key="g.name" class="group-row">
+            <n-checkbox
+              :checked="selectedGroups.has(g.name)"
+              :disabled="!g.editable"
+              @update:checked="(v: boolean) => toggleGroupSelect(g.name, v)"
+            />
+            <div class="group-main">
+              <n-input v-if="renaming === g.name" v-model:value="renameInput" size="small" autofocus
+                @keyup.enter="doRenameGroup" @keyup.esc="renaming = null" />
+              <template v-else>
+                <b class="ellipsis">{{ g.name }}</b>
+                <span class="muted small">{{ t('{0} 个书源，已启用 {1}', [g.total, g.enabled]) }}</span>
+              </template>
+            </div>
+            <n-space :size="6" :wrap="false">
+              <template v-if="renaming === g.name">
+                <n-button size="small" type="primary" @click="doRenameGroup">{{ t('确定') }}</n-button>
+                <n-button size="small" @click="renaming = null">{{ t('取消') }}</n-button>
+              </template>
+              <template v-else>
+                <n-button size="small" @click="group = g.name; showGroups = false">{{ t('筛选') }}</n-button>
+                <n-button size="small" :disabled="!g.editable" @click="renaming = g.name; renameInput = g.name">{{ t('重命名') }}</n-button>
+                <n-button size="small" type="error" ghost :disabled="!g.editable" @click="deleteGroup(g.name)">{{ t('删除') }}</n-button>
+              </template>
+            </n-space>
+          </div>
+        </div>
+      </template>
+      <template v-if="groupStats.length" #footer>
+        <div class="group-footer">
+          <span class="muted small">{{ selectedGroups.size ? t('已勾选 {0} 个分组（移除仅删分组标签，不删书源）', [selectedGroups.size]) : t('可多选分组进行批量合并或一键清理') }}</span>
+          <n-space :size="8" :wrap="false">
+            <n-button size="small" :disabled="!selectedGroups.size || groupBusy" @click="openMergeGroup">
+              {{ t('合并所选 ({0})', [selectedGroups.size]) }}
+            </n-button>
+            <n-button size="small" type="error" ghost :disabled="!selectedGroups.size || groupBusy" :loading="groupBusy" @click="batchDeleteGroups">
+              {{ t('批量移除 ({0})', [selectedGroups.size]) }}
+            </n-button>
+          </n-space>
+        </div>
+      </template>
+    </n-modal>
+
+    <!-- 合并分组 -->
+    <n-modal
+      v-model:show="showMergeGroup"
+      preset="dialog"
+      :title="t('合并 {0} 个分组到', [selectedGroups.size])"
+      :positive-text="t('合并')"
+      :negative-text="t('取消')"
+      :loading="groupBusy"
+      @positive-click="doMergeGroups"
+    >
+      <n-input v-model:value="mergeTarget" :placeholder="t('输入已有或新的目标分组名')" @keyup.enter="doMergeGroups" />
+      <div v-if="groups.length" class="merge-chips">
+        <button
+          v-for="name in groups.slice(0, 24)"
+          :key="name"
+          type="button"
+          class="merge-chip"
+          :class="{ active: mergeTarget.trim() === name }"
+          @click="mergeTarget = name"
+        >{{ name }}</button>
       </div>
     </n-modal>
 
@@ -762,5 +854,74 @@ function onMoreMenu(key: string) {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.group-tools {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.group-quick {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.group-list {
+  max-height: min(54vh, 420px);
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.group-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.import-group-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--n-border-color, rgba(128, 128, 128, 0.15));
+}
+
+.merge-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.merge-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--n-border-color, rgba(128, 128, 128, 0.25));
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.merge-chip.active {
+  border-color: var(--n-primary-color, #18a058);
+  color: var(--n-primary-color, #18a058);
+}
+
+.merge-chip:focus-visible {
+  outline: 2px solid CanvasText;
+  outline-offset: 2px;
 }
 </style>

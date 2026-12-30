@@ -15,14 +15,14 @@ export function showSourceToast(message: MessageApi, text: string) {
 }
 
 /**
- * 处理书源脚本产生的副作用：提示、打开网页、复制文本
+ * 处理书源脚本产生的副作用：提示、打开网页、复制文本、图片预览
  */
 export function useScriptEffects() {
   const message = useMessage()
   /** 书源请求打开的网页（弹窗被浏览器拦截时让用户手动点击） */
   const openLinks = ref<string[]>([])
 
-  async function apply(r: Partial<ActionResult> | null | undefined) {
+  async function apply(r: Partial<ActionResult> | null | undefined, origin?: string) {
     if (!r) return
     r.messages?.forEach((m) => m && showSourceToast(message, m))
     if (r.openUrls?.length) {
@@ -31,6 +31,12 @@ export function useScriptEffects() {
     }
     if (r.clipboard) {
       ;(await copyText(r.clipboard)) ? message.success(t('已复制到剪贴板')) : message.warning(t('请手动复制：{0}', [r.clipboard]))
+    }
+    if (r.photos?.length) {
+      const photoUrl = r.photos[r.photos.length - 1]
+      if (photoUrl) {
+        window.dispatchEvent(new CustomEvent('legado:show-photo', { detail: { url: photoUrl, origin: origin || '' } }))
+      }
     }
   }
 

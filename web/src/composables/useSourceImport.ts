@@ -15,7 +15,7 @@ export function showImportResult(r: ImportResult, message: MessageApi, dialog: D
 }
 
 /**
- * 书源导入：链接预览勾选、粘贴/文件导入。
+ * 书源导入：链接预览勾选、粘贴/文件导入，支持导入时统一处理分组。
  * reload 由调用方提供，负责刷新书源列表。
  */
 export function useSourceImport(options: {
@@ -31,16 +31,28 @@ export function useSourceImport(options: {
   const importText = ref('')
   const importFile = ref<{ name: string; text: string } | null>(null)
   const importPublic = ref(false)
+  const importGroupMode = ref<'keep' | 'replace' | 'clear'>('keep')
+  const importCustomGroup = ref('')
   const importing = ref(false)
   /** 链接导入：先下载并列出书源，勾选后再导入 */
   const previewItems = ref<ImportPreviewItem[] | null>(null)
   const previewSelected = ref(new Set<number>())
 
   watch(showImport, (v) => {
-    if (!v) { previewItems.value = null; importFile.value = null }
+    if (!v) {
+      previewItems.value = null
+      importFile.value = null
+      importGroupMode.value = 'keep'
+      importCustomGroup.value = ''
+    }
   })
 
   async function doImport() {
+    if (importGroupMode.value === 'replace') {
+      const g = importCustomGroup.value.trim()
+      if (!g) return message.warning(t('请输入统一分组名'))
+      if (/[,;，；]/.test(g)) return message.warning(t('分组名不能包含逗号或分号'))
+    }
     importing.value = true
     try {
       let r: ImportResult
@@ -52,15 +64,17 @@ export function useSourceImport(options: {
         previewSelected.value = new Set(items.map((_, i) => i))
         return
       }
+      const mode = importGroupMode.value
+      const custom = mode === 'replace' ? importCustomGroup.value.trim() : null
       if (importTab.value === 'url') {
         const items = previewItems.value ?? []
         const picked = items.filter((_, i) => previewSelected.value.has(i))
         if (!picked.length) return message.warning(t('请先勾选书源'))
-        r = await sourceApi.importText(`[${picked.map((i) => i.json).join(',')}]`, importPublic.value)
+        r = await sourceApi.importText(`[${picked.map((i) => i.json).join(',')}]`, importPublic.value, mode, custom)
       } else {
         const text = importFile.value?.text ?? importText.value
         if (!text.trim()) return message.warning(t('请粘贴书源 JSON'))
-        r = await sourceApi.importText(text, importPublic.value)
+        r = await sourceApi.importText(text, importPublic.value, mode, custom)
       }
       showImportResult(r, message, dialog)
       showImport.value = false
@@ -81,7 +95,18 @@ export function useSourceImport(options: {
   }
 
   return {
-    showImport, importTab, importUrl, importText, importFile, importPublic, importing,
-    previewItems, previewSelected, doImport, onFile,
+    showImport,
+    importTab,
+    importUrl,
+    importText,
+    importFile,
+    importPublic,
+    importGroupMode,
+    importCustomGroup,
+    importing,
+    previewItems,
+    previewSelected,
+    doImport,
+    onFile,
   }
 }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import {
-  NAlert, NButton, NCheckbox, NEmpty, NIcon, NInput, NModal, NSpace, NTag,
+  NAlert, NButton, NCheckbox, NEmpty, NIcon, NInput, NModal, NSelect, NSpace, NTag,
   useDialog, useMessage,
 } from 'naive-ui'
 import { AddOutline, RefreshOutline } from '@vicons/ionicons5'
@@ -32,8 +32,26 @@ const subsLoading = ref(false)
 const subsError = ref('')
 const showSub = ref(false)
 const editingSub = ref<number | null>(null)
-const subForm = ref({ name: '', url: '', isPublic: false, autoUpdate: true })
+const subForm = ref<{
+  name: string
+  url: string
+  isPublic: boolean
+  autoUpdate: boolean
+  groupMode: 'keep' | 'replace' | 'clear'
+  customGroup: string
+}>({ name: '', url: '', isPublic: false, autoUpdate: true, groupMode: 'keep', customGroup: '' })
 const refreshingSub = ref<number | null>(null)
+const groupModeOptions = computed(() => [
+  { label: t('保留原分组'), value: 'keep' },
+  { label: t('替换为统一分组'), value: 'replace' },
+  { label: t('清空原分组'), value: 'clear' },
+])
+
+function groupPolicyLabel(s: Subscription): string | null {
+  if (s.groupMode === 'clear') return t('清空分组')
+  if (s.groupMode === 'replace') return t('分组：{0}', [s.customGroup?.trim() || s.name])
+  return null
+}
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error)
@@ -90,24 +108,43 @@ function warnReloadFailure(error: string | null) {
 
 async function addSub() {
   if (!subForm.value.url.trim()) return message.warning(t('请输入订阅链接'))
+  if (subForm.value.groupMode === 'replace' && /[,;，；]/.test(subForm.value.customGroup)) {
+    return message.warning(t('分组名不能包含逗号或分号'))
+  }
+  const payload = {
+    name: subForm.value.name,
+    url: subForm.value.url,
+    isPublic: subForm.value.isPublic,
+    autoUpdate: subForm.value.autoUpdate,
+    groupMode: subForm.value.groupMode,
+    customGroup: subForm.value.groupMode === 'replace' ? (subForm.value.customGroup.trim() || null) : null,
+  }
   const editing = editingSub.value !== null
   try {
-    if (editingSub.value !== null) await subscriptionApi.update(editingSub.value, subForm.value)
-    else await subscriptionApi.create(subForm.value)
+    if (editingSub.value !== null) await subscriptionApi.update(editingSub.value, payload)
+    else await subscriptionApi.create(payload)
   } catch (error: unknown) {
     message.error(errorMessage(error))
     return
   }
   showSub.value = false
-  subForm.value = { name: '', url: '', isPublic: false, autoUpdate: true }
+  subForm.value = { name: '', url: '', isPublic: false, autoUpdate: true, groupMode: 'keep', customGroup: '' }
   message.success(editing ? t('已保存') : t('订阅已添加并完成首次同步'))
   warnReloadFailure(await reloadAfterMutation(true))
 }
 
 function editSub(s?: Subscription) {
   editingSub.value = s?.id ?? null
-  subForm.value = s ? { name: s.name, url: s.url, isPublic: s.isPublic, autoUpdate: s.autoUpdate }
-    : { name: '', url: '', isPublic: false, autoUpdate: true }
+  subForm.value = s
+    ? {
+        name: s.name,
+        url: s.url,
+        isPublic: s.isPublic,
+        autoUpdate: s.autoUpdate,
+        groupMode: s.groupMode ?? 'keep',
+        customGroup: s.customGroup ?? '',
+      }
+    : { name: '', url: '', isPublic: false, autoUpdate: true, groupMode: 'keep', customGroup: '' }
   showSub.value = true
 }
 
@@ -165,6 +202,7 @@ onMounted(loadSubs)
         <b>{{ s.name }}</b>
         <n-tag v-if="s.isPublic" size="tiny" type="info" :bordered="false" style="margin-left: 6px">{{ t('公共') }}</n-tag>
         <n-tag v-if="s.autoUpdate" size="tiny" :bordered="false" style="margin-left: 6px">{{ t('自动更新') }}</n-tag>
+        <n-tag v-if="groupPolicyLabel(s)" size="tiny" type="warning" :bordered="false" style="margin-left: 6px">{{ groupPolicyLabel(s) }}</n-tag>
       </div>
       <div class="muted small ellipsis">{{ s.url }}</div>
       <div class="muted small">{{ formatTime(s.lastUpdateAt) }} · {{ s.lastResult || t('未同步') }}</div>
@@ -183,6 +221,17 @@ onMounted(loadSubs)
       <n-input v-model:value="subForm.name" :placeholder="t('名称（可选）')" />
       <n-input v-model:value="subForm.url" placeholder="https://example.com/bookSource.json" :input-props="{ 'aria-label': t('订阅链接') }" />
       <p class="muted small">{{ t('订阅链接需返回书源 JSON；开启自动更新后每天刷新一次。') }}</p>
+      <div class="sub-group-row">
+        <span class="muted small">{{ t('导入分组') }}</span>
+        <n-select v-model:value="subForm.groupMode" size="small" :options="groupModeOptions" style="flex: 1" />
+      </div>
+      <n-input
+        v-if="subForm.groupMode === 'replace'"
+        v-model:value="subForm.customGroup"
+        size="small"
+        :placeholder="t('目标分组名（留空默认使用订阅名称）')"
+      />
+      <p v-if="subForm.groupMode !== 'keep'" class="muted small">{{ t('每次同步都会应用此规则，避免订阅反复导入杂乱分组。') }}</p>
       <n-checkbox v-model:checked="subForm.autoUpdate">{{ t('自动更新') }}</n-checkbox>
       <n-checkbox v-if="isAdmin" v-model:checked="subForm.isPublic">{{ t('导入为公共书源') }}</n-checkbox>
     </n-space>
@@ -219,5 +268,11 @@ onMounted(loadSubs)
   display: flex;
   flex-direction: column;
   gap: 3px;
+}
+
+.sub-group-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 </style>

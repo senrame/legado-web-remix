@@ -3,7 +3,7 @@ import { ref } from 'vue'
 import { NButton, NIcon, NSlider } from 'naive-ui'
 import {
   ArrowBackOutline, ListOutline, SettingsOutline, RefreshOutline, SwapHorizontalOutline, InformationCircleOutline,
-  ContractOutline, ExpandOutline, HeadsetOutline,
+  ContractOutline, ExpandOutline, HeadsetOutline, ExtensionPuzzleOutline,
 } from '@vicons/ionicons5'
 import type { Book, Chapter } from '@/api/types'
 import { t } from '@/i18n'
@@ -41,6 +41,7 @@ const emit = defineEmits<{
   readAloud: []
   fullscreen: []
   night: []
+  customButton: []
 }>()
 
 /** 拖动章节进度条时只显示目标章节，松开后再跳转 */
@@ -74,6 +75,9 @@ function onDragEnd() {
       </div>
       <n-button quaternary circle :title="reloading ? t('正在刷新…') : t('刷新本章')" :disabled="reloading" @click="$emit('reload')">
         <template #icon><n-icon :component="RefreshOutline" :class="{ spinning: reloading }" /></template>
+      </n-button>
+      <n-button v-if="book?.hasCustomButton && !book?.isLocal" quaternary circle :title="t('书源功能')" @click="$emit('customButton')">
+        <template #icon><n-icon :component="ExtensionPuzzleOutline" /></template>
       </n-button>
       <n-button quaternary circle :title="t('换源')" @click="$emit('changeSource')">
         <template #icon><n-icon :component="SwapHorizontalOutline" /></template>

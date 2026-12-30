@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref, watch } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { onBeforeRouteLeave } from 'vue-router'
 import {
   NAlert, NButton, NDataTable, NIcon, NInput, NInputNumber, NModal, NRadioButton, NRadioGroup,
   NSelect, NSpace, NSwitch, NTabs, NTabPane, useDialog, useMessage, type DataTableColumns,
@@ -108,14 +109,58 @@ function removeProxy(i: number) {
   setProxyList(proxyList.value.filter((_, j) => j !== i))
 }
 
+const testingProxy = ref<Record<number, boolean>>({})
+async function testProxy(i: number, url: string) {
+  const trimmed = url.trim()
+  if (!trimmed) {
+    message.warning(t('请先填写代理地址'))
+    return
+  }
+  testingProxy.value[i] = true
+  try {
+    const r = await adminApi.testProxy(trimmed)
+    message.success(t('代理连接正常：{0}://{1}:{2}（{3}ms）', [r.type.toLowerCase(), r.host, r.port, r.ms]))
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    testingProxy.value[i] = false
+  }
+}
+
 function resetSettings() {
   settings.value = JSON.parse(savedSettings.value)
 }
 
+function onBeforeUnload(e: BeforeUnloadEvent) {
+  if (!dirty.value) return
+  e.preventDefault()
+  e.returnValue = ''
+}
+
+onBeforeRouteLeave(() => {
+  if (!dirty.value) return true
+  return new Promise<boolean>((resolve) => {
+    dialog.warning({
+      title: t('有未保存的设置'),
+      content: t('当前系统设置尚未保存，离开后修改将会丢失，确定离开吗？'),
+      positiveText: t('离开'),
+      negativeText: t('留在此页'),
+      onPositiveClick: () => resolve(true),
+      onNegativeClick: () => resolve(false),
+      onClose: () => resolve(false),
+    })
+  })
+})
+
 onMounted(() => {
+  window.addEventListener('beforeunload', onBeforeUnload)
   loadUsers()
   loadSettings()
   updates.load().catch(() => {})
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', onBeforeUnload)
 })
 
 // ---------------- 检查更新：比较本镜像与仓库里 latest 镜像的构建时间 ----------------
@@ -491,6 +536,7 @@ async function saveSettings() {
                     <div class="proxy-row">
                       <n-input :value="p.name" size="small" class="proxy-name" :placeholder="t('名称')" @update:value="updateProxy(i, 'name', $event)" />
                       <n-input :value="p.url" size="small" class="mono" :placeholder="PROXY_URL_EXAMPLE" @update:value="updateProxy(i, 'url', $event)" />
+                      <n-button size="small" :loading="!!testingProxy[i]" @click="testProxy(i, p.url)">{{ t('测试') }}</n-button>
                       <n-button size="small" quaternary type="error" @click="removeProxy(i)">{{ t('删除') }}</n-button>
                     </div>
                     <n-input

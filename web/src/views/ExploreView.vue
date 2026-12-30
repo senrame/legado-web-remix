@@ -23,14 +23,18 @@ const explore = useExploreStore()
 const auth = useAuthStore()
 const { sources, sourceId, group, kinds, infoMap, activeKind, books, page, noMore } = toRefs(explore.state)
 const kindsLoading = ref(false)
+const kindsExpanded = ref(false)
 const loading = ref(false)
 const opening = ref<string | null>(null)
 const acting = ref<string | null>(null)
 const openLinks = ref<string[]>([])
+const loadMoreEl = ref<HTMLElement | null>(null)
+const collapsibleKinds = computed(() => kinds.value.length > 14)
 
 let kindsRequest = 0
 let resultsRequest = 0
 let controlRequest = 0
+let loadMoreObserver: IntersectionObserver | null = null
 
 // 切换时立即作废请求；只比较书源 ID 无法拦住 A → B → A 后迟到的第一次响应。
 function invalidateRequests() {
@@ -43,8 +47,31 @@ function invalidateRequests() {
   openLinks.value = []
 }
 
-watch([sourceId, () => auth.user?.id], invalidateRequests, { flush: 'sync' })
-onBeforeUnmount(invalidateRequests)
+watch([sourceId, () => auth.user?.id], () => {
+  invalidateRequests()
+  kindsExpanded.value = false
+}, { flush: 'sync' })
+onBeforeUnmount(() => {
+  invalidateRequests()
+  loadMoreObserver?.disconnect()
+  loadMoreObserver = null
+})
+
+watch(loadMoreEl, (el, prev) => {
+  if (prev) loadMoreObserver?.unobserve(prev)
+  if (!el || typeof IntersectionObserver === 'undefined') return
+  if (!loadMoreObserver) {
+    loadMoreObserver = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((e) => e.isIntersecting)) return
+        if (!activeKind.value || !isLink(activeKind.value) || loading.value || noMore.value || !books.value.length) return
+        void loadPage()
+      },
+      { rootMargin: '240px 0px' },
+    )
+  }
+  loadMoreObserver.observe(el)
+})
 
 function clearDiscovery() {
   resultsRequest++
@@ -102,9 +129,18 @@ const groupSelection = computed<string>({
   set: (value) => { group.value = value === ALL_GROUPS ? null : value },
 })
 
-const sourceOptions = computed(() =>
-  filteredSources.value.map((source) => ({ label: source.bookSourceName, value: source.id })),
-)
+const sourceOptions = computed(() => {
+  const counts = new Map<string, number>()
+  for (const s of filteredSources.value) {
+    counts.set(s.bookSourceName, (counts.get(s.bookSourceName) ?? 0) + 1)
+  }
+  return filteredSources.value.map((source) => ({
+    label: (counts.get(source.bookSourceName) ?? 0) > 1
+      ? `${source.bookSourceName} (${source.isPublic ? t('公共') : t('私有')})`
+      : source.bookSourceName,
+    value: source.id,
+  }))
+})
 
 /** 重新获取书源列表；当前书源不可用时切换到第一个。返回书源是否变化 */
 async function reloadSources(): Promise<boolean> {
@@ -261,6 +297,8 @@ async function clickKind(k: ExploreKind) {
         loading.value = false
         activeKind.value = k
         books.value = r.books
+        page.value = 2
+        noMore.value = false
       }
     } catch (error) {
       if (request === resultsRequest) message.error(error instanceof Error ? error.message : String(error))
@@ -347,7 +385,7 @@ async function open(b: SearchBook) {
     </div>
 
     <n-spin :show="kindsLoading">
-      <div class="kinds">
+      <div class="kinds" :class="{ collapsed: collapsibleKinds && !kindsExpanded }">
         <template v-for="(k, i) in kinds" :key="i">
           <!-- 发现规则执行出错 -->
           <div v-if="isError(k)" class="kind-error">
@@ -415,12 +453,21 @@ async function open(b: SearchBook) {
           </div>
         </template>
       </div>
+      <div v-if="collapsibleKinds" class="kinds-toggle">
+        <span v-if="!kindsExpanded && activeKind" class="muted small ellipsis">{{ t('当前：{0}', [label(activeKind)]) }}</span>
+        <n-button
+          text
+          size="tiny"
+          :aria-expanded="kindsExpanded"
+          @click="kindsExpanded = !kindsExpanded"
+        >{{ kindsExpanded ? t('收起分类') : t('展开全部分类 ({0})', [kinds.length]) }}</n-button>
+      </div>
     </n-spin>
 
     <div class="results">
       <search-result-item v-for="b in books" :key="b.bookUrl" :book="b" :loading="opening === b.bookUrl" @open="open(b)" />
     </div>
-    <div v-if="activeKind && isLink(activeKind)" class="more">
+    <div v-if="activeKind && isLink(activeKind)" ref="loadMoreEl" class="more">
       <n-button v-if="!noMore" :loading="loading" @click="loadPage">{{ t('加载更多') }}</n-button>
       <span v-else class="muted">{{ t('没有更多了') }}</span>
     </div>
@@ -474,8 +521,27 @@ async function open(b: SearchBook) {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-bottom: 18px;
+  margin-bottom: 12px;
   min-height: 32px;
+}
+
+.kinds.collapsed {
+  max-height: 86px;
+  overflow: hidden;
+  position: relative;
+}
+
+.kinds-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin: -4px 0 14px;
+}
+
+.kinds-toggle .small {
+  font-size: 12px;
+  margin-right: auto;
 }
 
 .kind {

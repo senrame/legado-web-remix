@@ -62,7 +62,7 @@ export function useChapterContent(bookId: Ref<number>, chapters: Ref<Chapter[]>)
     }
     try {
       const c = await shelfApi.content(bookId.value, index, refresh)
-      if (gen === generation) offline.saveContent(bookId.value, index, c.title, c.content)
+      if (gen === generation && !c.video && !c.audio) offline.saveContent(bookId.value, index, c.title, c.content)
       return c
     } catch (e) {
       offline.markError(e)

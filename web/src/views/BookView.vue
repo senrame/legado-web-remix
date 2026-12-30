@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { goBack } from '@/utils/navigation'
 import { useIsMobile } from '@/composables/useIsMobile'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { isNetworkError } from '@/api/http'
 import { offlineContentIndexes } from '@/offline/db'
 import { useOfflineStore } from '@/stores/offline'
@@ -10,7 +10,7 @@ import {
   NButton, NButtonGroup, NDropdown, NIcon, NInput, NModal, NSelect, NSkeleton, NSpace, NTag,
   NForm, NFormItem, NSwitch, NAlert, NProgress, useDialog, useMessage,
 } from 'naive-ui'
-import { ArrowBackOutline, BookOutline, EllipsisHorizontal, SwapVerticalOutline } from '@vicons/ionicons5'
+import { ArrowBackOutline, BookOutline, EllipsisHorizontal, ScanOutline, SwapVerticalOutline } from '@vicons/ionicons5'
 import BookCover from '@/components/BookCover.vue'
 import ChangeSourceModal from '@/components/ChangeSourceModal.vue'
 import ChangeCoverModal from '@/components/ChangeCoverModal.vue'
@@ -18,6 +18,7 @@ import TxtTocRuleModal from '@/components/TxtTocRuleModal.vue'
 import { groupApi, shelfApi } from '@/api'
 import type { Book, BookGroup, Chapter, SearchBook } from '@/api/types'
 import { formatTime } from '@/utils/media'
+import { useScriptEffects } from '@/utils/effects'
 import { t } from '@/i18n'
 import { forgetBookPdf, isPdfBook } from '@/utils/pdf'
 
@@ -25,6 +26,22 @@ const route = useRoute()
 const isMobile = useIsMobile()
 const router = useRouter()
 const message = useMessage()
+const effects = useScriptEffects()
+const runningCallback = ref(false)
+async function runCustomButton() {
+  const b = book.value
+  if (!b || b.isLocal || !b.hasCustomButton || runningCallback.value) return
+  runningCallback.value = true
+  try {
+    const r = await shelfApi.callback(b.id, 'clickCustomButton', b.durChapterIndex)
+    await effects.apply(r, b.origin)
+    if (!r.ok && r.message) message.error(String(r.message).split(/\n| Source context/)[0])
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    runningCallback.value = false
+  }
+}
 const dialog = useDialog()
 
 const id = computed(() => Number(route.params.id))
@@ -36,6 +53,7 @@ const refreshing = ref(false)
 const reverse = ref(false)
 const tocFilter = ref('')
 const showCount = ref(200)
+const tocEl = ref<HTMLElement | null>(null)
 const showChange = ref(false)
 const offline = useOfflineStore()
 /** 离线状态下显示的是本地保存的数据 */
@@ -78,6 +96,22 @@ const shownChapters = computed(() => {
   if (reverse.value) list = [...list].reverse()
   return list.slice(0, showCount.value)
 })
+
+async function jumpToCurrent() {
+  const b = book.value
+  if (!b || !chapters.value.length) return
+  tocFilter.value = ''
+  const pos = chapters.value.findIndex((c) => c.index === b.durChapterIndex)
+  if (pos < 0) return
+  const displayIdx = reverse.value ? chapters.value.length - 1 - pos : pos
+  if (displayIdx >= showCount.value) {
+    showCount.value = Math.min(chapters.value.length, displayIdx + 100)
+  }
+  await nextTick()
+  const el = tocEl.value?.querySelector<HTMLElement>('.toc-item.current')
+  const reduced = typeof window !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches
+  el?.scrollIntoView({ block: 'center', behavior: reduced ? 'auto' : 'smooth' })
+}
 
 const cachedCount = computed(() => chapters.value.filter((c) => c.cached).length)
 
@@ -385,6 +419,7 @@ function onChanged(nb: Book) {
               <template #icon><n-icon :component="BookOutline" /></template>
               {{ readLabel }}
             </n-button>
+            <n-button v-if="book.hasCustomButton && !book.isLocal" class="act" :disabled="offlineMode" :loading="runningCallback" @click="runCustomButton">{{ t('书源功能') }}</n-button>
             <n-button class="act" :disabled="offlineMode" @click="toggleShelf">{{ book.inShelf ? t('移出书架') : t('加入书架') }}</n-button>
             <n-dropdown v-if="!book.isAudio && !book.isVideo && !book.isImage" :options="offlineOptions" :disabled="offlineMode || task?.running" @select="onOffline">
               <n-button class="act" :disabled="offlineMode" :loading="task?.running">
@@ -415,12 +450,22 @@ function onChanged(nb: Book) {
         <div class="toc-head">
           <h3>{{ t('目录') }} <span class="muted small">{{ t('{0} 章', [chapters.length]) }}</span></h3>
           <n-input v-model:value="tocFilter" size="small" :placeholder="t('搜索章节')" clearable class="toc-filter" />
+          <n-button
+            v-if="chapters.length && book.durChapterIndex >= 0"
+            size="small"
+            quaternary
+            :title="t('定位到当前章节')"
+            @click="jumpToCurrent"
+          >
+            <template #icon><n-icon :component="ScanOutline" /></template>
+            {{ t('定位当前') }}
+          </n-button>
           <n-button size="small" quaternary @click="reverse = !reverse">
             <template #icon><n-icon :component="SwapVerticalOutline" /></template>
             {{ reverse ? t('倒序') : t('正序') }}
           </n-button>
         </div>
-        <div class="toc">
+        <div ref="tocEl" class="toc">
           <a
             v-for="c in shownChapters"
             :key="c.index"
@@ -564,7 +609,8 @@ function onChanged(nb: Book) {
 .toc-head {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   margin-bottom: 10px;
 }
 

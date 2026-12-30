@@ -31,6 +31,7 @@ const router = createRouter({
     },
     { path: '/read/:id', name: 'read', component: () => import('@/views/ReaderView.vue') },
     { path: '/listen/:id', name: 'listen', component: () => import('@/views/AudioView.vue') },
+    { path: '/watch/direct/:token', name: 'watch-direct', component: () => import('@/views/VideoView.vue') },
     { path: '/watch/:id', name: 'watch', component: () => import('@/views/VideoView.vue') },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],

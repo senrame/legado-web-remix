@@ -20,11 +20,15 @@ interface Frame {
   height: number
 }
 
+const stageWrap = ref<HTMLElement | null>(null)
 const stage = ref<HTMLElement | null>(null)
 const kb = ref<HTMLTextAreaElement | null>(null)
 const frame = ref<Frame | null>(null)
 const url = ref('')
 const error = ref('')
+const engine = ref<'cloak' | 'chromium' | ''>('')
+const verified = ref(false)
+const zoom = ref<1 | 1.5 | 2>(1)
 /** 排队中：排在第几位（同一时间只打开一个网页），0 表示没有排队 */
 const queue = ref(0)
 /** 电脑版：网页按电脑屏幕排版（识别到电脑版网页时服务器自动切换，也可以手动切换） */
@@ -37,7 +41,7 @@ let closingByUs = false
 
 function connect() {
   if (unmounted) return
-  const el = stage.value
+  const el = stageWrap.value || stage.value
   const w = Math.round(el?.clientWidth || 400)
   const h = Math.round(el?.clientHeight || 600)
   // 网页视口跟着画面区域的大小；令牌经 ?token= 传（WebSocket 不能自定义请求头）
@@ -61,14 +65,18 @@ function connect() {
     } else if (d.k === 'i') {
       // 通知
       if (d.type === 'url') url.value = d.value
+      else if (d.type === 'engine') engine.value = d.value === 'cloak' ? 'cloak' : 'chromium'
+      else if (d.type === 'verified') verified.value = d.value === '1'
       else if (d.type === 'mode') {
         desktop.value = d.value === 'desktop'
         emit('mode', desktop.value)
       } else if (d.type === 'auto') message.info(t('这是电脑版网页，已切换到电脑版'))
       else if (d.type === 'queue') queue.value = Number(d.value) || 0
       else if (d.type === 'ready') queue.value = 0
-      else if (d.type === 'challenge') emit('challenge', !!d.value)
-      else if (d.type === 'error') {
+      else if (d.type === 'challenge') {
+        if (d.value) verified.value = false
+        emit('challenge', !!d.value)
+      } else if (d.type === 'error') {
         error.value = d.value
         closingByUs = true
         sock.close()
@@ -103,7 +111,7 @@ const ro = typeof ResizeObserver !== 'undefined'
   ? new ResizeObserver(() => {
       if (resizeTimer) clearTimeout(resizeTimer)
       resizeTimer = setTimeout(() => {
-        const el = stage.value
+        const el = stageWrap.value || stage.value
         if (!el || !el.clientWidth || !el.clientHeight) return
         const size = `${el.clientWidth}x${el.clientHeight}`
         if (size === lastSize) return
@@ -117,9 +125,10 @@ onMounted(() =>
   nextTick(() => {
     if (unmounted) return
     connect()
-    if (stage.value) {
-      lastSize = `${stage.value.clientWidth}x${stage.value.clientHeight}`
-      ro?.observe(stage.value)
+    const target = stageWrap.value || stage.value
+    if (target) {
+      lastSize = `${target.clientWidth}x${target.clientHeight}`
+      ro?.observe(target)
     }
   }),
 )
@@ -130,6 +139,7 @@ onBeforeUnmount(() => {
   ws = null
   ro?.disconnect()
   if (resizeTimer) clearTimeout(resizeTimer)
+  if (tapTimer) clearTimeout(tapTimer)
 })
 
 // ---------------- 转发操作（和画面走同一条 WebSocket） ----------------
@@ -160,17 +170,23 @@ function viewScale() {
 }
 
 let lastMove = 0
+let tapTimer: ReturnType<typeof setTimeout> | null = null
 /** 触摸：没有移动就是点击，移动了就是滚动 */
 let touchStart: { x: number; y: number; cx: number; cy: number; moved: boolean } | null = null
 
 function onPointerDown(e: PointerEvent) {
   const p = pos(e)
   if (!p) return
-  ;(e.target as HTMLElement).setPointerCapture?.(e.pointerId)
   if (e.pointerType === 'touch') {
+    if (zoom.value === 1) {
+      e.preventDefault()
+      ;(e.target as HTMLElement).setPointerCapture?.(e.pointerId)
+    }
     touchStart = { ...p, cx: e.clientX, cy: e.clientY, moved: false }
     return
   }
+  e.preventDefault()
+  ;(e.target as HTMLElement).setPointerCapture?.(e.pointerId)
   send({ type: 'mouse', action: 'down', ...p })
   // 电脑上点击后，键盘输入发给网页
   if (!touch) kb.value?.focus({ preventScroll: true })
@@ -185,6 +201,8 @@ function onPointerMove(e: PointerEvent) {
     const dy = e.clientY - s.cy
     if (!s.moved && Math.hypot(dx, dy) < 8) return
     s.moved = true
+    // 局部放大时交给容器原生拖动平移，不触发远端页面滚动
+    if (zoom.value > 1) return
     if (now - lastMove < 40) return
     lastMove = now
     const scale = 1 / viewScale()
@@ -205,8 +223,13 @@ function onPointerUp(e: PointerEvent) {
     const s = touchStart
     touchStart = null
     if (s && !s.moved) {
+      send({ type: 'mouse', action: 'move', x: s.x, y: s.y })
       send({ type: 'mouse', action: 'down', x: s.x, y: s.y })
-      send({ type: 'mouse', action: 'up', x: s.x, y: s.y })
+      if (tapTimer) clearTimeout(tapTimer)
+      tapTimer = setTimeout(() => {
+        tapTimer = null
+        send({ type: 'mouse', action: 'up', x: s.x, y: s.y })
+      }, 45)
     }
     return
   }
@@ -215,6 +238,8 @@ function onPointerUp(e: PointerEvent) {
 }
 
 function onWheel(e: WheelEvent) {
+  if (zoom.value > 1) return
+  e.preventDefault()
   const p = pos(e)
   if (!p) return
   send({ type: 'wheel', ...p, dx: e.deltaX, dy: e.deltaY })
@@ -257,7 +282,31 @@ function onPaste(e: ClipboardEvent) {
 }
 
 function toggleDesktop() {
+  zoom.value = 1
+  if (stage.value) {
+    stage.value.scrollLeft = 0
+    stage.value.scrollTop = 0
+  }
   send({ type: 'viewMode', action: desktop.value ? 'mobile' : 'desktop' })
+}
+
+function cycleZoom() {
+  zoom.value = zoom.value === 1 ? 1.5 : zoom.value === 1.5 ? 2 : 1
+  if (zoom.value === 1 && stage.value) {
+    stage.value.scrollLeft = 0
+    stage.value.scrollTop = 0
+  }
+}
+
+function reconnect() {
+  if (unmounted) return
+  closingByUs = true
+  ws?.close()
+  ws = null
+  error.value = ''
+  verified.value = false
+  queue.value = 0
+  connect()
 }
 
 function showKeyboard() {
@@ -268,36 +317,66 @@ function showKeyboard() {
 <template>
   <div class="remote">
     <div class="bar">
-      <n-button size="tiny" quaternary :title="t('后退')" @click="send({ type: 'back' })">
+      <n-button size="tiny" quaternary :title="t('后退')" :aria-label="t('后退')" @click="send({ type: 'back' })">
         <template #icon><n-icon :component="ArrowBackOutline" /></template>
       </n-button>
-      <n-button size="tiny" quaternary :title="t('前进')" @click="send({ type: 'forward' })">
+      <n-button size="tiny" quaternary :title="t('前进')" :aria-label="t('前进')" @click="send({ type: 'forward' })">
         <template #icon><n-icon :component="ArrowForwardOutline" /></template>
       </n-button>
-      <n-button size="tiny" quaternary :title="t('刷新')" @click="send({ type: 'reload' })">
+      <n-button size="tiny" quaternary :title="t('刷新')" :aria-label="t('刷新')" @click="send({ type: 'reload' })">
         <template #icon><n-icon :component="RefreshOutline" /></template>
       </n-button>
+      <span v-if="engine" class="engine-badge" :class="engine">{{ engine === 'cloak' ? 'Cloak' : 'Chromium' }}</span>
       <span class="mono ellipsis url" :title="url">{{ url }}</span>
-      <n-button size="tiny" quaternary :title="desktop ? t('切换到手机版') : t('切换到电脑版')" @click="toggleDesktop">
+      <n-button
+        v-if="frame"
+        size="tiny"
+        quaternary
+        :type="zoom > 1 ? 'primary' : 'default'"
+        :title="t('切换画面缩放')"
+        :aria-label="t('切换画面缩放')"
+        @click="cycleZoom"
+      >{{ zoom }}×</n-button>
+      <n-button
+        size="tiny"
+        quaternary
+        :title="desktop ? t('切换到手机版') : t('切换到电脑版')"
+        :aria-label="desktop ? t('切换到手机版') : t('切换到电脑版')"
+        @click="toggleDesktop"
+      >
         <template #icon><n-icon :component="desktop ? PhonePortraitOutline : DesktopOutline" /></template>
       </n-button>
-      <n-button v-if="touch" size="tiny" quaternary :title="t('输入文字')" @click="showKeyboard">
+      <n-button v-if="touch" size="tiny" quaternary :title="t('输入文字')" :aria-label="t('输入文字')" @click="showKeyboard">
         <template #icon><n-icon :component="KeypadOutline" /></template>
       </n-button>
     </div>
-    <div
-      ref="stage"
-      class="stage"
-      @pointerdown.prevent="onPointerDown"
-      @pointermove="onPointerMove"
-      @pointerup="onPointerUp"
-      @pointercancel="touchStart = null"
-      @wheel.prevent="onWheel"
-      @contextmenu.prevent
-    >
-      <img v-if="frame" :src="`data:image/jpeg;base64,${frame.data}`" alt="" draggable="false" />
-      <div v-if="error" class="center" :class="{ overlay: !!frame }">
-        <span class="err">{{ error }}</span>
+    <div v-if="verified && !error" class="verified-banner" role="status">
+      {{ t('验证似乎已通过，确认页面正常后点击“完成”继续') }}
+    </div>
+    <div ref="stageWrap" class="stage-wrap">
+      <div
+        ref="stage"
+        class="stage"
+        :class="{ zoomed: zoom > 1 }"
+        @pointerdown="onPointerDown"
+        @pointermove="onPointerMove"
+        @pointerup="onPointerUp"
+        @pointercancel="touchStart = null"
+        @wheel="onWheel"
+        @contextmenu.prevent
+      >
+        <div
+          class="stage-inner"
+          :style="zoom > 1 ? { width: `${zoom * 100}%`, height: `${zoom * 100}%` } : undefined"
+        >
+          <img v-if="frame" :src="`data:image/jpeg;base64,${frame.data}`" alt="" draggable="false" />
+        </div>
+      </div>
+      <div v-if="error" class="center" :class="{ overlay: !!frame }" role="alert">
+        <div class="err-box">
+          <span class="err">{{ error }}</span>
+          <n-button size="small" type="primary" @click="reconnect">{{ t('重新连接') }}</n-button>
+        </div>
       </div>
       <div v-else-if="!frame" class="center">
         <div v-if="queue" class="queue">
@@ -337,6 +416,32 @@ function showKeyboard() {
   font-size: 12px;
 }
 
+.engine-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  background: color-mix(in srgb, var(--app-text) 10%, transparent);
+  color: var(--app-text-2);
+}
+
+.engine-badge.cloak {
+  background: color-mix(in srgb, #18a058 16%, transparent);
+  color: #18a058;
+}
+
+.verified-banner {
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #18a058;
+  background: color-mix(in srgb, #18a058 12%, transparent);
+  border: 1px solid color-mix(in srgb, #18a058 28%, transparent);
+}
+
 .url {
   flex: 1;
   min-width: 0;
@@ -344,7 +449,7 @@ function showKeyboard() {
   padding: 0 6px;
 }
 
-.stage {
+.stage-wrap {
   position: relative;
   /* 网页是手机屏幕（412×860）：电脑上按高度缩放、居中显示，两侧留白 */
   height: min(76vh, 860px);
@@ -352,9 +457,25 @@ function showKeyboard() {
   border-radius: 6px;
   overflow: hidden;
   background: color-mix(in srgb, currentColor 5%, transparent);
+}
+
+.stage {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
   touch-action: none;
   user-select: none;
   cursor: default;
+}
+
+.stage.zoomed {
+  overflow: auto;
+  touch-action: pan-x pan-y;
+}
+
+.stage-inner {
+  width: 100%;
+  height: 100%;
 }
 
 .stage img {
@@ -378,11 +499,19 @@ function showKeyboard() {
   background: rgba(0, 0, 0, 0.55);
 }
 
+.err-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 0 16px;
+}
+
 .err {
   color: #d03050;
   font-size: 13px;
-  padding: 0 16px;
   text-align: center;
+  overflow-wrap: break-word;
 }
 
 .queue {
@@ -419,7 +548,7 @@ function showKeyboard() {
 }
 
 @media (max-width: 767px) {
-  .stage {
+  .stage-wrap {
     height: calc(100dvh - 230px);
   }
 }

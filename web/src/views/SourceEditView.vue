@@ -418,6 +418,7 @@ const typeOptions = [
   { label: t('音频'), value: 1 },
   { label: t('图片'), value: 2 },
   { label: t('文件'), value: 3 },
+  { label: t('视频'), value: 4 },
 ]
 </script>
 

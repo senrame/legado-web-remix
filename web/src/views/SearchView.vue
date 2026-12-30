@@ -268,6 +268,15 @@ function searchHistoryKey(key: string) {
   search()
 }
 
+function clearSearch() {
+  stop()
+  lastKeyword.value = ''
+  results.value = new Map()
+  errors.value = []
+  progress.value = { done: 0, total: 0 }
+  if (route.query.key) router.replace({ query: {} })
+}
+
 function clearHistory() {
   dialog.warning({
     title: t('清空搜索历史'),
@@ -297,6 +306,7 @@ const percent = computed(() =>
           clearable
           autofocus
           @keyup.enter="search"
+          @clear="clearSearch"
         >
           <template #prefix><n-icon :component="SearchOutline" /></template>
         </n-input>

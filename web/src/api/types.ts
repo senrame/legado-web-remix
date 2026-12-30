@@ -123,6 +123,10 @@ export interface Book {
   sourceId: number | null
   /** 书源是否提供段评（ruleReview） */
   hasReview?: boolean
+  /** 书源是否开启事件回调（eventListener + callBackJs） */
+  hasEventListener?: boolean
+  /** 书源是否提供自定义操作按钮 */
+  hasCustomButton?: boolean
   /** 本地上传的书籍（EPUB / TXT / MOBI / AZW3 / AZW / UMD / PDF） */
   isLocal?: boolean
   /** 音频书籍（音频书源，正文是音频地址；durChapterPos 为毫秒） */
@@ -250,6 +254,10 @@ export interface ChapterContent {
   cached: boolean
   /** 正文实际上是视频地址（聚合书源的短剧等） */
   video?: boolean
+  /** 正文实际上是音频地址（混合型书源的音频章节） */
+  audio?: boolean
+  /** 正文以漫画图片为主（混合型书源的漫画章节） */
+  image?: boolean
   /** 分页正文的后续页面获取失败，内容不完整 */
   incomplete?: boolean
 }
@@ -322,6 +330,8 @@ export interface Subscription {
   lastUpdateAt: number
   lastResult: string | null
   owned: boolean
+  groupMode?: 'keep' | 'replace' | 'clear'
+  customGroup?: string | null
 }
 
 /** 书内搜索的一条结果 */

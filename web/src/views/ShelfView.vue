@@ -45,6 +45,8 @@ if (groupStorageKey) {
 }
 const activeGroup = ref<number>(-1)
 const filter = ref('')
+type MediaKind = 'all' | 'text' | 'image' | 'audio' | 'video'
+const mediaFilter = ref<MediaKind>('all')
 const offline = useOfflineStore()
 /** 离线状态：只显示本机已下载的书 */
 const offlineMode = ref(false)
@@ -99,9 +101,41 @@ function sortBooks(list: Book[]) {
   }
 }
 
+function bookMediaKind(b: Book): Exclude<MediaKind, 'all'> {
+  if (b.isVideo) return 'video'
+  if (b.isAudio) return 'audio'
+  if (b.isImage) return 'image'
+  return 'text'
+}
+
+const mediaFilters = computed(() => {
+  const counts = { text: 0, image: 0, audio: 0, video: 0 }
+  for (const b of books.value) counts[bookMediaKind(b)]++
+  const present = (['text', 'image', 'audio', 'video'] as const).filter((k) => counts[k] > 0)
+  // 只有多种介质混放时才显示类型胶囊，纯小说书架保持零噪音
+  if (present.length < 2) return []
+  const labels: Record<Exclude<MediaKind, 'all'>, string> = {
+    text: t('文本'),
+    image: t('漫画'),
+    audio: t('听书'),
+    video: t('视频'),
+  }
+  return [
+    { key: 'all' as const, label: t('全部'), count: books.value.length },
+    ...present.map((k) => ({ key: k, label: labels[k], count: counts[k] })),
+  ]
+})
+
+watch(mediaFilters, (items) => {
+  if (mediaFilter.value !== 'all' && !items.some((item) => item.key === mediaFilter.value)) {
+    mediaFilter.value = 'all'
+  }
+})
+
 const shown = computed(() => {
   let list = books.value
   if (activeGroup.value >= 0) list = list.filter((b) => b.groupId === activeGroup.value)
+  if (mediaFilter.value !== 'all') list = list.filter((b) => bookMediaKind(b) === mediaFilter.value)
   const f = filter.value.trim()
   if (f) list = list.filter((b) => b.name.includes(f) || b.author.includes(f))
   return sortBooks(list)
@@ -133,7 +167,7 @@ function onBookClick(b: Book) {
 /** 手动排序：拖动书籍调整顺序（筛选、批量管理、离线时不能拖动） */
 const gridEl = ref<HTMLElement | null>(null)
 const listEl = ref<HTMLElement | null>(null)
-const canDrag = computed(() => sortMode.value === 'manual' && !selecting.value && !filter.value.trim() && !offlineMode.value)
+const canDrag = computed(() => sortMode.value === 'manual' && !selecting.value && !filter.value.trim() && mediaFilter.value === 'all' && !offlineMode.value)
 let sortable: Sortable | null = null
 function setupSortable() {
   sortable?.destroy()
@@ -556,6 +590,20 @@ const icon = (c: any) => () => h(NIcon, null, { default: () => h(c) })
       <n-button text size="small" class="muted" @click="showGroups = true">{{ t('管理分组') }}</n-button>
     </div>
 
+    <div v-if="mediaFilters.length" class="media-filters" role="group" :aria-label="t('按类型筛选')">
+      <button
+        v-for="item in mediaFilters"
+        :key="item.key"
+        type="button"
+        class="media-chip"
+        :class="{ active: mediaFilter === item.key }"
+        :aria-pressed="mediaFilter === item.key"
+        @click="mediaFilter = item.key"
+      >
+        {{ item.label }} <span class="media-count">{{ item.count }}</span>
+      </button>
+    </div>
+
     <div v-if="selecting" class="batch-bar">
       <n-checkbox :checked="allSelected" :indeterminate="!allSelected && selected.size > 0" @update:checked="toggleAll">{{ t('全选') }}</n-checkbox>
       <span class="muted small">{{ t('已选 {0} 本', [selected.size]) }}</span>
@@ -698,7 +746,47 @@ const icon = (c: any) => () => h(NIcon, null, { default: () => h(c) })
   display: flex;
   align-items: center;
   gap: 12px;
-  margin-bottom: 16px;
+  margin-bottom: 12px;
+}
+
+.media-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.media-chip {
+  border: 1px solid var(--app-border);
+  background: var(--app-surface);
+  color: var(--app-text);
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+
+.media-chip:hover {
+  border-color: var(--app-accent);
+}
+
+.media-chip.active {
+  border-color: var(--app-accent);
+  color: var(--app-accent);
+  background: color-mix(in srgb, var(--app-accent) 10%, var(--app-surface));
+  font-weight: 600;
+}
+
+.media-chip:focus-visible {
+  outline: 2px solid var(--app-accent);
+  outline-offset: 2px;
+}
+
+.media-count {
+  opacity: 0.7;
+  font-variant-numeric: tabular-nums;
 }
 
 .grid {

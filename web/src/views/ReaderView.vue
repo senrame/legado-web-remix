@@ -144,7 +144,14 @@ const cssVars = computed(() => ({
 
 // ---------------- 正文加载、段评 ----------------
 
-const { contentCache, fetchContent, prefetch, reset: resetContent } = useChapterContent(bookId, chapters)
+const { contentCache, fetchContent, prefetch, reset: resetChapterCache } = useChapterContent(bookId, chapters)
+const chapterImageFlags = reactive<Record<number, boolean>>({})
+const chapterMediaKinds = reactive<Record<number, 'video' | 'audio' | ''>>({})
+function resetContent() {
+  resetChapterCache()
+  for (const k of Object.keys(chapterImageFlags)) delete chapterImageFlags[Number(k)]
+  for (const k of Object.keys(chapterMediaKinds)) delete chapterMediaKinds[Number(k)]
+}
 
 const { loadReviewSummary, reviewCount, fmtReview, reviewTarget, reviewOpen, openReview } = useReaderReviews({
   book,
@@ -158,19 +165,30 @@ const { loadReviewSummary, reviewCount, fmtReview, reviewTarget, reviewOpen, ope
   },
 })
 
-let switchedToVideo = false
-function switchToVideo(index: number) {
-  if (switchedToVideo) return
-  switchedToVideo = true
-  router.replace({ name: "watch", params: { id: bookId.value }, query: { index: String(index) } })
+let switchedPlayer = false
+function switchChapterPlayer(target: 'watch' | 'listen', index: number) {
+  if (switchedPlayer) return
+  switchedPlayer = true
+  router.replace({ name: target, params: { id: bookId.value }, query: { index: String(index) } })
 }
 
 async function loadSegment(index: number, refresh = false): Promise<Segment> {
   const ch = chapters.value[index]
   try {
     const c = await fetchContent(index, refresh)
-    // 正文实际上是视频地址（聚合书源的短剧等）：改用短剧播放页（服务器已把这本书标记为视频）
-    if (c.video) switchToVideo(index)
+    chapterImageFlags[index] = !!c.image
+    chapterMediaKinds[index] = c.video ? 'video' : c.audio ? 'audio' : ''
+    // 混合型书源单章返回视频或音频地址时按本章切换播放器，不改变整本书类型；
+    // 滚动模式后台预追加/预前置相邻章时不打断当前章阅读，切入该章时再跳转。
+    const isTargetOpen = isPaged.value ||
+      index === curIndex.value ||
+      segments.value.length === 0 ||
+      (segments.value.length === 1 && segments.value[0].index === index && !!segments.value[0].loading)
+    if (c.video || c.audio) {
+      if (isTargetOpen) switchChapterPlayer(c.video ? 'watch' : 'listen', index)
+      const tip = c.video ? t('本章为视频内容，正在打开视频播放器…') : t('本章为音频内容，正在打开音频播放器…')
+      return { index, title: c.title || ch?.title || '', paras: [{ type: 'text', text: tip, pn: 1, last: true }] }
+    }
     const paras = parseContent(c.content)
     if (isPdf.value) {
       const pages = paras.flatMap((p) => (p.type === 'img' ? [pdfPageOf(p.img.display)] : [])).filter((n): n is number => n !== null)
@@ -191,12 +209,18 @@ const { curIndex, curPos, curTitle, progressPercent, state: progressState, sched
 })
 const { onChanged, autoChangeSource } = useReaderSource({ book, chapters, resetContent, goChapter })
 
+watch(curIndex, (idx) => {
+  const kind = chapterMediaKinds[idx]
+  if (kind === 'video') switchChapterPlayer('watch', idx)
+  else if (kind === 'audio') switchChapterPlayer('listen', idx)
+})
+
 // ---------------- 翻页方式 ----------------
 
-/** 漫画（图片书源）：固定上下滚动，图片铺满、无间隔 */
+/** 漫画（图片书源或混合型书源的漫画章）：固定上下滚动，图片铺满、无间隔 */
 /** PDF 本地书的正文是一页页的图片，也按漫画的方式排版 */
 const isPdf = computed(() => isPdfBook(book.value))
-const isComic = computed(() => !!book.value?.isImage || isPdf.value)
+const isComic = computed(() => !!book.value?.isImage || isPdf.value || !!chapterImageFlags[curIndex.value])
 /** 实际使用的翻页方式（漫画固定为上下滚动） */
 const mode = computed(() => (isComic.value ? "scroll" : cfg.value.mode))
 /** 分页模式：左右翻页 / 上下翻页 */
@@ -263,6 +287,7 @@ async function goChapter(index: number, pos = 0, save = true) {
   menuVisible.value = false
   if (isPaged.value) await openPage(index, pos)
   else await openScroll(index, pos)
+  if (switchedPlayer) return
   progressState.ready = true
   if (save) saveProgress()
 }
@@ -635,8 +660,11 @@ watch(
   },
 )
 
-watch(mode, () => {
-  if (!loadingInit.value && chapters.value.length) goChapter(curIndex.value, curPos.value)
+watch(mode, async () => {
+  if (!loadingInit.value && chapters.value.length) {
+    await nextTick()
+    if (!switchedPlayer) await goChapter(curIndex.value, curPos.value, false)
+  }
 })
 
 onMounted(async () => {
@@ -687,6 +715,7 @@ onMounted(async () => {
     await goChapter(index, pos, moved)
     if (!moved) progressState.lastSaved = `${curIndex.value}:${Math.round(curPos.value)}`
     if (online && qIndex === null) pullCloudProgress(b, c.length)
+    if (online && b.hasEventListener && !b.isLocal) void triggerSourceCallback('startRead', false)
   } catch (e: any) {
     loadingInit.value = false
     message.error(e.message)
@@ -696,6 +725,9 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('resize', onResize)
+  if (book.value?.hasEventListener && !book.value.isLocal) {
+    shelfApi.callback(bookId.value, 'endRead', curIndex.value).catch(() => {})
+  }
 })
 
 // ---------------- 正文图片 ----------------
@@ -726,13 +758,31 @@ async function onImgClick(index: number, img: ContentImage) {
   clickingImg.value = true
   try {
     const r = await shelfApi.clickImage(bookId.value, index, img.src)
-    await effects.apply(r)
+    await effects.apply(r, book.value?.origin)
     // 脚本错误会附带大段源码上下文，只显示第一行
     if (!r.ok && r.message) message.error(String(r.message).split(/\n| Source context/)[0])
   } catch (e: any) {
     message.error(isNetworkError(e) ? t('当前离线，无法打开评论') : e.message)
   } finally {
     clickingImg.value = false
+  }
+}
+
+const runningCallback = ref(false)
+async function triggerSourceCallback(event: string, notifyError = true) {
+  const b = book.value
+  if (!b || b.isLocal || !b.hasEventListener) return
+  if (notifyError && runningCallback.value) return
+  if (notifyError) runningCallback.value = true
+  try {
+    const r = await shelfApi.callback(bookId.value, event, curIndex.value)
+    await effects.apply(r, b.origin)
+    if (r.events?.includes('refreshContent')) void reloadChapter(curIndex.value)
+    if (notifyError && !r.ok && r.message) message.error(String(r.message).split(/\n| Source context/)[0])
+  } catch (e: any) {
+    if (notifyError) message.error(isNetworkError(e) ? t('当前离线，无法执行书源功能') : e.message)
+  } finally {
+    if (notifyError) runningCallback.value = false
   }
 }
 
@@ -910,6 +960,7 @@ watch(curIndex, (n, o) => {
       @read-aloud="tts.active ? (menuVisible = false) : ttsStart()"
       @fullscreen="toggleFullscreen"
       @night="toggleNight"
+      @custom-button="triggerSourceCallback('clickCustomButton', true)"
     />
 
     <reader-toc-drawer

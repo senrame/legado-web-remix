@@ -68,7 +68,7 @@ export default defineConfig({
       workbox: {
         globPatterns: ['**/*.{js,mjs,css,html,svg,png,ico,woff2,webmanifest}'],
         // m3u8 播放库只在听书时按需加载（离线时本来就无法播放在线音频），不预缓存
-        globIgnores: ['**/hls-*.js', 'pdfjs/**'],
+        globIgnores: ['**/hls-*.js', '**/dash.all.min-*.js', '**/mpegts-*.js', 'pdfjs/**'],
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         // 页面路由离线时回退到 index.html；接口、OPDS（含带查询参数的根路径与子路径）与开放接口文档不走回退
         navigateFallback: '/index.html',

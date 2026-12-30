@@ -76,6 +76,8 @@ export const adminApi = {
   saveSettings: (s: Record<string, string>) => http.put<Record<string, string>>('/api/admin/settings', s),
   /** 测试浏览器调试地址，返回浏览器版本 */
   testBrowser: (cdp: string) => http.post<{ browser: string; userAgent: string }>('/api/admin/browser/test', { cdp }),
+  /** 测试代理连通性，返回协议、主机、端口与 TCP 握手耗时（毫秒） */
+  testProxy: (url: string) => http.post<{ type: string; host: string; port: number; ms: number }>('/api/admin/proxy/test', { url }),
   /** 当前版本（构建时间）与最近一次检查更新的结果 */
   /** auto 为 true 时（管理员打开网页）服务端按需检查一次 */
   update: (auto = false) => http.get<UpdateStatus>(`/api/admin/update${auto ? '?auto=true' : ''}`),
@@ -186,11 +188,14 @@ export const sourceApi = {
   /** 分组改名，to 为空表示删除分组（只移除分组名，书源保留） */
   renameGroup: (from: string, to: string | null) =>
     sourceMutated(http.post<{ changed: number; skipped: number }>('/api/sources/groups/rename', { from, to })),
+  /** 批量移除或合并分组 */
+  batchGroups: (groups: string[], action: 'remove' | 'merge', target?: string | null) =>
+    sourceMutated(http.post<{ changed: number; skipped: number }>('/api/sources/groups/batch', { groups, action, target: target ?? null })),
   get: (id: number) => http.get<SourceDetail>(`/api/sources/${id}`),
-  importText: (text: string, isPublic = false) =>
-    sourceMutated(http.post<ImportResult>('/api/sources/import', { text, isPublic })),
-  importUrl: (url: string, isPublic = false) =>
-    sourceMutated(http.post<ImportResult>('/api/sources/import-url', { url, isPublic })),
+  importText: (text: string, isPublic = false, groupMode: 'keep' | 'replace' | 'clear' = 'keep', customGroup?: string | null) =>
+    sourceMutated(http.post<ImportResult>('/api/sources/import', { text, isPublic, groupMode, customGroup: customGroup ?? null })),
+  importUrl: (url: string, isPublic = false, groupMode: 'keep' | 'replace' | 'clear' = 'keep', customGroup?: string | null) =>
+    sourceMutated(http.post<ImportResult>('/api/sources/import-url', { url, isPublic, groupMode, customGroup: customGroup ?? null })),
   /** 下载链接里的书源并列出新增 / 更新 / 已有，勾选后用 importText 导入 */
   importPreview: (url: string) => http.post<ImportPreviewItem[]>('/api/sources/import-preview', { url }),
   create: (source: string, isPublic?: boolean) =>
@@ -253,10 +258,10 @@ export const subscriptionApi = {
   importRuleUrl: (type: 'replace' | 'dict' | 'txt-toc', url: string) =>
     http.post<{ count: number }>(`/api/rule-import/${type}`, { url }),
   /** 修改书源订阅的名称、链接和更新设置。 */
-  update: (id: number, data: { name: string; url: string; isPublic: boolean; autoUpdate: boolean }) =>
+  update: (id: number, data: { name: string; url: string; isPublic: boolean; autoUpdate: boolean; groupMode?: string; customGroup?: string | null }) =>
     sourceMutated(http.put(`/api/subscriptions/${id}`, data)),
   list: () => http.get<Subscription[]>('/api/subscriptions'),
-  create: (data: { name: string; url: string; isPublic: boolean; autoUpdate: boolean }) =>
+  create: (data: { name: string; url: string; isPublic: boolean; autoUpdate: boolean; groupMode?: string; customGroup?: string | null }) =>
     sourceMutated(http.post<{ id: number }>('/api/subscriptions', data)),
   /** 刷新书源订阅会导入 / 更新书源，搜索缓存一并失效 */
   refresh: (id: number) => sourceMutated(http.post<ImportResult>(`/api/subscriptions/${id}/refresh`)),
@@ -349,6 +354,9 @@ export const shelfApi = {
   /** 点击正文图片（段评、本章说等），src 为正文中的完整图片地址 */
   clickImage: (id: number, index: number, src: string) =>
     http.post<ActionResult>(`/api/shelf/${id}/content/${index}/click`, { src }),
+  /** 书源事件回调（callBackJs：自定义按钮、阅读开始/结束等） */
+  callback: (id: number, event: string, index?: number | null, result?: string | null) =>
+    http.post<ActionResult>(`/api/shelf/${id}/callback`, { event, index: index ?? null, result: result ?? null }),
   localInfo: () => http.get<LocalBookInfo>('/api/shelf/local/info'),
   /** 上传本地书籍（EPUB / TXT / MOBI / AZW3 / AZW / UMD / PDF），onProgress 为 0-1 */
   /** pages：PDF 的页数（浏览器读出后提交，服务器按页数生成目录） */
@@ -487,14 +495,48 @@ export interface BackupImportSummary {
   warnings: string[]
 }
 
+export type ChapterMediaType = 'video' | 'audio' | 'image' | 'text'
+export type MediaStreamType = 'hls' | 'dash' | 'flv' | 'ts' | 'direct'
+
+export interface ChapterPlaybackInfo {
+  readonly hls: boolean
+  readonly streamType?: MediaStreamType
+  readonly src?: string
+  readonly expiresIn?: number
+  readonly chapterType?: ChapterMediaType
+  readonly hasLyric?: boolean
+  readonly hasDanmaku?: boolean
+}
+
+export interface DirectVideoPlaybackInfo {
+  readonly title: string
+  readonly sourceName: string
+  readonly hls: boolean
+  readonly streamType?: MediaStreamType
+  readonly progressKey: string
+  readonly src: string
+  readonly expiresIn: number
+}
+
+export interface ChapterSubContent {
+  readonly lyric: string | null
+  readonly danmaku: string | null
+}
+
 /** 音频书籍：音频由服务器转发（带书源请求头、Cookie，支持拖动进度） */
 export const audioApi = {
   info: (id: number, index: number, refresh = false) =>
-    http.get<{ hls: boolean }>(`/api/shelf/${id}/audio/${index}/info${refresh ? '?refresh=1' : ''}`),
+    http.get<{ hls: boolean; streamType?: MediaStreamType; chapterType?: ChapterMediaType; hasLyric?: boolean; hasDanmaku?: boolean }>(
+      `/api/shelf/${id}/audio/${index}/info${refresh ? '?refresh=1' : ''}`,
+    ),
   playback: (id: number, index: number, refresh: boolean, signal: AbortSignal) =>
-    http.get<{ readonly hls: boolean; readonly src: string; readonly expiresIn: number }>(
+    http.get<ChapterPlaybackInfo>(
       `/api/shelf/${id}/audio/${index}/info?ticket=1${refresh ? '&refresh=1' : ''}`, signal,
     ),
+  sub: (id: number, index: number, signal?: AbortSignal) =>
+    http.get<ChapterSubContent>(`/api/shelf/${id}/audio/${index}/sub`, signal),
+  directPlayback: (token: string, signal: AbortSignal) =>
+    http.get<DirectVideoPlaybackInfo>(`/api/video/direct/${encodeURIComponent(token)}/info`, signal),
 }
 
 /** 在线朗读引擎（App 的 httpTTS） */
@@ -675,6 +717,8 @@ export interface ActionResult {
   uiData: Record<string, string | null>
   /** 脚本通过 copyText 要复制的文本 */
   clipboard?: string | null
+  /** 脚本通过 java.showPhoto 请求预览的图片地址 */
+  photos?: string[]
 }
 
 export interface LoginV2ActionResult {

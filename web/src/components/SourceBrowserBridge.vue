@@ -12,6 +12,7 @@
  * 经服务器转发（带书源的 Cookie），避免隔离的 iframe 请求书源网站时跨域失败。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch, nextTick } from 'vue'
+import { useRouter } from 'vue-router'
 import { NButton, NDrawer, NDrawerContent, NInput, NModal, NSpace, useMessage } from 'naive-ui'
 import { authApi } from '@/api'
 import { http, ApiError, getClientId, getToken, isNetworkError, proxyImage } from '@/api/http'
@@ -21,10 +22,11 @@ import { buildPageShim, decodeBase64Text, pageCharset, rewriteNavigation } from 
 import { useAuthStore } from '@/stores/auth'
 import { useOfflineStore } from '@/stores/offline'
 import { t } from '@/i18n'
+import ImageViewer from './ImageViewer.vue'
 import RemoteScreen from './RemoteScreen.vue'
 
 interface BrowserEvent {
-  type: 'browser' | 'captcha' | 'sheet' | 'close' | 'notice' | 'cloak'
+  type: 'browser' | 'captcha' | 'sheet' | 'close' | 'notice' | 'cloak' | 'video'
   token: string
   sourceName: string
   sourceUrl: string
@@ -63,6 +65,7 @@ let pageSeq = 0
 
 const auth = useAuthStore()
 const offline = useOfflineStore()
+const router = useRouter()
 const message = useMessage()
 
 const queue = ref<BrowserEvent[]>([])
@@ -221,13 +224,32 @@ watch(
     if (on) reconnectIfNeeded()
   },
 )
+const photoViewerSrc = ref('')
+const showPhotoViewer = ref(false)
+function onShowPhoto(e: Event) {
+  const detail = (e as CustomEvent<{ url?: string; origin?: string }>).detail
+  const raw = typeof detail?.url === 'string' ? detail.url.trim() : ''
+  if (!raw) return
+  if (/^data:image\/(?:png|jpe?g|gif|webp|avif|bmp);base64,/i.test(raw)) {
+    photoViewerSrc.value = raw
+    showPhotoViewer.value = true
+    return
+  }
+  if (/^https?:\/\//i.test(raw)) {
+    photoViewerSrc.value = proxyImage(raw, detail?.origin ? { origin: detail.origin } : undefined)
+    showPhotoViewer.value = true
+  }
+}
+
 onMounted(() => {
   window.addEventListener('online', onOnline)
+  window.addEventListener('legado:show-photo', onShowPhoto)
   document.addEventListener('visibilitychange', onVisibilityChange)
 })
 onBeforeUnmount(() => {
   unmounted = true
   window.removeEventListener('online', onOnline)
+  window.removeEventListener('legado:show-photo', onShowPhoto)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   disconnect()
 })
@@ -257,6 +279,11 @@ function onEvent(ev: BrowserEvent) {
         { duration: 8000, closable: true },
       )
     }
+    return
+  }
+  if (ev.type === 'video') {
+    sheet.value = null
+    if (ev.token) void router.push({ name: 'watch-direct', params: { token: ev.token } })
     return
   }
   if (ev.type === 'sheet') {
@@ -780,6 +807,7 @@ const captchaSrc = computed(() =>
       <div v-else class="sheet-empty muted">{{ t('书源没有提供可显示的网页') }}</div>
     </n-drawer-content>
   </n-drawer>
+  <image-viewer v-model:show="showPhotoViewer" :src="photoViewerSrc" />
 </template>
 
 <style scoped>
