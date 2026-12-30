@@ -96,8 +96,12 @@ class ProxyResolverTest {
         assertFalse(spec.allows("https://other.net/"))
         assertFalse(spec.allows("http://169.254.169.254/"))
         assertTrue(spec.allows("data:text/plain,x"))
-        // 浏览器里只额外放行 Cloudflare 验证码
+        // 浏览器里额外放行常见人机验证域名，同时仍拒绝无关外部站点
         assertTrue(ProxyResolver.allowsInBrowser(spec.sites, "https://challenges.cloudflare.com/turnstile"))
+        assertTrue(ProxyResolver.allowsInBrowser(spec.sites, "https://a.challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/flow/ov1/1|2"))
+        assertTrue(ProxyResolver.allowsInBrowser(spec.sites, "https://static.cloudflareinsights.com/beacon.min.js"))
+        assertTrue(ProxyResolver.allowsInBrowser(spec.sites, "https://js.hcaptcha.com/1/api.js"))
+        assertFalse(ProxyResolver.allowsInBrowser(spec.sites, "https://api.cloudflare.com/client/v4/zones"))
         assertFalse(ProxyResolver.allowsInBrowser(spec.sites, "https://other.net/"))
         assertTrue(ProxyResolver.allowsInBrowser(null, "https://other.net/"))
     }

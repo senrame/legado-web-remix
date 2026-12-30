@@ -8,7 +8,9 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketAddress
 import java.net.URI
+import java.net.UnknownHostException
 import javax.net.SocketFactory
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
  * 书源请求的内网防护：阻止服务器替书源（以及用户提交的书籍地址等）访问本机、内网、链路本地等地址，
@@ -134,7 +136,7 @@ object NetworkGuard {
         throw BlockedException(host?.takeIf { it.isNotBlank() && it != addr.hostAddress }?.let { "$it (${addr.hostAddress})" } ?: addr.hostAddress)
     }
 
-    /** 按主机名检查（会解析域名）：SOCKS 代理地址、无头浏览器的请求 */
+    /** JVM 请求保留连接阶段的 DNS 错误分类。 */
     fun checkHost(host: String) {
         if (!enabled) return
         val h = host.removePrefix("[").removeSuffix("]")
@@ -148,14 +150,106 @@ object NetworkGuard {
 
     fun isBlockedHost(host: String): Boolean = runCatching { checkHost(host) }.isFailure
 
-    fun browserRequestAllowed(url: String): Boolean {
+    /** 浏览器会独立解析域名，因此解析失败时不能放行。 */
+    internal fun checkBrowserHost(host: String, resolve: (String) -> Array<InetAddress> = InetAddress::getAllByName) {
+        if (!enabled) return
+        val h = host.removePrefix("[").removeSuffix("]")
+        if (h.isBlank()) throw UnknownHostException(host)
+        val addresses = resolve(h)
+        if (addresses.isEmpty()) throw UnknownHostException(host)
+        addresses.forEach { check(h, it) }
+    }
+
+    internal fun checkBrowserProxy(proxy: String) {
+        if (!enabled) return
+        checkBrowserHost(URI(proxy).host ?: throw UnknownHostException("浏览器代理地址无效"))
+    }
+
+    fun browserRequestAllowed(url: String): Boolean = browserRequestAllowed(url, InetAddress::getAllByName)
+
+    internal fun browserRequestAllowed(url: String, resolve: (String) -> Array<InetAddress>): Boolean {
         if (!enabled) return true
-        val uri = runCatching { URI(url) }.getOrNull() ?: return false
-        return when (uri.scheme?.lowercase()) {
-            "http", "https", "ws", "wss" -> uri.host?.let { !isBlockedHost(it) } ?: false
+        val trimmed = url.trim()
+        val colon = trimmed.indexOf(':')
+        if (colon <= 0) return false
+        return when (trimmed.substring(0, colon).lowercase()) {
             "data", "blob", "about", "chrome-error" -> true
+            "http", "https" -> {
+                val host = trimmed.toHttpUrlOrNull()?.host ?: return false
+                runCatching { checkBrowserHost(host, resolve) }.isSuccess
+            }
+            "ws", "wss" -> {
+                val httpLike = if (colon == 2) "http" + trimmed.substring(2) else "https" + trimmed.substring(3)
+                val host = httpLike.toHttpUrlOrNull()?.host ?: return false
+                runCatching { checkBrowserHost(host, resolve) }.isSuccess
+            }
             else -> false
         }
+    }
+
+    /**
+     * 仅用于“管理员按域名配置的代理”且已通过 [ProxyResolver.allowsInBrowser] 校验的浏览器请求：
+     * 目标域名由代理端解析，家用 NAS 本机 DNS 可能无法解析或返回路由器 FakeIP（198.18.0.0/15）。
+     * 字面私网 IP、localhost / 单标签 / 内网后缀主机名，以及本机解析到的真实局域网 / 回环 / 0.0.0.0 / 云元数据地址仍严格拦截。
+     */
+    fun browserRequestAllowedViaScopedProxy(url: String): Boolean =
+        browserRequestAllowedViaScopedProxy(url, InetAddress::getAllByName)
+
+    internal fun browserRequestAllowedViaScopedProxy(
+        url: String,
+        resolve: (String) -> Array<InetAddress>,
+    ): Boolean {
+        if (!enabled) return true
+        val trimmed = url.trim()
+        val colon = trimmed.indexOf(':')
+        if (colon <= 0) return false
+        val host = when (trimmed.substring(0, colon).lowercase()) {
+            "data", "blob", "about", "chrome-error" -> return true
+            "http", "https" -> trimmed.toHttpUrlOrNull()?.host ?: return false
+            "ws", "wss" -> {
+                val httpLike = if (colon == 2) "http" + trimmed.substring(2) else "https" + trimmed.substring(3)
+                httpLike.toHttpUrlOrNull()?.host ?: return false
+            }
+            else -> return false
+        }
+        val normalized = host.removePrefix("[").removeSuffix("]").trimEnd('.').lowercase()
+        if (normalized.isBlank()) return false
+        val literalIp = parseIp(normalized)
+        if (literalIp != null) {
+            return runCatching { check(normalized, literalIp) }.isSuccess
+        }
+        if (isLocalOnlyHostname(normalized)) {
+            return runCatching { checkBrowserHost(normalized, resolve) }.isSuccess
+        }
+        val addresses = try {
+            resolve(normalized)
+        } catch (_: Exception) {
+            return true
+        }
+        if (addresses.isEmpty()) return true
+        return addresses.all { addr ->
+            isProxyFakeIp(addr) || runCatching { check(normalized, addr) }.isSuccess
+        }
+    }
+
+    private fun isLocalOnlyHostname(host: String): Boolean {
+        if (!host.contains('.')) return true
+        return host == "localhost" ||
+            host.endsWith(".localhost") ||
+            host.endsWith(".local") ||
+            host.endsWith(".lan") ||
+            host.endsWith(".internal") ||
+            host.endsWith(".home.arpa") ||
+            host.endsWith(".localdomain")
+    }
+
+    private fun isProxyFakeIp(addr: InetAddress): Boolean {
+        if (addr is Inet4Address) {
+            val b0 = addr.address[0].toInt() and 0xFF
+            val b1 = addr.address[1].toInt() and 0xFF
+            if (b0 == 198 && b1 in 18..19) return true
+        }
+        return false
     }
 
     /** 原始的主机名：InetAddress 由域名解析得到时保留着域名（toString 为 “域名/IP”），不触发反向解析 */

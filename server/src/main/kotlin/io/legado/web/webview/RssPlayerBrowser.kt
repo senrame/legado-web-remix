@@ -2,7 +2,6 @@ package io.legado.web.webview
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
-import io.legado.app.help.engine.WebViewProvider
 import io.legado.app.help.http.await
 import io.legado.web.auth.BadRequestException
 import io.legado.web.security.NetworkGuard
@@ -40,11 +39,9 @@ internal class RssPlayerBrowser(private val headless: () -> CdpWebViewProvider?)
         val browser = headless() ?: throw BadRequestException("未配置默认浏览器，无法解析旧版订阅视频")
         val origin = page.article.takeIf { page.useOrigin }
         val address = (origin?.newBuilder()?.fragment(null)?.build()?.toString() ?: "https://rss-player.invalid/")
-        val request = WebViewProvider.Request(address, null, null, null,
-            proxyServer = "http://127.0.0.1:9")
         return try {
             withTimeoutOrNull(14_000) {
-                browser.withPage(request) { conn, session, frame ->
+                browser.withRssPlaybackPage { conn, session, frame ->
                     resolvePage(page, episode, conn, session, frame, address, origin) { js -> browser.evaluate(conn, session, js) }
                 }
             }

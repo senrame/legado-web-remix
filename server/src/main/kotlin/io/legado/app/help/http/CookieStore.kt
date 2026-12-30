@@ -8,10 +8,15 @@ import io.legado.app.constant.AppPattern.semicolonRegex
 import io.legado.app.help.CacheManager
 import io.legado.app.help.engine.Engine
 import io.legado.app.help.engine.EngineContext
+import io.legado.app.help.engine.SourceCookieScope
+import io.legado.app.help.engine.SourcePageCookies
+import io.legado.app.help.engine.withFallbackCookieHeader
 import io.legado.app.help.http.CookieManager.getCookieNoSession
 import io.legado.app.help.http.CookieManager.mergeCookiesToMap
 import io.legado.app.utils.NetworkUtils
 import io.legado.app.utils.splitNotBlank
+import okhttp3.Cookie
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 object CookieStore {
 
@@ -131,4 +136,33 @@ object CookieStore {
     }
 
 
+}
+
+/** Cookie API exposed to a source script. */
+class SourceScriptCookies internal constructor(private val source: SourceCookieScope?) {
+    private fun matching(url: String): List<Cookie> {
+        val target = url.toHttpUrlOrNull() ?: return emptyList()
+        val scope = source ?: return emptyList()
+        return SourcePageCookies.matching(EngineContext.currentUserId, scope, target, forDocument = true)
+    }
+
+    fun getCookie(url: String): String = matching(url).withFallbackCookieHeader(CookieStore.getCookie(url))
+
+    fun getKey(url: String, key: String): String = matching(url).firstOrNull { it.name == key }?.value
+        ?: CookieStore.getKey(url, key)
+
+    fun setCookie(url: String, cookie: String?) = CookieStore.setCookie(url, cookie)
+
+    fun replaceCookie(url: String, cookie: String) = CookieStore.replaceCookie(url, cookie)
+
+    fun removeCookie(url: String) {
+        CookieStore.removeCookie(url)
+        val target = url.toHttpUrlOrNull() ?: return
+        val scope = source ?: return
+        SourcePageCookies.clear(EngineContext.currentUserId, scope, target)
+    }
+
+    fun cookieToMap(cookie: String) = CookieStore.cookieToMap(cookie)
+
+    fun mapToCookie(cookieMap: Map<String, String>?) = CookieStore.mapToCookie(cookieMap)
 }

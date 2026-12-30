@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.isActive
 import okhttp3.Response
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
@@ -90,7 +91,9 @@ object ChallengeSolver {
         val key = "${ctx?.userId ?: 0}|$host|${proxy?.toChrome().orEmpty()}"
         failedAt[key]?.let { if (System.currentTimeMillis() - it < FAIL_COOLDOWN_MS) return false }
         val job = inflight.computeIfAbsent(key) {
-            scope.async(ctx ?: EmptyCoroutineContext, start = CoroutineStart.LAZY) {
+            val runnerScope = scope.takeIf { it.isActive }
+                ?: CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO).also { scope = it }
+            runnerScope.async(ctx ?: EmptyCoroutineContext, start = CoroutineStart.LAZY) {
                 run(provider, source, url, proxy).also { ok -> if (!ok) failedAt[key] = System.currentTimeMillis() else failedAt.remove(key) }
             }
         }

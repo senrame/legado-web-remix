@@ -7,12 +7,20 @@ import io.legado.app.help.http.CookieStore
 import io.legado.app.utils.NetworkUtils
 import io.legado.web.auth.BadRequestException
 import io.legado.web.db.Cookies
+import io.legado.web.db.SourcePageCookieJars
+import io.legado.web.db.dbBlocking
 import io.legado.web.db.dbQuery
+import io.legado.web.db.decodePageCookies
 import io.legado.web.security.NetworkGuard
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.HttpUrl
 import okhttp3.Response
+import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.greater
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.selectAll
+import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -48,6 +56,18 @@ class SiteAccountService(private val bridge: BrowserBridge, private val notifier
             if (names.isEmpty()) return@forEach
             if (domain.startsWith(BROWSER_PREFIX)) browser[domain.removePrefix(BROWSER_PREFIX)] = names else own[domain] = names
         }
+        val now = System.currentTimeMillis()
+        val scoped = dbQuery {
+            SourcePageCookieJars.selectAll().where { (SourcePageCookieJars.userId eq userId) and (SourcePageCookieJars.lastExpiry greater now) }
+                .map { row ->
+                    val url = HttpUrl.Builder().scheme("https").host(row[SourcePageCookieJars.host]).build()
+                    val names = decodePageCookies(url, row[SourcePageCookieJars.cookies]).filter { it.expiresAt > now }.map { it.name }
+                    row[SourcePageCookieJars.site] to names
+                }
+        }
+        scoped.forEach { (domain, names) ->
+            if (names.isNotEmpty()) own[domain] = (own[domain].orEmpty() + names).distinct()
+        }
         return (own.keys + browser.keys).sorted().map { SiteAccount(it, own[it].orEmpty(), browser[it].orEmpty()) }
     }
 
@@ -58,6 +78,9 @@ class SiteAccountService(private val bridge: BrowserBridge, private val notifier
         EngineContext.with(EngineContext(userId)) { CookieStore.removeCookie("http://$d/") }
         Engine.store.deleteCookie(userId, d)
         Engine.store.deleteCookie(userId, BROWSER_PREFIX + d)
+        dbBlocking {
+            SourcePageCookieJars.deleteWhere { (SourcePageCookieJars.userId eq userId) and (site eq d) }
+        }
         expiredNoticed.keys.removeIf { it == "$userId|$d" }
     }
 
@@ -67,6 +90,7 @@ class SiteAccountService(private val bridge: BrowserBridge, private val notifier
         }
         val noticed = expiredNoticed.keys.filter { it.startsWith("$userId|") }.map { it.substringAfter('|') }
         (domains + noticed).distinct().forEach { clear(userId, it) }
+        dbQuery { SourcePageCookieJars.deleteWhere { SourcePageCookieJars.userId eq userId } }
     }
 
     /** 手动填写的 Cookie：合并保存到该网站 */
@@ -85,7 +109,11 @@ class SiteAccountService(private val bridge: BrowserBridge, private val notifier
         val url = httpUrl(req.url)
         if (!bridge.remoteAvailable()) throw BadRequestException("没有可用的远程浏览器，请手动填写 Cookie")
         val host = url.toHttpUrlOrNull()!!.host
-        NetworkGuard.checkHost(host)
+        try {
+            NetworkGuard.checkBrowserHost(host)
+        } catch (_: UnknownHostException) {
+            throw BadRequestException("无法解析网站地址 $host")
+        }
         // 以该网站为“书源”打开：没有书源设置，代理按全局设置
         val source = BookSource(bookSourceUrl = url.toHttpUrlOrNull()!!.resolve("/").toString(), bookSourceName = host)
         val ctx = EngineContext(userId).apply { clientId = req.client?.takeIf { it.length in 8..64 } }

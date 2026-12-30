@@ -128,8 +128,16 @@ class BrowserRouter(private val settings: SettingService, private val contexts: 
 
     private fun backend(target: Destination) = backends.computeIfAbsent(target) {
         val connection = BrowserConnection({ target.address }, contexts)
-        Backend(CdpWebViewProvider({ target.address }, contexts, connection, usingCloak = target.cloak), RemoteBrowserManager({ target.address }, contexts,
-            if (target.cloak) cloakQueue else BrowserTaskQueue(), connection))
+        Backend(
+            CdpWebViewProvider({ target.address }, contexts, connection, usingCloak = target.cloak),
+            RemoteBrowserManager(
+                { target.address },
+                contexts,
+                if (target.cloak) cloakQueue else BrowserTaskQueue(),
+                connection,
+                usingCloak = target.cloak,
+            ),
+        )
     }
 
     fun remote(url: String, userId: Long = EngineContext.currentUserId): RemoteBrowserManager = backend(destination(url, userId)).remote
@@ -138,6 +146,34 @@ class BrowserRouter(private val settings: SettingService, private val contexts: 
         .takeIf(String::isNotEmpty)?.let { backend(Destination(it, false)).web }
 
     fun canSwitch(url: String, userId: Long = EngineContext.currentUserId) = !destination(url, userId).cloak && settings.get(SettingService.CLOAK_BROWSER_CDP).isNotBlank()
+
+    override fun supportsCloakFetch(url: String?, userId: Long): Boolean {
+        if (settings.get(SettingService.CLOAK_BROWSER_CDP).isBlank()) return false
+        val host = url?.substringBefore(",{")?.toHttpUrlOrNull()?.host?.trimEnd('.') ?: return false
+        fun matches(rule: String) =
+            if (rule.startsWith("*.")) host.endsWith("." + rule.substring(2)) else host == rule
+        return runCatching {
+            domains(settings.get(SettingService.CLOAK_BROWSER_SITES)).any(::matches) ||
+                (userId > 0 && domains(personalSites(userId)).any(::matches)) ||
+                sharedSites().any(::matches)
+        }.getOrDefault(false)
+    }
+
+    override suspend fun fetchViaCloak(request: WebViewProvider.FetchRequest): WebViewProvider.FetchResult {
+        val cloakAddress = settings.get(SettingService.CLOAK_BROWSER_CDP).trim()
+            .ifEmpty { throw NoStackTraceException("该站点指定使用 Cloak，但没有设置 Cloak 浏览器地址") }
+        val target = Destination(cloakAddress, true)
+        val ctx = coroutineContext
+        var acquired = false
+        try {
+            withContext(Dispatchers.IO) { acquired = cloakQueue.acquire(UUID.randomUUID().toString()) { !ctx.isActive } }
+            if (!acquired) throw kotlinx.coroutines.CancellationException("浏览器任务已取消")
+            ctx.ensureActive()
+            return backend(target).web.fetch(request)
+        } finally {
+            if (acquired) cloakQueue.release()
+        }
+    }
 
     override suspend fun load(request: WebViewProvider.Request): WebViewProvider.Result {
         var target = destination(request.url)

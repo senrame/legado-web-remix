@@ -3,6 +3,11 @@ package io.legado.web.service
 import io.legado.app.data.entities.BaseSource
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.engine.EngineContext
+import io.legado.app.help.engine.MAX_PAGE_COOKIE
+import io.legado.app.help.engine.PageCookieJar
+import io.legado.app.help.engine.SourceCookieScope
+import io.legado.app.help.engine.SourcePageCookies
+import io.legado.app.help.engine.cookieScope
 import io.legado.app.help.http.CookieManager
 import io.legado.app.help.http.CookieStore
 import io.legado.app.help.http.okHttpClient
@@ -10,6 +15,7 @@ import io.legado.app.help.http.tagEngineContext
 import io.legado.app.help.source.SourceVerificationHelp
 import io.legado.app.model.analyzeRule.AnalyzeUrl
 import io.legado.app.utils.GSON
+import io.legado.app.utils.NetworkUtils
 import io.legado.app.utils.fromJsonObject
 import io.legado.web.auth.BadRequestException
 import io.legado.web.auth.ForbiddenException
@@ -19,12 +25,17 @@ import io.legado.web.webview.RemoteSession
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.slf4j.LoggerFactory
 import java.net.URLDecoder
+import java.net.ProtocolException
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
@@ -43,7 +54,12 @@ import java.util.concurrent.TimeoutException
  *
  * 用户没有打开页面（没有 SSE 连接）时返回 null，按原来的方式处理（新标签页打开 / 重新请求）。
  */
-class BrowserBridge : SourceVerificationHelp.Handler {
+class BrowserBridge internal constructor(httpClient: OkHttpClient) : SourceVerificationHelp.Handler {
+
+    constructor() : this(okHttpClient)
+
+    private val proxyClient = httpClient.newBuilder().followRedirects(false).followSslRedirects(false)
+        .cookieJar(CookieJar.NO_COOKIES).build()
 
     private val logger = LoggerFactory.getLogger(BrowserBridge::class.java)
 
@@ -98,7 +114,23 @@ class BrowserBridge : SourceVerificationHelp.Handler {
     data class PageCookie(val url: String = "", val cookie: String = "")
 
     /** 一个网页的转发权限：只能访问书源自己的网站（书源地址、登录脚本、jsLib、书源变量中出现的网站）和网页本身的网站 */
-    private class ProxySession(val userId: Long, val hosts: Set<String>, val created: Long = System.currentTimeMillis())
+    private class ProxySession(
+        val userId: Long,
+        val source: SourceCookieScope,
+        val hosts: Set<String>,
+        val pageUrl: HttpUrl?,
+        val created: Long = System.currentTimeMillis(),
+    ) {
+        val localCookies = ConcurrentHashMap<String, PageCookieJar>()
+
+        fun cookieHeader(url: HttpUrl, forDocument: Boolean = false): String {
+            val scoped = SourcePageCookies.matching(userId, source, url)
+            val local = localCookies[url.host]?.matching(url).orEmpty()
+            return (scoped + local).distinctBy { it.name to it.path }
+                .filter { !forDocument || !it.httpOnly }
+                .sortedByDescending { it.path.length }.joinToString("; ") { "${it.name}=${it.value}" }
+        }
+    }
 
     data class BrowserResult(
         val url: String = "",
@@ -122,8 +154,9 @@ class BrowserBridge : SourceVerificationHelp.Handler {
     )
 
     private class Listener(val clientId: String?, val channel: Channel<String>)
+    private data class EventStreams(val listeners: Set<Listener>, val offlineSince: Long? = null)
 
-    private val listeners = ConcurrentHashMap<Long, MutableSet<Listener>>()
+    private val eventStreams = ConcurrentHashMap<Long, EventStreams>()
     private val pending = ConcurrentHashMap<String, Pending>()
     private val sessions = ConcurrentHashMap<String, ProxySession>()
 
@@ -144,36 +177,54 @@ class BrowserBridge : SourceVerificationHelp.Handler {
         @Volatile var acquired = false
         /** 打开完成（成功或失败）或放弃排队 */
         @Volatile var settled = false
-        /** 正在显示画面的连接数；显示过一次后，全部断开的时间 */
-        val screens = java.util.concurrent.atomic.AtomicInteger(0)
+        /** 正在显示画面的连接数 */
+        var screens = 0
         @Volatile var shown = false
-        @Volatile var screenLeftAt = 0L
     }
     private val remoteSessions = ConcurrentHashMap<String, RemoteEntry>()
 
-    /** 用户的页面全部断开（刷新、关闭）的时间 */
-    private val offlineSince = ConcurrentHashMap<Long, Long>()
+    private fun offlineTooLong(streams: EventStreams): Boolean =
+        streams.offlineSince?.let { System.currentTimeMillis() - it > ABANDON_MS } == true
 
     /**
-     * 远程网页已经没人看了：显示过的网页画面连接断开超过 [ABANDON_MS]（刷新后会重新弹出并重连），
-     * 或者该用户的页面全部断开超过 [ABANDON_MS]（还在排队、还没显示出来的网页）。
-     * 这时自动取消，关闭网页并让排队的下一个打开，不必等到超时
+     * 还没显示过的网页允许用户在 [ABANDON_MS] 内重新连接事件流。
      */
-    private fun abandoned(entry: RemoteEntry): Boolean {
-        val now = System.currentTimeMillis()
-        if (entry.shown && entry.screens.get() == 0 && now - entry.screenLeftAt > ABANDON_MS) return true
-        val since = offlineSince[entry.userId] ?: return false
-        return !hasListener(entry.userId) && now - since > ABANDON_MS
+    private fun cancelAbandoned(entry: RemoteEntry, p: Pending): Boolean = synchronized(entry) {
+        if (entry.shown) return false // 画面建立后由最后一个连接断开时取消
+        var cancelled = false
+        eventStreams.computeIfPresent(entry.userId) { _, streams ->
+            if (offlineTooLong(streams)) cancelled = p.future.complete(BrowserResult(cancel = true))
+            streams
+        }
+        cancelled
     }
 
-    /** 远程画面连接建立 / 断开（由画面的 SSE 路由调用） */
+    /** 远程画面 WebSocket 建立 / 断开 */
     fun screenOpened(token: String) {
-        remoteSessions[token]?.let { it.screens.incrementAndGet(); it.shown = true }
+        remoteSessions[token]?.let { entry ->
+            synchronized(entry) {
+                entry.screens++
+                entry.shown = true
+            }
+        }
     }
 
     fun screenClosed(token: String) {
-        remoteSessions[token]?.let { e ->
-            if (e.screens.decrementAndGet() <= 0) e.screenLeftAt = System.currentTimeMillis()
+        remoteSessions[token]?.let { entry ->
+            synchronized(entry) {
+                if (entry.screens > 0) entry.screens--
+                cancelUnwatchedScreen(token, entry)
+            }
+        }
+    }
+
+    private fun cancelUnwatchedScreen(token: String, entry: RemoteEntry) {
+        if (entry.shown && entry.screens == 0) {
+            // Serialize cancellation with a new stream registering for this user.
+            eventStreams.computeIfPresent(entry.userId) { _, streams ->
+                if (streams.listeners.isEmpty()) pending[token]?.future?.complete(BrowserResult(cancel = true))
+                streams
+            }
         }
     }
 
@@ -192,6 +243,8 @@ class BrowserBridge : SourceVerificationHelp.Handler {
         private const val SESSION_TTL = 2 * 3600_000L
         private const val MAX_PROXY_BODY = 2 * 1024 * 1024
         private const val MAX_PROXY_RESPONSE = 8 * 1024 * 1024
+        private const val MAX_PROXY_REDIRECTS = 20
+        private val redirectStatuses = setOf(300, 301, 302, 303, 307, 308)
         private val hostRegex = Regex("""https?://([A-Za-z0-9.\-]+)""")
         private val blockedRequestHeaders = setOf(
             "host", "cookie", "content-length", "connection", "origin", "referer", "accept-encoding", "user-agent",
@@ -215,93 +268,175 @@ class BrowserBridge : SourceVerificationHelp.Handler {
         val now = System.currentTimeMillis()
         sessions.entries.removeIf { now - it.value.created > SESSION_TTL }
         val own = sourceHosts(source)
-        val pageHost = url.toHttpUrlOrNull()?.host?.lowercase()
-        sessions[token] = ProxySession(userId, own + hostsOf(html) + listOfNotNull(pageHost))
+        val pageUrl = url.toHttpUrlOrNull()
+        val pageHost = pageUrl?.host
+        val session = ProxySession(userId, source.cookieScope(), own + hostsOf(html) + listOfNotNull(pageHost), pageUrl)
+        val sourceUrl = source.getKey().toHttpUrlOrNull()
+        if (pageUrl != null && sourceUrl != null && pageHost == sourceUrl.host && (pageUrl.isHttps || !sourceUrl.isHttps)) {
+            // Site cookies lack host and visibility metadata. Seed only the source's starting host, for requests.
+            val site = NetworkUtils.getSubDomain(pageUrl.toString())
+            val legacy = EngineContext.with(EngineContext(userId)) {
+                CookieManager.mergeCookiesToMap(CookieManager.getCookieNoSession(site), CookieManager.getSessionCookie(site))
+            }
+            val attributes = if (pageUrl.isHttps) "; Path=/; HttpOnly; Secure" else "; Path=/; HttpOnly"
+            session.localCookies.computeIfAbsent(pageUrl.host) { PageCookieJar() }.save(pageUrl, legacy.mapNotNull { (name, value) ->
+                Cookie.parse(pageUrl, "$name=$value$attributes")
+            })
+        }
+        sessions[token] = session
         return html != null || (pageHost != null && pageHost in own)
     }
 
-    /**
-     * 转发网页中的请求：带上该用户保存的 Cookie，响应中的 Cookie 保存下来（与书源请求共用，和 App 中 WebView 与书源共用 Cookie 相同）
-     */
+    /** 转发网页中的请求，Cookie 按当前会话和目标主机保存。 */
     fun fetch(userId: Long, token: String, req: ProxyRequest): ProxyResponse {
         val session = sessions[token] ?: throw NotFoundException("网页已关闭，请重新打开")
         if (session.userId != userId) throw ForbiddenException()
         val url = req.url.toHttpUrlOrNull() ?: throw BadRequestException("地址无效")
-        if (url.host.lowercase() !in session.hosts) throw ForbiddenException("只能访问书源自己的网站（${url.host}）")
+        requireProxyHost(session, url)
         val method = req.method.uppercase()
         if (method !in setOf("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")) throw BadRequestException("不支持的请求方法")
         val bodyBytes = req.body?.let { runCatching { Base64.getDecoder().decode(it) }.getOrNull() ?: throw BadRequestException("请求体无效") }
         if ((bodyBytes?.size ?: 0) > MAX_PROXY_BODY) throw BadRequestException("请求体过大")
         val builder = Request.Builder().url(url)
         req.headers.forEach { (k, v) -> if (k.lowercase() !in blockedRequestHeaders && k.isNotBlank()) builder.header(k, v.take(8192)) }
-        builder.header(CookieManager.cookieJarHeader, "1")
-        req.referer?.takeIf { it.startsWith("http", true) }?.let { builder.header("Referer", it.take(2048)) }
+        req.referer?.toHttpUrlOrNull()?.takeIf { it.host in session.hosts }?.let { referer ->
+            val safe = referer.newBuilder().username("").password("").fragment(null)
+            if (!sameOrigin(url, referer)) safe.encodedPath("/").query(null)
+            builder.header("Referer", safe.build().toString().take(2048))
+        }
         val contentType = req.headers.entries.firstOrNull { it.key.equals("content-type", true) }?.value
         val body = if (method == "GET" || method == "HEAD") null else (bodyBytes ?: ByteArray(0)).toRequestBody(contentType?.toMediaTypeOrNull())
         builder.method(method, body)
         return EngineContext.with(EngineContext(userId)) {
-            okHttpClient.newCall(builder.tagEngineContext().build()).execute().use { res ->
-                val bytes = res.body.byteStream().use { it.readNBytes(MAX_PROXY_RESPONSE + 1) }
-                if (bytes.size > MAX_PROXY_RESPONSE) throw BadRequestException("网页内容过大")
-                val headers = res.headers.names()
-                    .filter { it.lowercase() !in droppedResponseHeaders }
-                    .associate { it.lowercase() to res.headers(it).joinToString(", ") }
-                val finalUrl = res.request.url.toString()
-                ProxyResponse(res.code, finalUrl, headers, Base64.getEncoder().encodeToString(bytes), CookieStore.getCookie(finalUrl))
+            fetchAuthorized(session, builder.build())
+        }
+    }
+
+    private fun requireProxyHost(session: ProxySession, url: HttpUrl) {
+        if (url.host !in session.hosts) throw ForbiddenException("只能访问书源自己的网站（${url.host}）")
+        if (url.username.isNotEmpty() || url.password.isNotEmpty()) throw BadRequestException("网址不能包含凭据")
+    }
+
+    private fun sameOrigin(first: HttpUrl, second: HttpUrl): Boolean =
+        first.host == second.host && first.scheme == second.scheme && first.port == second.port
+
+    private fun fetchAuthorized(session: ProxySession, initial: Request): ProxyResponse {
+        val timeout = proxyClient.callTimeoutMillis.toLong()
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout)
+        var request = initial
+        var redirects = 0
+        while (true) {
+            val hop = request.newBuilder().tagEngineContext()
+            session.cookieHeader(request.url).takeIf { it.isNotEmpty() }?.let { hop.header("Cookie", it) }
+            val call = proxyClient.newCall(hop.build())
+            if (timeout > 0) call.timeout().deadlineNanoTime(deadline)
+            request = call.execute().use { res ->
+                SourcePageCookies.save(session.userId, session.source, request.url, Cookie.parseAll(request.url, res.headers))
+                val next = res.header("Location")?.takeIf { res.code in redirectStatuses }?.let(request.url::resolve)
+                if (next == null) {
+                    val bytes = res.body.byteStream().use { it.readNBytes(MAX_PROXY_RESPONSE + 1) }
+                    if (bytes.size > MAX_PROXY_RESPONSE) throw BadRequestException("网页内容过大")
+                    val headers = res.headers.names()
+                        .filter { it.lowercase() !in droppedResponseHeaders }
+                        .associate { it.lowercase() to res.headers(it).joinToString(", ") }
+                    return ProxyResponse(res.code, request.url.toString(), headers, Base64.getEncoder().encodeToString(bytes),
+                        session.cookieHeader(request.url, forDocument = true))
+                }
+                requireProxyHost(session, next)
+                if (++redirects > MAX_PROXY_REDIRECTS) throw ProtocolException("Too many redirects: $redirects")
+                val sameOrigin = sameOrigin(request.url, next)
+                val redirect = if (sameOrigin) request.newBuilder() else Request.Builder()
+                val keepMethod = res.code in 307..308 || request.method == "GET" || request.method == "HEAD"
+                if (keepMethod) {
+                    if (!sameOrigin && (request.body?.contentLength() ?: 0) != 0L) {
+                        throw ForbiddenException("跨站重定向不能转发请求体")
+                    }
+                    redirect.method(request.method, request.body)
+                } else {
+                    redirect.get().removeHeader("Content-Type").removeHeader("Content-Length").removeHeader("Transfer-Encoding")
+                }
+                redirect.url(next).build()
             }
         }
     }
 
-    /**
-     * 网页中 document.cookie 写入的 Cookie：保存到该网站（App 中 WebView 的 Cookie 与书源共用，
-     * 书源随后用 cookie.getCookie 读取网页写入的结果，如书源设置中心的气泡样式）
-     */
+    /** Only the opened page's own host can hand off document cookie writes. */
     fun setPageCookie(userId: Long, token: String, c: PageCookie) {
         val session = sessions[token] ?: throw NotFoundException("网页已关闭，请重新打开")
         if (session.userId != userId) throw ForbiddenException()
         val url = c.url.toHttpUrlOrNull() ?: throw BadRequestException("地址无效")
-        if (url.host.lowercase() !in session.hosts) throw ForbiddenException("只能访问书源自己的网站（${url.host}）")
-        val pair = c.cookie.substringBefore(';').trim()
-        val name = pair.substringBefore('=', "").trim()
-        if (name.isEmpty() || pair.length > 8192) throw BadRequestException("Cookie 无效")
-        EngineContext.with(EngineContext(userId)) { CookieStore.replaceCookie(url.toString(), pair) }
+        requireProxyHost(session, url)
+        val raw = c.cookie.trim()
+        // The page shim sends a bare pair, which historically used the root path.
+        val cookie = if (raw.length <= MAX_PAGE_COOKIE) Cookie.parse(url, if (';' in raw) raw else "$raw; Path=/") else null
+        if (cookie == null) throw BadRequestException("Cookie 无效")
+        val local = session.localCookies[url.host]
+        if (local?.blocksPageWrite(url, cookie) == true) return
+        if (session.pageUrl?.let { sameOrigin(url, it) } == true) {
+            SourcePageCookies.save(userId, session.source, url, listOf(cookie), fromPage = true)
+        } else {
+            session.localCookies.computeIfAbsent(url.host) { PageCookieJar() }.save(url, listOf(cookie), fromPage = true)
+        }
     }
 
     // ---------------- SSE 连接 ----------------
 
     fun register(userId: Long, clientId: String?): Channel<String> {
         val ch = Channel<String>(Channel.BUFFERED)
-        listeners.computeIfAbsent(userId) { ConcurrentHashMap.newKeySet() }.add(Listener(clientId, ch))
-        offlineSince.remove(userId)
+        eventStreams.compute(userId) { _, current ->
+            EventStreams(current?.listeners.orEmpty() + Listener(clientId, ch))
+        }
         // 新打开的页面也能看到正在等待的请求
         pending.values.filter { it.userId == userId }.forEach { ch.trySend(GSON.toJson(it.event)) }
         return ch
     }
 
     fun unregister(userId: Long, ch: Channel<String>) {
-        listeners[userId]?.let { set ->
-            set.removeIf { it.channel === ch }
-            if (set.isEmpty()) {
-                listeners.remove(userId, set)
-                offlineSince[userId] = System.currentTimeMillis()
+        var becameOffline = false
+        eventStreams.computeIfPresent(userId) { _, streams ->
+            val remaining = streams.listeners.filterNot { it.channel === ch }.toSet()
+            when {
+                remaining.size == streams.listeners.size -> streams
+                remaining.isNotEmpty() -> EventStreams(remaining)
+                else -> {
+                    becameOffline = true
+                    EventStreams(emptySet(), System.currentTimeMillis())
+                }
             }
         }
         ch.close()
+        if (becameOffline) {
+            remoteSessions.forEach { (token, entry) ->
+                if (entry.userId == userId) synchronized(entry) { cancelUnwatchedScreen(token, entry) }
+            }
+        }
     }
 
     /** 发给发起请求的标签页；该标签页没有连接时发给该用户的所有页面 */
     private fun broadcast(userId: Long, event: BrowserEvent, clientId: String? = null) {
         val json = GSON.toJson(event)
-        val all = listeners[userId] ?: return
+        val all = eventStreams[userId]?.listeners ?: return
         val targets = clientId?.let { id -> all.filter { it.clientId == id } }?.takeIf { it.isNotEmpty() } ?: all
         targets.forEach { it.channel.trySend(json) }
     }
 
-    fun hasListener(userId: Long) = !listeners[userId].isNullOrEmpty()
+    fun hasListener(userId: Long) = !eventStreams[userId]?.listeners.isNullOrEmpty()
 
     /** 书源请求发现某网站的登录已失效：提示用户重新登录（sourceName 为网站） */
     fun notifyLoginExpired(userId: Long, clientId: String?, domain: String) {
         broadcast(userId, BrowserEvent("notice", UUID.randomUUID().toString(), domain, domain, NOTICE_LOGIN_EXPIRED), clientId)
+    }
+
+    /** 书源脚本调用 java.openVideoPlayer：通知前端打开站内视频播放器 */
+    fun notifyVideoPlayer(
+        userId: Long,
+        clientId: String?,
+        token: String,
+        sourceName: String,
+        sourceUrl: String,
+        title: String,
+    ) {
+        broadcast(userId, BrowserEvent("video", token, sourceName, sourceUrl, title), clientId)
     }
 
     // ---------------- 结果提交 ----------------
@@ -310,7 +445,7 @@ class BrowserBridge : SourceVerificationHelp.Handler {
         val p = pending[token] ?: throw NotFoundException("该网页请求已结束")
         if (p.userId != userId) throw ForbiddenException()
         if (p.event.type == "cloak" && !result.cancel) throw BadRequestException("请使用切换浏览器操作")
-        // 远程浏览器：网址、源码由服务器从浏览器取；网页写入的 Cookie 保存下来供书源随后的请求使用
+        // 远程浏览器：网址、源码由服务器从浏览器取；网页写入的 Cookie（及验证页的浏览器 UA）保存下来供书源随后的请求使用
         remoteSessions[token]?.let { entry ->
             val session = entry.session
             // 取消，或还在排队、打开失败时点了完成：都按取消处理
@@ -320,6 +455,7 @@ class BrowserBridge : SourceVerificationHelp.Handler {
                 } else {
                     val r = kotlinx.coroutines.withTimeout(5_000) { session.result() }
                     r.cookies.forEach { (u, c) -> saveCookie(userId, u, c) }
+                    saveRemoteChallengeUa(userId, session, r.cookies, r.userAgent)
                     p.future.complete(BrowserResult(r.url, r.html))
                 }
             } finally {
@@ -342,8 +478,14 @@ class BrowserBridge : SourceVerificationHelp.Handler {
         if (p.event.type != "cloak" && session?.challenge != true) throw BadRequestException("当前网页不能切换浏览器")
         val url = session?.currentUrl ?: p.event.url
         val router = browserRouter ?: throw BadRequestException("没有配置浏览器")
-        if (!router.canSwitch(url, user.id)) throw BadRequestException("当前站点已经使用 Cloak 或没有配置 Cloak")
-        router.remember(url, user.id, user.isAdmin)
+        val entryUrl = p.event.url.takeIf { it.startsWith("http", ignoreCase = true) }
+        val canSwitchCurrent = router.canSwitch(url, user.id)
+        val canSwitchEntry = entryUrl != null && router.canSwitch(entryUrl, user.id)
+        if (!canSwitchCurrent && !canSwitchEntry) throw BadRequestException("当前站点已经使用 Cloak 或没有配置 Cloak")
+        if (canSwitchCurrent) router.remember(url, user.id, user.isAdmin)
+        if (canSwitchEntry && entryUrl != null && !entryUrl.toHttpUrlOrNull()?.host.equals(url.toHttpUrlOrNull()?.host, ignoreCase = true)) {
+            router.remember(entryUrl, user.id, user.isAdmin)
+        }
         p.retryBrowser = p.event.type != "cloak"
         p.future.complete(BrowserResult(url = url))
         kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { p.closed.await() }
@@ -408,15 +550,9 @@ class BrowserBridge : SourceVerificationHelp.Handler {
     /** 排队（同一时间只打开一个网页），轮到后打开；用户取消或请求结束时放弃排队 */
     private fun startRemote(manager: RemoteBrowserManager, token: String, req: RemoteBrowserManager.OpenRequest, entry: RemoteEntry, p: Pending, ctx: EngineContext) {
         try {
-            if (!manager.acquire(token) { ctx.cancelled || p.future.isDone || abandoned(entry) }) {
-                if (abandoned(entry)) {
-                    logger.info("排队中的网页已无人查看，退出排队")
-                    p.future.complete(BrowserResult(cancel = true))
-                }
-                return
-            }
+            if (!manager.acquire(token) { ctx.cancelled || p.future.isDone || cancelAbandoned(entry, p) }) return
             entry.acquired = true
-            if (ctx.cancelled || p.future.isDone || abandoned(entry)) return
+            if (ctx.cancelled || p.future.isDone || cancelAbandoned(entry, p)) return
             kotlinx.coroutines.runBlocking {
                 val opening = async { entry.session = manager.open(req) }
                 p.future.whenComplete { _, _ -> opening.cancel() }
@@ -424,7 +560,12 @@ class BrowserBridge : SourceVerificationHelp.Handler {
             }
         } catch (e: Exception) {
             logger.warn("远程浏览器打开网页失败: {}", e.message)
-            entry.error = e.message ?: e.javaClass.simpleName
+            val error = e.message ?: e.javaClass.simpleName
+            entry.error = error
+            if (p.future.complete(BrowserResult(cancel = true)) && !ctx.cancelled) {
+                broadcast(entry.userId, BrowserEvent("notice", token, p.event.sourceName, p.event.sourceUrl,
+                    NOTICE_REMOTE_UNREACHABLE, url = error), ctx.clientId)
+            }
         } finally {
             entry.settled = true
         }
@@ -536,7 +677,8 @@ class BrowserBridge : SourceVerificationHelp.Handler {
             if (remoteReq != null && entry != null) startRemote(entry.manager, token, remoteReq, entry, p, ctx)
             val result = waitFor(p, ctx) {
                 // 远程网页没人看了（刷新、关闭了页面）：自动取消，释放浏览器给排队的下一个
-                entry != null && abandoned(entry).also { if (it) logger.info("远程网页已无人查看，自动关闭") }
+                entry != null && (entry.session?.isClosed == true ||
+                    cancelAbandoned(entry, p).also { if (it) logger.info("远程网页已无人查看，自动关闭") })
             }
             if (p.retryBrowser) throw RetryBrowserException(result.url)
             // 取消：返回空内容（App 中关闭浏览器也不会报错），书源读取不到结果时不会保存
@@ -544,27 +686,36 @@ class BrowserBridge : SourceVerificationHelp.Handler {
             return (result.url.ifBlank { url }) to result.body
         } finally {
             try {
-            pending.remove(token)
-            sessions.remove(token)
-            remoteSessions.remove(token)?.let { e ->
-                // 关闭前（完成或取消都一样）把网页的 Cookie 存进远程浏览器自己的 Cookie，同时合并到书源请求用的 Cookie：
-                // 同 App 的内置浏览器（WebView 与书源共用 Cookie），用户登录后直接关掉窗口，书源随后的请求也能带上登录状态
-                e.session?.let { s ->
-                    runCatching {
-                        kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeout(5_000) { s.cookies() } }
-                            .forEach { (u, c) ->
-                                BrowserCookies.save(userId, u, c)
-                                saveCookie(userId, u, c)
+                pending.remove(token)
+                sessions.remove(token)
+                remoteSessions.remove(token)?.let { e ->
+                    // 关闭网页前合并浏览器 Cookie，供后续书源请求使用。
+                    try {
+                        e.session?.let { s ->
+                            runCatching {
+                                val (cookies, ua) = kotlinx.coroutines.runBlocking {
+                                    kotlinx.coroutines.withTimeout(5_000) {
+                                        val c = s.cookies()
+                                        val needUa = s.everChallenged || c.values.any { it.contains("cf_clearance=", ignoreCase = true) }
+                                        c to if (needUa) s.userAgent() else null
+                                    }
+                                }
+                                cookies.forEach { (u, c) ->
+                                    BrowserCookies.save(userId, u, c)
+                                    saveCookie(userId, u, c)
+                                }
+                                saveRemoteChallengeUa(userId, s, cookies, ua)
                             }
+                            kotlinx.coroutines.runBlocking { s.close() }
+                        }
+                    } finally {
+                        if (e.acquired) e.manager.release()
                     }
-                    kotlinx.coroutines.runBlocking { s.close() }
                 }
-                if (e.acquired) e.manager.release()
-            }
-            ctx.userWaitMs.addAndGet(System.currentTimeMillis() - started)
-            ctx.waitingForUser.decrementAndGet()
-            broadcast(userId, BrowserEvent("close", token))
             } finally {
+                ctx.userWaitMs.addAndGet(System.currentTimeMillis() - started)
+                ctx.waitingForUser.decrementAndGet()
+                broadcast(userId, BrowserEvent("close", token))
                 p.closed.complete(Unit)
             }
         }
@@ -618,11 +769,11 @@ class BrowserBridge : SourceVerificationHelp.Handler {
         val deadline = System.currentTimeMillis() + MAX_WAIT_MS
         while (!p.future.isDone) {
             if (ctx.cancelled) throw kotlinx.coroutines.CancellationException("请求已取消")
-            val since = offlineSince[p.userId]
-            if (since != null && !hasListener(p.userId) && System.currentTimeMillis() - since > ABANDON_MS) {
-                p.future.complete(BrowserResult(cancel = true))
-                return null
+            eventStreams.computeIfPresent(p.userId) { _, streams ->
+                if (offlineTooLong(streams)) p.future.complete(BrowserResult(cancel = true))
+                streams
             }
+            if (p.future.isDone) return null
             if (System.currentTimeMillis() > deadline) throw NoStackTraceException("等待网页操作超时")
             try {
                 return p.mode.get(500, TimeUnit.MILLISECONDS)
@@ -666,6 +817,33 @@ class BrowserBridge : SourceVerificationHelp.Handler {
     /** 以指定用户身份把 Cookie 合并保存到该网站（与书源请求共用） */
     fun saveCookie(userId: Long, url: String, cookie: String) {
         EngineContext.with(EngineContext(userId)) { CookieStore.replaceCookie(url, cookie) }
+    }
+
+    /** 远程浏览器通过 Cloudflare/WAF 验证后，将浏览器真实 User-Agent 写入当前用户的验证缓存，与 cf_clearance 配对使用 */
+    private fun saveRemoteChallengeUa(
+        userId: Long,
+        session: RemoteSession,
+        cookies: Map<String, String>,
+        userAgent: String?,
+    ) {
+        val ua = userAgent?.takeIf { it.isNotBlank() } ?: return
+        val targets = linkedSetOf<String>()
+        cookies.forEach { (u, c) ->
+            val host = u.toHttpUrlOrNull()?.host.orEmpty()
+            if (host.equals("challenges.cloudflare.com", ignoreCase = true) ||
+                host.endsWith(".challenges.cloudflare.com", ignoreCase = true)
+            ) return@forEach
+            if (c.contains("cf_clearance=", ignoreCase = true) || session.everChallenged) {
+                targets.add(u)
+            }
+        }
+        if (session.everChallenged && session.currentUrl.startsWith("http", ignoreCase = true)) {
+            targets.add(session.currentUrl)
+        }
+        if (targets.isEmpty()) return
+        EngineContext.with(EngineContext(userId)) {
+            targets.forEach { u -> io.legado.web.webview.ChallengeSolver.saveUserAgent(u, ua) }
+        }
     }
 
     /**

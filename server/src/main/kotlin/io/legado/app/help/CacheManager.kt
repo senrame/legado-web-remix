@@ -75,6 +75,13 @@ object CacheManager {
         memoryLruCache.remove(memKey(key))
     }
 
+    internal fun evictUserMemory(userId: Long) {
+        val prefix = "$userId|"
+        synchronized(memoryLruCache) {
+            memoryLruCache.snapshot().keys.filter { it.startsWith(prefix) }.forEach(memoryLruCache::remove)
+        }
+    }
+
     fun get(key: String): String? {
         return Engine.store.getCache(uid, key)
     }

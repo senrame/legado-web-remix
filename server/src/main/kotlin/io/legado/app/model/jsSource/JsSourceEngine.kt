@@ -11,7 +11,7 @@ import io.legado.app.data.entities.BookSource
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.CacheManager
 import io.legado.app.help.JsExtensions
-import io.legado.app.help.http.CookieStore
+import io.legado.app.help.engine.sourceScriptCookies
 import io.legado.app.help.source.getShareScope
 import io.legado.app.help.source.getSharedGlobalStateKey
 import io.legado.app.model.BatchContentContext
@@ -109,12 +109,12 @@ class JsSourceEngine(
             b["source"] = source
             b["sourceApi"] = source
             b["baseUrl"] = source.getKey()
-            b["cookie"] = CookieStore
+            b["cookie"] = sourceScriptCookies(source)
             b["cache"] = CacheManager
             args.forEach { (k, v) -> b[k] = v }
         }
         val sharedGlobalStateKey = source.getSharedGlobalStateKey()
-        val shared = source.getShareScope(coroutineContext)
+        val shared = source.getShareScope(coroutineContext, sharedGlobalStateKey)
             ?: SharedJsScope.getCryptoScope(source, coroutineContext)
         val scope = if (shared == null) {
             RhinoScriptEngine.getRuntimeScope(bindings)

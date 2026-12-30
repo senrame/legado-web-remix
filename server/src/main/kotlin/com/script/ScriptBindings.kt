@@ -8,10 +8,25 @@ import org.htmlunit.corejs.javascript.Scriptable
 import org.htmlunit.corejs.javascript.ScriptableObject
 import org.htmlunit.corejs.javascript.TopLevel
 
-class SharedGlobalStateHandle internal constructor(
-    internal val key: String,
-    internal val generation: Long,
+internal data class SharedGlobalStateKey(
+    val sourceClass: Class<*>,
+    val sourceId: Long?,
+    val sourceKey: String,
+    val library: String,
 )
+
+class SharedGlobalStateHandle internal constructor(internal val library: String) {
+    private var libraryScope: ScriptBindings? = null
+    private var global: Scriptable? = null
+
+    @Synchronized
+    internal fun libraryScope(create: () -> ScriptBindings): ScriptBindings =
+        libraryScope ?: create().also { libraryScope = it }
+
+    @Synchronized
+    internal fun global(create: () -> Scriptable): Scriptable =
+        global ?: create().also { global = it }
+}
 
 /**
  * 脚本求值作用域:根标准对象的 isolate(对齐上游 TopLevel.createIsolate 范式)。
@@ -37,7 +52,7 @@ class ScriptBindings : TopLevel(newIsolateGlobal()) {
             return
         }
 
-        val sharedGlobal = getSharedGlobal(sharedGlobalState, parent.globalThis)
+        val sharedGlobal = sharedGlobalState.global { SharedGlobalObject(parent.globalThis) }
         globalThis.prototype = sharedGlobal
         globalThis.put("globalThis", globalThis, sharedGlobal)
         globalThis.setAttributes("globalThis", ScriptableObject.DONTENUM)
@@ -70,8 +85,7 @@ class ScriptBindings : TopLevel(newIsolateGlobal()) {
     companion object {
 
         private val sharedGlobalLock = Any()
-        private val sharedGlobals = HashMap<String, SharedGlobalObject>()
-        private val sharedGlobalGenerations = HashMap<String, Long>()
+        private val sharedGlobals = HashMap<Pair<Long, SharedGlobalStateKey>, SharedGlobalStateHandle>()
 
         private val root: TopLevel by lazy {
             RhinoScriptEngine.initialize()
@@ -83,60 +97,21 @@ class ScriptBindings : TopLevel(newIsolateGlobal()) {
             }
         }
 
-        fun getSharedGlobalStateHandle(key: String): SharedGlobalStateHandle {
-            return synchronized(sharedGlobalLock) {
-                SharedGlobalStateHandle(
-                    key,
-                    sharedGlobalGenerations.getOrPut(key) { 0L },
-                )
-            }
+        internal fun getSharedGlobalStateHandle(userId: Long, key: SharedGlobalStateKey): SharedGlobalStateHandle =
+            synchronized(sharedGlobalLock) { sharedGlobals.getOrPut(userId to key) { SharedGlobalStateHandle(key.library) } }
+
+        internal fun removeSharedGlobalState(userId: Long, key: SharedGlobalStateKey) {
+            synchronized(sharedGlobalLock) { sharedGlobals.remove(userId to key) }
         }
 
-        fun removeSharedGlobalStates(keyPrefix: String) {
-            invalidateSharedGlobals { it.startsWith(keyPrefix) }
-        }
-
-        fun removeSharedGlobalState(handle: SharedGlobalStateHandle) {
-            invalidateSharedGlobals { it == handle.key }
-        }
-
-        fun removeSharedGlobalStatesBySource(
-            sourceClassName: String,
-            sourceHash: String,
-        ) {
-            val keySuffix = ":$sourceClassName:$sourceHash"
-            invalidateSharedGlobals { it.endsWith(keySuffix) }
-        }
-
-        fun clearSharedGlobalStates() {
-            invalidateSharedGlobals { true }
-        }
-
-        private fun getSharedGlobal(
-            handle: SharedGlobalStateHandle,
-            parent: Scriptable,
-        ): SharedGlobalObject {
-            return synchronized(sharedGlobalLock) {
-                val generation = sharedGlobalGenerations.getOrPut(handle.key) { 0L }
-                if (generation != handle.generation) {
-                    SharedGlobalObject(parent)
-                } else {
-                    sharedGlobals.getOrPut(handle.key) { SharedGlobalObject(parent) }
-                }
-            }
-        }
-
-        private inline fun invalidateSharedGlobals(matches: (String) -> Boolean) {
+        internal fun removeSharedGlobalStatesBySource(sourceClass: Class<*>, sourceId: Long) {
             synchronized(sharedGlobalLock) {
-                (sharedGlobalGenerations.keys + sharedGlobals.keys)
-                    .filter(matches)
-                    .toSet()
-                    .forEach { key ->
-                        sharedGlobalGenerations[key] =
-                            (sharedGlobalGenerations[key] ?: 0L) + 1L
-                        sharedGlobals.remove(key)
-                    }
+                sharedGlobals.keys.removeIf { (_, key) -> key.sourceClass == sourceClass && key.sourceId == sourceId }
             }
+        }
+
+        internal fun removeSharedGlobalStatesByUser(userId: Long) {
+            synchronized(sharedGlobalLock) { sharedGlobals.keys.removeIf { it.first == userId } }
         }
 
         private fun newIsolateGlobal(): ScriptableObject {

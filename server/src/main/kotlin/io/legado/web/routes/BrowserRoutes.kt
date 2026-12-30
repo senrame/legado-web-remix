@@ -18,15 +18,18 @@ import io.legado.web.auth.user
 import io.legado.web.service.BrowserBridge
 import io.legado.web.webview.RemoteSession
 import io.legado.app.utils.GSON
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import io.legado.web.service.ProgressEvents
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -58,19 +61,22 @@ fun Route.browserRoutes(bridge: BrowserBridge, progressEvents: ProgressEvents) {
             val uid = call.user.id
             val client = call.request.queryParameters["client"]?.takeIf { it.length in 8..64 }
             val ch = bridge.register(uid, client)
-            val progress = progressEvents.subscribe(uid, client)
-            val sendLock = Mutex()
-            heartbeat { period = 25.seconds }
             try {
-                coroutineScope {
-                    launch {
-                    for (event in progress.channel) sendLock.withLock { send(ServerSentEvent(data = progressEvents.toJson(event), event = "progress")) }
+                val progress = progressEvents.subscribe(uid, client)
+                try {
+                    val sendLock = Mutex()
+                    heartbeat { period = 25.seconds }
+                    coroutineScope {
+                        launch {
+                            for (event in progress.channel) sendLock.withLock { send(ServerSentEvent(data = progressEvents.toJson(event), event = "progress")) }
+                        }
+                        for (msg in ch) sendLock.withLock { send(ServerSentEvent(data = msg, event = "browser")) }
+                        cancel()
                     }
-                    for (msg in ch) sendLock.withLock { send(ServerSentEvent(data = msg, event = "browser")) }
-                    cancel()
+                } finally {
+                    progressEvents.unsubscribe(progress)
                 }
             } finally {
-                progressEvents.unsubscribe(progress)
                 bridge.unregister(uid, ch)
             }
         }
@@ -103,53 +109,70 @@ fun Route.browserRoutes(bridge: BrowserBridge, progressEvents: ProgressEvents) {
                 info("error", e.message ?: "无法打开网页")
                 return@webSocket
             }
-            // 记录有人在看：连接全部断开一段时间后（刷新、关闭页面）自动关闭网页，不占着浏览器
+            // 画面和事件流都断开时释放浏览器。
             bridge.screenOpened(id)
             try {
-                // 同一时间只打开一个网页：排队期间推送排在第几位
-                val session = try {
-                    bridge.awaitRemote(uid, id) { pos -> if (pos > 0) info("queue", pos) }
-                } catch (e: Exception) {
-                    info("error", e.message ?: "无法打开网页")
-                    return@webSocket
-                }
-                // 按前端显示区域的大小设置网页视口
-                val w = call.request.queryParameters["w"]?.toIntOrNull() ?: 0
-                val h = call.request.queryParameters["h"]?.toIntOrNull() ?: 0
-                if (w > 0 && h > 0) runCatching { session.input(RemoteSession.Input(type = "resize", width = w, height = h)) }
                 coroutineScope {
-                    val infoJob = launch {
-                        info("ready", "")
-                        // 重新连接（如刷新页面后）时补上当前地址
-                        info("url", session.currentUrl)
-                        info("mode", if (session.desktop) "desktop" else "mobile")
-                        if (session.challenge && bridge.canSwitchCloak(uid, id)) info("challenge", session.currentUrl)
-                        session.events.collect { (type, value) ->
-                            if (type != "challenge" || value.isEmpty() || bridge.canSwitchCloak(uid, id)) info(type, value)
-                        }
-                    }
-                    val frameJob = launch {
-                        session.frames.filterNotNull().collect {
-                            send(Frame.Text(GSON.toJson(mapOf("k" to "f", "data" to it.data, "width" to it.width, "height" to it.height, "offsetTop" to it.offsetTop))))
-                        }
-                    }
-                    // 客户端发来的操作
+                    val activeSession = AtomicReference<RemoteSession>()
                     val inputJob = launch {
                         for (frame in incoming) {
+                            val session = activeSession.get() ?: continue
                             if (frame !is Frame.Text) continue
                             val input = runCatching { GSON.fromJson(frame.readText(), RemoteSession.Input::class.java) }.getOrNull() ?: continue
                             // 单个操作失败（如调整大小时浏览器没回复）不能让后面的操作都失效
                             try {
                                 session.input(input)
                             } catch (e: Exception) {
-                                if (e is kotlinx.coroutines.CancellationException && e !is kotlinx.coroutines.TimeoutCancellationException) throw e
+                                if (e is CancellationException && e !is kotlinx.coroutines.TimeoutCancellationException) throw e
                             }
                         }
                     }
-                    session.awaitClosed()
-                    infoJob.cancel()
-                    frameJob.cancel()
-                    inputJob.cancel()
+                    val screenJob = launch {
+                        // 同一时间只打开一个网页：排队期间推送排在第几位
+                        val session = try {
+                            bridge.awaitRemote(uid, id) { pos -> if (pos > 0) info("queue", pos) }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            info("error", e.message ?: "无法打开网页")
+                            return@launch
+                        }
+                        // 按前端显示区域的大小设置网页视口
+                        val w = call.request.queryParameters["w"]?.toIntOrNull() ?: 0
+                        val h = call.request.queryParameters["h"]?.toIntOrNull() ?: 0
+                        if (w > 0 && h > 0) runCatching { session.input(RemoteSession.Input(type = "resize", width = w, height = h)) }
+                        activeSession.set(session)
+                        val infoJob = launch {
+                            info("ready", "")
+                            info("engine", session.engine)
+                            // 重新连接（如刷新页面后）时补上当前地址
+                            info("url", session.currentUrl)
+                            info("mode", if (session.desktop) "desktop" else "mobile")
+                            if (session.verifiedHint) info("verified", "1")
+                            if (session.challenge && bridge.canSwitchCloak(uid, id)) info("challenge", session.currentUrl)
+                            session.events.collect { (type, value) ->
+                                if (type != "challenge" || value.isEmpty() || bridge.canSwitchCloak(uid, id)) info(type, value)
+                            }
+                        }
+                        val frameJob = launch {
+                            session.frames.filterNotNull().collect {
+                                send(Frame.Text(GSON.toJson(mapOf("k" to "f", "data" to it.data, "width" to it.width, "height" to it.height, "offsetTop" to it.offsetTop))))
+                            }
+                        }
+                        session.awaitClosed()
+                        infoJob.cancel()
+                        frameJob.cancel()
+                    }
+                    try {
+                        select<Unit> {
+                            closeReason.onAwait { }
+                            inputJob.onJoin { }
+                            screenJob.onJoin { }
+                        }
+                    } finally {
+                        screenJob.cancel()
+                        inputJob.cancel()
+                    }
                 }
             } finally {
                 bridge.screenClosed(id)

@@ -1,10 +1,31 @@
 package io.legado.web.security
 
+import io.legado.app.model.analyzeRule.AnalyzeUrl
+import kotlin.test.assertEquals
 import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ScriptUrlsTest {
+
+    @Test
+    fun usesDecodedTopLevelOptionsAndPreservesOrdinaryPostRules() {
+        val base = "https://source.test/search"
+        assertTrue(ScriptUrls.hasScript(base + """,{"\u006as":"result"}"""))
+        assertTrue(ScriptUrls.hasScript(base + """,{'bodyJs':'result'}"""))
+        assertTrue(ScriptUrls.hasScript(base + """,{"webView":true,"web\u004as":"document.title"}"""))
+        assertFalse(ScriptUrls.hasScript(base + """,{"webView":false,"webJs":"document.title"}"""))
+        assertFalse(ScriptUrls.hasScript(base + """,{"webView":true,"webJs":" "}"""))
+        assertTrue(ScriptUrls.hasScript(base + """,{'cl\u0069ck':'result'}"""))
+        assertFalse(ScriptUrls.hasScript(base + """,{"js":"result","js":null}"""))
+        assertFalse(ScriptUrls.hasScript(base + """?value={"js":"result"}"""))
+        val ordinary = base + """ , {"method":"POST","body":{"js":"data"},"headers":{"X-Fixture":"on"}}"""
+        assertFalse(ScriptUrls.hasScript(ordinary))
+        assertTrue(AnalyzeUrl(ordinary).isPost())
+        val legacy = AnalyzeUrl(base + """,{'method':'POST','body':'q=sample'}""").browserRequest()
+        assertEquals("POST", legacy.method)
+        assertEquals("q=sample", legacy.body?.decodeToString())
+    }
 
     @Test
     fun detectsScriptUrls() {

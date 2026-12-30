@@ -39,8 +39,11 @@ object CookieManager {
     }
 
     private fun saveCookiesFromHeaders(url: HttpUrl, headers: Headers) {
+        saveCookies(url, Cookie.parseAll(url, headers))
+    }
+
+    internal fun saveCookies(url: HttpUrl, cookies: List<Cookie>) {
         val domain = NetworkUtils.getSubDomain(url.toString())
-        val cookies = Cookie.parseAll(url, headers)
 
         val sessionCookie = cookies.filter { !it.persistent }.getString()
         updateSessionCookie(domain, sessionCookie)

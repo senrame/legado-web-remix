@@ -3,6 +3,7 @@ package io.legado.web.security
 import io.legado.app.data.entities.BaseSource
 import io.legado.app.data.entities.BookSource
 import io.legado.app.utils.GSON
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.URI
 
 /**
@@ -47,8 +48,17 @@ object ProxyResolver {
         return matches(sites, h)
     }
 
-    /** 浏览器里整个页面共用一个代理，无法让其他网站的请求直连，只能拦掉；网站验证用到的 Cloudflare 验证码另外放行 */
-    private val browserExtraSites = listOf("challenges.cloudflare.com")
+    /** 浏览器里整个页面共用一个代理，无法让其他网站的请求直连，只能拦掉；网站验证用到的常见人机校验域另外放行 */
+    private val browserExtraSites = listOf(
+        "challenges.cloudflare.com",
+        "*.challenges.cloudflare.com",
+        "static.cloudflareinsights.com",
+        "*.hcaptcha.com",
+        "www.recaptcha.net",
+        "recaptcha.net",
+        "www.gstatic.com",
+        "*.geetest.com",
+    )
 
     fun allowsInBrowser(sites: List<String>?, url: String): Boolean =
         sites == null || allows(sites, url) || allows(browserExtraSites, url)
@@ -120,8 +130,11 @@ object ProxyResolver {
         }
     }
 
-    private fun hostOf(url: String): String? =
-        runCatching { URI(url.substringBefore(",{").trim().replace(" ", "%20")).host }.getOrNull()
+    private fun hostOf(url: String): String? {
+        val raw = url.substringBefore(",{").trim()
+        return raw.toHttpUrlOrNull()?.host
+            ?: runCatching { URI(raw.replace(" ", "%20")).host }.getOrNull()
+    }
 
     /** 书源请求这个网址时使用的管理员代理；不使用代理时返回 null */
     fun resolve(source: BaseSource?, url: String?): Spec? {

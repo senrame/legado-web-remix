@@ -3,7 +3,7 @@ package io.legado.app.model.jsSource
 import io.legado.app.data.entities.BookSource
 import io.legado.app.help.ConcurrentRateLimiter.Companion.concurrentRecordMap
 import io.legado.app.help.source.clearExploreKindsCache
-import io.legado.app.model.SharedJsScope
+import io.legado.app.help.source.clearSharedGlobalState
 import kotlinx.coroutines.Dispatchers.IO
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
@@ -60,7 +60,7 @@ object JsSourceUpsert {
                         it.clearExploreKindsCache()
                     }
                     if (it.jsLib != source.jsLib) {
-                        SharedJsScope.remove(it.jsLib)
+                        it.clearSharedGlobalState()
                     }
                     concurrentRecordMap.remove(it.bookSourceUrl)
                 }

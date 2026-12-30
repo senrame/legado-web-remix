@@ -42,6 +42,7 @@ object DatabaseFactory {
                 addDataSourceProperty("journal_mode", "WAL")
                 addDataSourceProperty("busy_timeout", "10000")
                 addDataSourceProperty("synchronous", "NORMAL")
+                addDataSourceProperty("foreign_keys", "true")
             } else {
                 driverClassName = "org.postgresql.Driver"
                 username = settings.user

@@ -14,7 +14,7 @@ import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.config.AppConfig
 import io.legado.app.help.http.BackstageWebView
 import io.legado.app.help.http.CookieManager.cookieJarHeader
-import io.legado.app.help.http.CookieStore
+import io.legado.app.help.engine.sourceScriptCookies
 import io.legado.app.help.http.SSLHelper
 import io.legado.app.help.http.StrResponse
 import io.legado.app.help.source.SourceHelp
@@ -358,7 +358,12 @@ interface JsExtensions : JsEncodeUtils {
     }
 
     @JavascriptInterface
-    fun openVideoPlayer(url: String, title: String) {
+    fun openVideoPlayer(url: String) {
+        openVideoPlayer(url, "", false)
+    }
+
+    @JavascriptInterface
+    fun openVideoPlayer(url: String, title: String?) {
         openVideoPlayer(url, title, false)
     }
 
@@ -369,9 +374,9 @@ interface JsExtensions : JsEncodeUtils {
      * @param isFloat 是否悬浮窗打开
      */
     @JavascriptInterface
-    fun openVideoPlayer(url: String, title: String, isFloat: Boolean) {
+    fun openVideoPlayer(url: String, title: String?, isFloat: Boolean) {
         if (!canOpenSourceUi()) return
-        SourceHelp.openVideoPlayer(getSource(), url, title, isFloat)
+        SourceHelp.openVideoPlayer(getSource(), url, title.orEmpty(), isFloat)
     }
 
     /**
@@ -485,10 +490,11 @@ interface JsExtensions : JsEncodeUtils {
 
     @JavascriptInterface
     fun getCookie(tag: String, key: String?): String {
+        val cookies = sourceScriptCookies(getSource())
         return if (key != null) {
-            CookieStore.getKey(tag, key)
+            cookies.getKey(tag, key)
         } else {
-            CookieStore.getCookie(tag)
+            cookies.getCookie(tag)
         }
     }
 
@@ -1227,6 +1233,26 @@ interface JsExtensions : JsEncodeUtils {
             EngineContext.current?.openUrls?.add(url)
         }
         log("[openUrl] $url")
+    }
+
+    /**
+     * 全屏展示单张图片（与阅读 App java.showPhoto 对应，网页版通过代理图片查看器展示）。
+     */
+    @JavascriptInterface
+    fun showPhoto(url: String) {
+        require(url.length < 64 * 1024) { "showPhoto parameter url too long" }
+        rhinoContextOrNull?.ensureActive()
+        if (!canOpenSourceUi()) return
+        val trimmed = url.trim()
+        val base = trimmed.substringBefore(",{").trim()
+        val safe = base.startsWith("http://", true) ||
+            base.startsWith("https://", true) ||
+            Regex("^data:image/(?:png|jpe?g|gif|webp|avif|bmp);base64,", RegexOption.IGNORE_CASE).containsMatchIn(base)
+        if (safe) {
+            val photos = EngineContext.current?.photos
+            if (photos != null && photos.size < 10) photos.add(trimmed)
+        }
+        log("[showPhoto] ${trimmed.take(200)}")
     }
 
     fun showBrowser(url: String) = showBrowser(url, null, null, null)

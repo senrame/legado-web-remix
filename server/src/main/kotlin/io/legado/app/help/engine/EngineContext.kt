@@ -1,5 +1,8 @@
 package io.legado.app.help.engine
 
+import com.script.SharedGlobalStateHandle
+import com.script.SharedGlobalStateKey
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.ThreadContextElement
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -16,6 +19,8 @@ class EngineContext(
     /** 调试输出，书源调试时不为空 */
     val debugSink: DebugSink? = null,
 ) : AbstractCoroutineContextElement(Key), ThreadContextElement<EngineContext?> {
+
+    internal val transientJsLibStates = ConcurrentHashMap<SharedGlobalStateKey, SharedGlobalStateHandle>()
 
     /** 脚本调用 java.toast / longToast 产生的提示，由 Web 层返回给前端 */
     val messages: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
@@ -64,6 +69,9 @@ class EngineContext(
 
     /** 仅书源校验安装此检查，在规则解析前识别 HTTP 错误页。 */
     var checkResponse: ((io.legado.app.help.http.StrResponse) -> Unit)? = null
+
+    /** 脚本调用 java.showPhoto 请求预览的图片地址（由前端经图片代理展示） */
+    val photos: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
 
     enum class RequestActivity { http, browser, verification, response }
 

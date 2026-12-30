@@ -4,6 +4,9 @@ import io.legado.app.constant.AppConst
 import io.legado.app.help.CacheManager
 import io.legado.app.help.config.AppConfig
 import io.legado.app.help.engine.EngineContext
+import io.legado.app.help.engine.SourceCookieScope
+import io.legado.app.help.engine.SourcePageCookies
+import io.legado.app.help.engine.withFallbackCookieHeader
 import io.legado.app.help.http.CookieManager.cookieJarHeader
 import io.legado.app.utils.NetworkUtils
 import okhttp3.ConnectionSpec
@@ -94,9 +97,21 @@ val okHttpClient: OkHttpClient by lazy {
                     requestBuilder.removeHeader(cookieJarHeader)
                     request = CookieManager.loadRequest(requestBuilder.build())
                 }
+                val source = request.tag(SourceCookieScope::class.java)
+                if (ctx != null && source != null) {
+                    val cookies = SourcePageCookies.matching(ctx.userId, source, request.url)
+                    if (cookies.isNotEmpty()) {
+                        val header = cookies.withFallbackCookieHeader(request.header("Cookie"))
+                        request = request.newBuilder().header("Cookie", header).build()
+                    }
+                }
                 val networkResponse = chain.proceed(request)
                 if (enableCookieJar) {
-                    CookieManager.saveResponse(networkResponse)
+                    val cookies = Cookie.parseAll(request.url, networkResponse.headers)
+                    val legacy = if (ctx != null && source != null) {
+                        SourcePageCookies.refresh(ctx.userId, source, request.url, cookies)
+                    } else cookies
+                    CookieManager.saveCookies(request.url, legacy)
                 }
                 networkResponse
             }

@@ -86,6 +86,9 @@ data class BookSource(
         return bookSourceName
     }
 
+    @Transient
+    internal var runtimeId: Long? = null
+
     override fun getKey(): String {
         return bookSourceUrl
     }

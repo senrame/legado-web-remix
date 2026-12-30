@@ -82,6 +82,9 @@ object SourceSubscriptions : LongIdTable("source_subscriptions") {
     val url = varchar("url", 2048)
     val isPublic = bool("is_public").default(false)
     val autoUpdate = bool("auto_update").default(true)
+    /** 书源订阅分组处理策略：keep 保留原分组 / replace 统一替换为 customGroup（空则用订阅名）/ clear 清空原分组 */
+    val groupMode = varchar("group_mode", 16).default("keep")
+    val customGroup = varchar("custom_group", 255).nullable()
     val lastUpdateAt = long("last_update_at").default(0)
     val lastResult = varchar("last_result", 512).nullable()
     val createdAt = long("created_at")
@@ -108,6 +111,18 @@ object Cookies : Table("cookies") {
     val domain = varchar("domain", 255)
     val cookie = text("cookie")
     override val primaryKey = PrimaryKey(userId, domain)
+}
+
+object SourcePageCookieJars : Table("source_page_cookie_jars") {
+    val userId = long("user_id").references(Users.id, onDelete = org.jetbrains.exposed.v1.core.ReferenceOption.CASCADE)
+    val sourceKey = varchar("source_key", 64)
+    val host = varchar("host", 255)
+    val site = varchar("site", 255)
+    val bookSourceId = long("book_source_id").references(BookSources.id, onDelete = org.jetbrains.exposed.v1.core.ReferenceOption.CASCADE).nullable().index()
+    val rssSourceId = long("rss_source_id").references(RssSources.id, onDelete = org.jetbrains.exposed.v1.core.ReferenceOption.CASCADE).nullable().index()
+    val cookies = text("cookies")
+    val lastExpiry = long("last_expiry").index()
+    override val primaryKey = PrimaryKey(userId, sourceKey, host)
 }
 
 object BookGroups : LongIdTable("book_groups") {
@@ -215,7 +230,7 @@ val allTables = arrayOf(
     Users, InviteCodes, InviteUsages, Settings, BookSources, UserSourcePrefs,
     SourceSubscriptions, SourceSubscriptionItems, EngineCaches, Cookies, BookGroups, Books, Chapters,
     ChapterContents, ReplaceRules, UserPrefs, ApiKeys, TtsEngines, Bookmarks, ReadingStats,
-    DictRules, TxtTocRules, UserFonts, AiModels, RssSources, RssArticleStates,
+    DictRules, TxtTocRules, UserFonts, AiModels, RssSources, RssArticleStates, SourcePageCookieJars,
 )
 
 object RssSources : LongIdTable("rss_sources") {

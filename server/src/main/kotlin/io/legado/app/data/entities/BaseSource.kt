@@ -16,11 +16,12 @@ import io.legado.app.help.JsExtensions
 import io.legado.app.help.config.AppConfig
 import io.legado.app.help.crypto.SymmetricCryptoAndroid
 import io.legado.app.help.http.CookieStore
+import io.legado.app.help.engine.sourceScriptCookies
 import io.legado.app.help.source.clearExploreKindsCache
 import io.legado.app.help.source.getShareScope
 import io.legado.app.help.source.getSharedGlobalStateKey
 import io.legado.app.model.SharedJsScope
-import io.legado.app.model.SharedJsScope.remove
+import io.legado.app.help.source.clearSharedGlobalState
 import io.legado.app.model.jsSource.JsSourceEngine
 import io.legado.app.model.login.LoginUiV2
 import io.legado.app.utils.GSON
@@ -247,7 +248,7 @@ interface BaseSource : JsExtensions {
 
     fun removeLoginHeader() {
         CacheManager.delete("loginHeader_${getKey()}")
-        CookieStore.removeCookie(getSiteUrl())
+        sourceScriptCookies(this).removeCookie(getSiteUrl())
     }
 
     /**
@@ -398,9 +399,7 @@ interface BaseSource : JsExtensions {
         if (isMainThread) {
             error("refreshJSLib must be called on a background thread")
         }
-        runBlocking {
-            remove(jsLib)
-        }
+        clearSharedGlobalState()
     }
 
     /**
@@ -420,12 +419,12 @@ interface BaseSource : JsExtensions {
             bindings["source"] = this
             bindings["sourceApi"] = this
             bindings["baseUrl"] = getSiteUrl()
-            bindings["cookie"] = CookieStore
+            bindings["cookie"] = sourceScriptCookies(this@BaseSource)
             bindings["cache"] = CacheManager
             bindings.apply(bindingsConfig)
         }
         val sharedGlobalStateKey = getSharedGlobalStateKey()
-        val sharedScope = getShareScope() ?: SharedJsScope.getCryptoScope(this, null)
+        val sharedScope = getShareScope(state = sharedGlobalStateKey) ?: SharedJsScope.getCryptoScope(this, null)
         val scope = if (sharedScope == null) {
             RhinoScriptEngine.getRuntimeScope(bindings)
         } else {

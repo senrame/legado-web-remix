@@ -1,5 +1,7 @@
 package io.legado.app.help.engine
 
+import okhttp3.Cookie
+import okhttp3.HttpUrl
 import java.io.File
 
 /**
@@ -10,16 +12,23 @@ interface EngineStore {
     fun getCache(userId: Long, key: String): String?
     fun putCache(userId: Long, key: String, value: String, deadline: Long)
     fun deleteCache(userId: Long, key: String)
+    fun listCacheByPrefix(userId: Long, prefix: String, limit: Int = 64): Map<String, String> = emptyMap()
 
     fun getCookie(userId: Long, domain: String): String?
     fun putCookie(userId: Long, domain: String, cookie: String)
     fun deleteCookie(userId: Long, domain: String)
+
+    fun getSourcePageCookies(userId: Long, source: SourceCookieScope, url: HttpUrl): List<Cookie>
+    fun updateSourcePageCookies(userId: Long, source: SourceCookieScope, url: HttpUrl, update: (List<Cookie>) -> List<Cookie>)
+    fun deleteSourcePageCookies(userId: Long, source: SourceCookieScope, url: HttpUrl)
 }
 
 /** 内存实现，用于测试或未初始化时 */
 class MemoryEngineStore : EngineStore {
     private val cache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
     private val cookies = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private data class PageBucket(val userId: Long, val sourceKey: String, val host: String)
+    private val pageCookies = java.util.concurrent.ConcurrentHashMap<PageBucket, List<Cookie>>()
 
     override fun getCache(userId: Long, key: String): String? {
         val v = cache["$userId|$key"] ?: return null
@@ -35,6 +44,20 @@ class MemoryEngineStore : EngineStore {
         cache.remove("$userId|$key")
     }
 
+    override fun listCacheByPrefix(userId: Long, prefix: String, limit: Int): Map<String, String> {
+        if (prefix.isEmpty() || limit <= 0) return emptyMap()
+        val now = System.currentTimeMillis()
+        val fullPrefix = "$userId|$prefix"
+        val out = LinkedHashMap<String, String>()
+        for ((k, v) in cache) {
+            if (!k.startsWith(fullPrefix)) continue
+            if (v.second != 0L && v.second < now) continue
+            out[k.removePrefix(fullPrefix)] = v.first
+            if (out.size >= limit) break
+        }
+        return out
+    }
+
     override fun getCookie(userId: Long, domain: String): String? = cookies["$userId|$domain"]
 
     override fun putCookie(userId: Long, domain: String, cookie: String) {
@@ -43,6 +66,17 @@ class MemoryEngineStore : EngineStore {
 
     override fun deleteCookie(userId: Long, domain: String) {
         cookies.remove("$userId|$domain")
+    }
+
+    override fun getSourcePageCookies(userId: Long, source: SourceCookieScope, url: HttpUrl): List<Cookie> =
+        pageCookies[PageBucket(userId, source.storageKey, url.host)].orEmpty()
+
+    override fun updateSourcePageCookies(userId: Long, source: SourceCookieScope, url: HttpUrl, update: (List<Cookie>) -> List<Cookie>) {
+        pageCookies.compute(PageBucket(userId, source.storageKey, url.host)) { _, cookies -> update(cookies.orEmpty()).takeIf { it.isNotEmpty() } }
+    }
+
+    override fun deleteSourcePageCookies(userId: Long, source: SourceCookieScope, url: HttpUrl) {
+        pageCookies.remove(PageBucket(userId, source.storageKey, url.host))
     }
 }
 

@@ -6,12 +6,13 @@ import com.script.CompiledScript
 import com.script.ScriptBindings
 import com.script.rhino.RhinoScriptEngine
 import io.legado.app.constant.AppLog
+import io.legado.app.data.entities.BaseSource
 import io.legado.app.exception.NoStackTraceException
+import io.legado.app.help.engine.EngineContext
 import io.legado.app.help.http.newCallStrResponse
 import io.legado.app.help.http.okHttpClient
-import io.legado.app.utils.ACache
+import io.legado.app.help.source.storedJsLibSourceId
 import io.legado.app.utils.GSON
-import io.legado.app.utils.MD5Utils
 import io.legado.app.utils.isAbsUrl
 import io.legado.app.utils.isJsonObject
 import kotlinx.coroutines.runBlocking
@@ -20,20 +21,14 @@ import org.htmlunit.corejs.javascript.Context
 import org.htmlunit.corejs.javascript.Scriptable
 import org.htmlunit.corejs.javascript.ScriptableObject
 import org.htmlunit.corejs.javascript.VarScope
-import java.io.File
 import java.lang.ref.WeakReference
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 
 object SharedJsScope {
 
-    private val cacheFolder by lazy { File(io.legado.app.help.engine.Engine.cacheDir, "shareJs") }
-    private val aCache by lazy { ACache.get(cacheFolder) }
-
-    private val scopeMap = LruCache<String, WeakReference<ScriptBindings>>(16)
-    private val scopeLock = Any()
-    private val scopeCreationLocks = ConcurrentHashMap<String, ScopeCreationLock>()
     private const val CRYPTO_JS_ASSET = "scripts/cryptojs.min.js"
     private const val SECURE_RANDOM_BINDING = "__legadoSecureRandomInt"
 
@@ -73,14 +68,15 @@ object SharedJsScope {
 
     fun getCryptoScope(owner: Any, coroutineContext: CoroutineContext?): ScriptBindings? {
         val cryptoJs = getCompiledCryptoJs() ?: return null
-        val key = CryptoScopeKey(owner, Thread.currentThread())
+        val context = EngineContext.current
+        if (context == null) return createCryptoScope(cryptoJs, coroutineContext)
+        val account = context.userId.takeIf { it > 0 && (owner as? BaseSource)?.storedJsLibSourceId() != null }
+        val key = CryptoScopeKey(owner, Thread.currentThread(), account ?: context)
         getCachedCryptoScope(key)?.let { return it }
         val creationLock = acquireScopeCreationLock(cryptoScopeCreationLocks, key)
         try {
             return synchronized(creationLock.monitor) {
-                getCachedCryptoScope(key) ?: createScope().also { scope ->
-                    evaluateCryptoJs(cryptoJs, scope, coroutineContext)
-                    preventExtensions(scope)
+                getCachedCryptoScope(key) ?: createCryptoScope(cryptoJs, coroutineContext).also { scope ->
                     synchronized(cryptoScopeLock) {
                         cryptoScopeMap.put(key, WeakReference(scope))
                     }
@@ -91,6 +87,12 @@ object SharedJsScope {
         }
     }
 
+    private fun createCryptoScope(script: CompiledScript, coroutineContext: CoroutineContext?): ScriptBindings =
+        createScope().also { scope ->
+            evaluateCryptoJs(script, scope, coroutineContext)
+            preventExtensions(scope)
+        }
+
     internal fun installCryptoJs(
         scope: ScriptBindings,
         coroutineContext: CoroutineContext?,
@@ -100,62 +102,12 @@ object SharedJsScope {
         return true
     }
 
-    fun getScope(jsLib: String?, coroutineContext: CoroutineContext?): ScriptBindings? {
-        if (jsLib.isNullOrBlank()) {
-            return null
+    internal fun createLibraryScope(jsLib: String, coroutineContext: CoroutineContext?): ScriptBindings =
+        createScope().also { scope ->
+            installCryptoJs(scope, coroutineContext)
+            evaluateJsLib(jsLib, scope, coroutineContext)
+            preventExtensions(scope)
         }
-        val key = MD5Utils.md5Encode(jsLib)
-        getCachedScope(key)?.let { return it }
-        val creationLock = acquireScopeCreationLock(scopeCreationLocks, key)
-        try {
-            return synchronized(creationLock.monitor) {
-                getCachedScope(key) ?: createScope().also { scope ->
-                    installCryptoJs(scope, coroutineContext)
-                    evaluateJsLib(jsLib, scope, coroutineContext)
-                    preventExtensions(scope)
-                    synchronized(scopeLock) {
-                        scopeMap.put(key, WeakReference(scope))
-                    }
-                }
-            }
-        } finally {
-            releaseScopeCreationLock(scopeCreationLocks, key, creationLock)
-        }
-    }
-
-    fun remove(jsLib: String?) {
-        if (jsLib.isNullOrBlank()) {
-            return
-        }
-        val key = MD5Utils.md5Encode(jsLib)
-        val creationLock = acquireScopeCreationLock(scopeCreationLocks, key)
-        try {
-            synchronized(creationLock.monitor) {
-                parseJsLibMap(jsLib)?.values?.forEach { value ->
-                    if (value.isAbsUrl()) {
-                        val fileName = MD5Utils.md5Encode(value)
-                        aCache.remove(fileName)
-                    }
-                }
-                synchronized(scopeLock) {
-                    scopeMap.remove(key)
-                }
-                ScriptBindings.removeSharedGlobalStates("$key:")
-            }
-        } finally {
-            releaseScopeCreationLock(scopeCreationLocks, key, creationLock)
-        }
-    }
-
-    private fun getCachedScope(key: String): ScriptBindings? {
-        return synchronized(scopeLock) {
-            val reference = scopeMap[key] ?: return@synchronized null
-            reference.get() ?: run {
-                scopeMap.remove(key)
-                null
-            }
-        }
-    }
 
     private fun <K : Any> acquireScopeCreationLock(
         locks: ConcurrentHashMap<K, ScopeCreationLock>,
@@ -237,20 +189,9 @@ object SharedJsScope {
         if (jsMap != null) {
             jsMap.values.forEach { value ->
                 if (value.isAbsUrl()) {
-                    val fileName = MD5Utils.md5Encode(value)
-                    var js = aCache.getAsString(fileName)
-                    if (js == null) {
-                        js = runBlocking {
-                            okHttpClient.newCallStrResponse {
-                                url(value)
-                            }.body
-                        }
-                        if (js != null) {
-                            aCache.put(fileName, js)
-                        } else {
-                            throw NoStackTraceException("下载jsLib-${value}失败")
-                        }
-                    }
+                    val js = runBlocking(EngineContext.current ?: EmptyCoroutineContext) {
+                        okHttpClient.newCallStrResponse { url(value) }.body
+                    } ?: throw NoStackTraceException("下载jsLib-${value}失败")
                     RhinoScriptEngine.eval(js, scope, coroutineContext)
                 }
             }
@@ -280,18 +221,20 @@ object SharedJsScope {
     private class CryptoScopeKey(
         private val owner: Any,
         private val thread: Thread,
+        private val account: Any,
     ) {
         private val identityHash =
             31 * System.identityHashCode(owner) + System.identityHashCode(thread)
 
-        override fun hashCode(): Int = identityHash
+        override fun hashCode(): Int = 31 * identityHash + account.hashCode()
 
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             return other is CryptoScopeKey &&
                 identityHash == other.identityHash &&
                 owner === other.owner &&
-                thread === other.thread
+                thread === other.thread &&
+                account == other.account
         }
     }
 

@@ -94,4 +94,69 @@ class NetworkGuardTest {
         assertFailsWith<NetworkGuard.BlockedException> { io.legado.app.help.http.getProxyClient("socks5://127.0.0.1:1080") }
         assertFailsWith<NetworkGuard.BlockedException> { io.legado.app.help.http.getProxyClient("http://192.168.1.1:8080") }
     }
+
+    @Test
+    fun browserRequestAllowedHandlesWhatwgUrlsDataBlobsAndBlocksPrivateTargets() {
+        enable()
+        val publicResolver: (String) -> Array<InetAddress> = { arrayOf(ip("93.184.216.34")) }
+        val privateResolver: (String) -> Array<InetAddress> = { arrayOf(ip("127.0.0.1")) }
+        assertTrue(
+            NetworkGuard.browserRequestAllowed(
+                "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/flow/ov1/123|456/{abc}",
+                publicResolver,
+            )
+        )
+        assertTrue(
+            NetworkGuard.browserRequestAllowed(
+                "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'></svg>",
+                privateResolver,
+            )
+        )
+        assertTrue(NetworkGuard.browserRequestAllowed("blob:https://example.com/uuid-1", privateResolver))
+        assertTrue(NetworkGuard.browserRequestAllowed("wss://stream.example.com/ws?a=1|2", publicResolver))
+        assertFalse(NetworkGuard.browserRequestAllowed("http://127.0.0.1/admin", privateResolver))
+        assertFalse(NetworkGuard.browserRequestAllowed("http://evil.example@127.0.0.1/admin", privateResolver))
+        assertFalse(NetworkGuard.browserRequestAllowed("ws://127.0.0.1:9222/devtools", privateResolver))
+        assertFalse(NetworkGuard.browserRequestAllowed("file:///etc/passwd", publicResolver))
+        assertFalse(NetworkGuard.browserRequestAllowed("javascript:alert(1)", publicResolver))
+    }
+
+    @Test
+    fun scopedProxyAllowsFakeIpAndSplitDnsForPublicDomainsWhileBlockingLanAndLocalHosts() {
+        enable()
+        val splitDnsFail: (String) -> Array<InetAddress> = { throw java.net.UnknownHostException(it) }
+        val fakeIpResolver: (String) -> Array<InetAddress> = { arrayOf(ip("198.18.0.42")) }
+        val anyZeroV4Resolver: (String) -> Array<InetAddress> = { arrayOf(ip("0.0.0.0")) }
+        val anyZeroV6Resolver: (String) -> Array<InetAddress> = { arrayOf(ip("::")) }
+        val lanResolver: (String) -> Array<InetAddress> = { arrayOf(ip("192.168.1.10")) }
+        val metadataResolver: (String) -> Array<InetAddress> = { arrayOf(ip("169.254.169.254")) }
+        val loopbackResolver: (String) -> Array<InetAddress> = { arrayOf(ip("127.0.0.1")) }
+
+        // Split-DNS / FakeIP (198.18.0.0/15) for public domains routed via admin site-scoped proxy are allowed.
+        assertTrue(NetworkGuard.browserRequestAllowedViaScopedProxy("https://challenges.cloudflare.com/turnstile", splitDnsFail))
+        assertTrue(NetworkGuard.browserRequestAllowedViaScopedProxy("https://blocked.example.com/page", fakeIpResolver))
+
+        // 0.0.0.0 / :: must remain blocked because Linux routes 0.0.0.0 to localhost.
+        assertFalse(NetworkGuard.browserRequestAllowedViaScopedProxy("https://static.cloudflareinsights.com/beacon.min.js", anyZeroV4Resolver))
+        assertFalse(NetworkGuard.browserRequestAllowedViaScopedProxy("https://static.cloudflareinsights.com/beacon.min.js", anyZeroV6Resolver))
+
+        // Literal private IPs, localhost, single-label and local-suffix hosts remain strictly blocked.
+        assertFalse(NetworkGuard.browserRequestAllowedViaScopedProxy("http://127.0.0.1:8080/api", fakeIpResolver))
+        assertFalse(NetworkGuard.browserRequestAllowedViaScopedProxy("http://192.168.1.1/", fakeIpResolver))
+        assertFalse(NetworkGuard.browserRequestAllowedViaScopedProxy("http://169.254.169.254/latest/meta-data", fakeIpResolver))
+        assertFalse(NetworkGuard.browserRequestAllowedViaScopedProxy("http://[::1]/", fakeIpResolver))
+        assertFalse(NetworkGuard.browserRequestAllowedViaScopedProxy("http://localhost:9222/json", splitDnsFail))
+        assertFalse(NetworkGuard.browserRequestAllowedViaScopedProxy("http://nas.local/admin", splitDnsFail))
+        assertFalse(NetworkGuard.browserRequestAllowedViaScopedProxy("http://router.lan/", splitDnsFail))
+        assertFalse(NetworkGuard.browserRequestAllowedViaScopedProxy("http://intranet/", splitDnsFail))
+
+        // Public-looking domains resolving locally to real LAN / loopback / cloud metadata remain blocked.
+        assertFalse(NetworkGuard.browserRequestAllowedViaScopedProxy("https://rebind.example.com/", lanResolver))
+        assertFalse(NetworkGuard.browserRequestAllowedViaScopedProxy("https://rebind.example.com/", metadataResolver))
+        assertFalse(NetworkGuard.browserRequestAllowedViaScopedProxy("https://rebind.example.com/", loopbackResolver))
+
+        // Explicit allowlist still works.
+        enable("nas.lan")
+        assertTrue(NetworkGuard.browserRequestAllowedViaScopedProxy("http://nas.lan/books", lanResolver))
+    }
 }

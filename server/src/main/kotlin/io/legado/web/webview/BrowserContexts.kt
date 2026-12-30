@@ -1,6 +1,10 @@
 package io.legado.web.webview
 
 import com.google.gson.JsonObject
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.slf4j.LoggerFactory
 import java.io.File
 
@@ -41,18 +45,58 @@ class BrowserContexts(private val file: File) {
     @Synchronized
     fun remove(cdp: String, contextId: String) {
         current -= cdp to contextId
+        stale -= cdp to contextId
         save()
+    }
+
+    internal suspend fun create(cdp: String, conn: CdpWebViewProvider.CdpConnection, params: JsonObject): String {
+        val id = try {
+            conn.send("Target.createBrowserContext", params).get("browserContextId").asString
+        } catch (cause: Exception) {
+            // Creation may have happened even if its reply was lost. disposeOnDetach covers that case.
+            if (cause !is CdpWebViewProvider.CdpCommandException) conn.close()
+            throw cause
+        }
+        add(cdp, id)
+        return id
+    }
+
+    internal suspend fun dispose(cdp: String, conn: CdpWebViewProvider.CdpConnection, id: String) = withContext(NonCancellable) {
+        try {
+            disposeCommand(conn, id)
+            remove(cdp, id)
+        } catch (_: Exception) {
+            synchronized(this@BrowserContexts) {
+                current -= cdp to id
+                stale += cdp to id
+                save()
+            }
+            conn.close()
+        }
+    }
+
+    private suspend fun disposeCommand(conn: CdpWebViewProvider.CdpConnection, id: String) = withTimeout(5_000) {
+        conn.send("Target.disposeBrowserContext", JsonObject().apply { addProperty("browserContextId", id) })
     }
 
     /** 连接上浏览器后调用：销毁上次运行在这个浏览器里留下的网页 */
     internal suspend fun cleanup(cdp: String, conn: CdpWebViewProvider.CdpConnection) {
-        val leftovers = synchronized(this) { stale.filter { it.first == cdp }.also { stale.removeAll(it.toSet()); save() } }
+        val leftovers = synchronized(this) { stale.filter { it.first == cdp } }
         if (leftovers.isEmpty()) return
+        val existing = withTimeout(5_000) { conn.send("Target.getBrowserContexts") }
+            .getAsJsonArray("browserContextIds")?.map { it.asString }?.toSet()
         var closed = 0
         for ((_, id) in leftovers) {
-            runCatching {
-                conn.send("Target.disposeBrowserContext", JsonObject().apply { addProperty("browserContextId", id) })
-                closed++
+            try {
+                if (existing == null || id in existing) {
+                    disposeCommand(conn, id)
+                    closed++
+                }
+                remove(cdp, id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: CdpWebViewProvider.CdpCommandException) {
+                logger.debug("Could not dispose browser context {}", id, e)
             }
         }
         if (closed > 0) logger.info("已关闭上次运行留在浏览器里的 {} 个网页", closed)

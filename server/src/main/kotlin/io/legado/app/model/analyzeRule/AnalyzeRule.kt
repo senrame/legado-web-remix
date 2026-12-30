@@ -16,7 +16,7 @@ import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.CacheManager
 import io.legado.app.help.JsExtensions
 import io.legado.app.help.http.BackstageWebView
-import io.legado.app.help.http.CookieStore
+import io.legado.app.help.engine.sourceScriptCookies
 import io.legado.app.help.source.getShareScope
 import io.legado.app.help.source.getSharedGlobalStateKey
 import io.legado.app.model.BatchContentContext
@@ -892,7 +892,7 @@ class AnalyzeRule(
     fun evalJS(jsStr: String, result: Any? = null): Any? {
         val bindings = buildScriptBindings { bindings ->
             bindings["java"] = this
-            bindings["cookie"] = CookieStore
+            bindings["cookie"] = sourceScriptCookies(source)
             bindings["cache"] = CacheManager
             bindings["source"] = source
             bindings["book"] = book
@@ -909,7 +909,7 @@ class AnalyzeRule(
             localBindings["page"]?.let { bindings["page"] = it.toIntOrNull() ?: it }
         }
         val sharedGlobalStateKey = source?.getSharedGlobalStateKey()
-        val topScope: TopLevel? = source?.getShareScope(coroutineContext)
+        val topScope: TopLevel? = source?.getShareScope(coroutineContext, sharedGlobalStateKey)
             ?: topScopeRef?.get()
             ?: SharedJsScope.getCryptoScope(source ?: this, coroutineContext)
         val scope = if (topScope == null) {

@@ -23,6 +23,11 @@ import io.legado.app.help.http.BackstageWebView
 import io.legado.app.help.http.CookieManager
 import io.legado.app.help.http.CookieManager.mergeCookies
 import io.legado.app.help.http.CookieStore
+import io.legado.app.help.engine.SourceCookieScope
+import io.legado.app.help.engine.SourcePageCookies
+import io.legado.app.help.engine.cookieScope
+import io.legado.app.help.engine.sourceScriptCookies
+import io.legado.app.help.engine.withFallbackCookieHeader
 import io.legado.app.help.http.RequestMethod
 import io.legado.app.help.http.StrResponse
 import io.legado.app.help.http.addHeaders
@@ -120,6 +125,7 @@ class AnalyzeUrl(
     private var bodyJs: String? = null
     private var dnsIp: String? = null
     private val enabledCookieJar = source?.enabledCookieJar == true
+    private val cookieScope = source?.cookieScope()
     private val domain: String
     private var webViewDelayTime: Long = 0
     private val concurrentRateLimiter = ConcurrentRateLimiter(source)
@@ -135,10 +141,10 @@ class AnalyzeUrl(
         (headerMapF ?: runScriptWithContext(coroutineContext) {
             source?.getHeaderMap(hasLoginHeader && isLoginHeaderSite(mUrl))
         })?.let {
-            headerMap.putAll(it)
-            if (it.containsKey("proxy")) {
-                proxy = it["proxy"]
-                headerMap.remove("proxy")
+            it.forEach { (k, v) -> putHeaderCaseInsensitive(k, v) }
+            headerMap.entries.firstOrNull { entry -> entry.key.equals("proxy", ignoreCase = true) }?.let { entry ->
+                proxy = entry.value
+                headerMap.remove(entry.key)
             }
         }
         initUrl()
@@ -225,17 +231,7 @@ class AnalyzeUrl(
             if (url.isNotEmpty()) ruleUrl = url
         }
         //page
-        page?.let {
-            val matcher = pagePattern.matcher(ruleUrl)
-            while (matcher.find()) {
-                val pages = matcher.group(1)!!.split(",")
-                ruleUrl = if (page < pages.size) { //pages[pages.size - 1]等同于pages.last()
-                    ruleUrl.replace(matcher.group(), pages[page - 1].trim { it <= ' ' })
-                } else {
-                    ruleUrl.replace(matcher.group(), pages.last().trim { it <= ' ' })
-                }
-            }
-        }
+        page?.let { ruleUrl = replacePageOptions(ruleUrl, it) }
     }
 
     /**
@@ -252,13 +248,7 @@ class AnalyzeUrl(
         }
         if (urlNoOption.length != ruleUrl.length) {
             val urlOptionStr = ruleUrl.substring(urlMatcher.end())
-            var urlOption = GSONStrict.fromJsonObject<UrlOption>(urlOptionStr).getOrNull()
-            if (urlOption == null) {
-                urlOption = GSON.fromJsonObject<UrlOption>(urlOptionStr).getOrNull()
-                if (urlOption != null) {
-                    log("链接参数 JSON 格式不规范，请改为规范格式")
-                }
-            }
+            val urlOption = decodeOptions(urlOptionStr) { log("链接参数 JSON 格式不规范，请改为规范格式") }
             urlOption?.let { option ->
                 option.getMethod()?.let {
                     method = when (it.uppercase()) {
@@ -268,7 +258,7 @@ class AnalyzeUrl(
                     }
                 }
                 option.getHeaderMap()?.forEach { entry ->
-                    headerMap[entry.key.toString()] = entry.value.toString()
+                    putHeaderCaseInsensitive(entry.key.toString(), entry.value.toString())
                 }
                 option.getBody()?.let {
                     body = it
@@ -392,7 +382,7 @@ class AnalyzeUrl(
         val bindings = buildScriptBindings { bindings ->
             bindings["java"] = this
             bindings["baseUrl"] = baseUrl
-            bindings["cookie"] = CookieStore
+            bindings["cookie"] = sourceScriptCookies(source)
             bindings["cache"] = CacheManager
             bindings["page"] = page
             bindings["key"] = key
@@ -407,7 +397,7 @@ class AnalyzeUrl(
             bindings["infoMap"] = infoMap
         }
         val sharedGlobalStateKey = source?.getSharedGlobalStateKey()
-        val sharedScope = source?.getShareScope(coroutineContext)
+        val sharedScope = source?.getShareScope(coroutineContext, sharedGlobalStateKey)
             ?: SharedJsScope.getCryptoScope(source ?: this, coroutineContext)
         val scope = if (sharedScope == null) {
             RhinoScriptEngine.getRuntimeScope(bindings)
@@ -482,7 +472,9 @@ class AnalyzeUrl(
             if (usingWebView) {
                 strResponse = when (method) {
                     RequestMethod.POST -> {
+                        applyChallengeUserAgent()
                         val res = getClient().newCallStrResponse(retry) {
+                            tag(SourceCookieScope::class.java, cookieScope)
                             addHeaders(headerMap)
                             url(urlNoQuery)
                             if (!encodedForm.isNullOrEmpty() || body.isNullOrBlank()) {
@@ -521,16 +513,38 @@ class AnalyzeUrl(
                     ).getStrResponse()
                 }
             } else {
-                strResponse = httpStrRequest().let { first ->
-                    // 服务端新增：遇到网站验证（Cloudflare 等）时用浏览器自动通过，写回 Cookie 与 User-Agent 后重试一次
-                    if (!io.legado.web.webview.ChallengeSolver.isChallenge(first.raw, first.body)) return@let first
+                val first = try {
+                    httpStrRequest()
+                } catch (e: java.io.IOException) {
+                    if ((e is javax.net.ssl.SSLException || e is java.net.SocketException) && canUseCloakFetch()) {
+                        activity?.invoke(RequestActivity.browser, null)
+                        cloakHttpStrRequest()
+                    } else {
+                        throw e
+                    }
+                }
+                strResponse = if (io.legado.web.webview.ChallengeSolver.isChallenge(first.raw, first.body)) {
                     activity?.invoke(RequestActivity.verification, first.code())
                     val solved = io.legado.web.webview.ChallengeSolver.solve(source, url, proxy) ||
                         manualChallenge()
-                    if (!solved) return@let first
-                    setCookie()
-                    activity?.invoke(RequestActivity.http, null)
-                    httpStrRequest()
+                    val retried = if (solved) {
+                        setCookie()
+                        activity?.invoke(RequestActivity.http, null)
+                        httpStrRequest()
+                    } else {
+                        first
+                    }
+                    if (isAntiBotStatus(retried.code()) && canUseCloakFetch()) {
+                        activity?.invoke(RequestActivity.browser, null)
+                        cloakHttpStrRequest()
+                    } else {
+                        retried
+                    }
+                } else if (isAntiBotStatus(first.code()) && canUseCloakFetch()) {
+                    activity?.invoke(RequestActivity.browser, null)
+                    cloakHttpStrRequest()
+                } else {
+                    first
                 }
             }
             activity?.invoke(RequestActivity.response, strResponse.code())
@@ -573,9 +587,105 @@ class AnalyzeUrl(
         return res.second.isNotEmpty()
     }
 
+    private fun isAntiBotStatus(code: Int): Boolean = code == 403 || code == 429 || code == 503
+
+    private fun canUseCloakFetch(): Boolean {
+        if (method != RequestMethod.GET && method != RequestMethod.POST) return false
+        if (followRedirects == false || !dnsIp.isNullOrBlank()) return false
+        val provider = io.legado.app.help.engine.Engine.webViewProvider ?: return false
+        return provider.supportsCloakFetch(url, EngineContext.currentUserId)
+    }
+
+    /**
+     * 强 TLS 指纹校验站点回退：复用已配置的 Cloak 浏览器原生网络栈发同源 GET/POST，
+     * 保持账号/书源/域名级 Cookie 隔离、代理规则和编码解码一致。
+     */
+    private suspend fun cloakHttpStrRequest(): StrResponse {
+        val provider = io.legado.app.help.engine.Engine.webViewProvider
+            ?: throw IllegalStateException("Cloak 浏览器不可用")
+        val resolvedProxy = io.legado.web.security.ProxyResolver.resolve(source, url, proxy)
+        resolvedProxy?.let { io.legado.web.security.NetworkGuard.checkHost(it.host) }
+        val userId = EngineContext.currentUserId
+        val targetHttpUrl = url.substringBefore(",{").trim().toHttpUrlOrNull()
+        val storedCookie = CookieStore.getCookie(url)
+        val scopedCookies = if (userId > 0L && cookieScope != null && targetHttpUrl != null) {
+            SourcePageCookies.matching(userId, cookieScope, targetHttpUrl)
+        } else {
+            emptyList()
+        }
+        val explicitHeaderCookie = headerMap.entries
+            .firstOrNull { it.key.trim().equals("Cookie", ignoreCase = true) }
+            ?.value
+        val mergedStored = scopedCookies.withFallbackCookieHeader(storedCookie)
+        val requestCookie = mergeCookies(mergedStored, explicitHeaderCookie)?.takeIf { it.isNotBlank() }
+        val scopedNames = scopedCookies.mapTo(hashSetOf()) { it.name }
+        val seededUnscoped = CookieStore.cookieToMap(
+            mergeCookies(storedCookie, explicitHeaderCookie).orEmpty()
+        ).filterKeys { it !in scopedNames }
+
+        val browserReq = browserRequest()
+        val fetchResult = provider.fetchViaCloak(
+            io.legado.app.help.engine.WebViewProvider.FetchRequest(
+                url = browserReq.url,
+                method = browserReq.method,
+                headerMap = headerMap,
+                body = browserReq.body,
+                contentType = browserReq.contentType,
+                cookie = requestCookie,
+                proxyServer = resolvedProxy?.toChrome(),
+                proxyUser = resolvedProxy?.user,
+                proxyPass = resolvedProxy?.pass,
+                proxySites = resolvedProxy?.sites,
+                timeout = callTimeoutMs ?: readTimeoutMs,
+            )
+        )
+        if (userId > 0L && cookieScope != null && fetchResult.responseCookies.isNotEmpty()) {
+            BackstageWebView.persistScopedCookies(userId, cookieScope, fetchResult.responseCookies, seededUnscoped)
+        }
+        if (fetchResult.status !in 100..599) {
+            throw java.io.IOException("Cloak 请求返回无效状态码: ${fetchResult.status}")
+        }
+        val clean = io.legado.app.utils.Utf8BomUtils.removeUTF8BOM(fetchResult.body)
+        val mediaType = fetchResult.contentType?.let { runCatching { it.toMediaType() }.getOrNull() }
+        val httpCharset = mediaType?.charset()?.name()
+        val selectedCharset = httpCharset ?: io.legado.app.utils.EncodingDetect.getHtmlEncode(clean)
+        val resolvedCharset = runCatching { Charset.forName(selectedCharset) }.getOrDefault(Charsets.UTF_8)
+        val decodedText = String(clean, resolvedCharset)
+        val safeFinalUrl = fetchResult.url.toHttpUrlOrNull()?.toString() ?: browserReq.url
+        val rawResponse = Response.Builder()
+            .request(Request.Builder().url(safeFinalUrl).build())
+            .protocol(okhttp3.Protocol.HTTP_1_1)
+            .code(fetchResult.status)
+            .message(if (fetchResult.status in 200..299) "OK" else "HTTP ${fetchResult.status}")
+            .apply { fetchResult.contentType?.takeIf { it.isNotBlank() }?.let { header("Content-Type", it) } }
+            .body(fetchResult.body.toResponseBody(mediaType))
+            .build()
+        val strResp = StrResponse(rawResponse, decodedText).apply {
+            encoding = io.legado.app.help.http.EncodingEvidence.inspect(
+                fetchResult.body,
+                decodedText,
+                httpCharset,
+                null,
+                selectedCharset,
+            )
+        }
+        io.legado.app.help.engine.Engine.siteAccounts?.checkResponse(url, strResp.raw)
+        val isXml = strResp.raw.body.contentType()?.toString()
+            ?.matches(AppPattern.xmlContentTypeRegex) == true
+        return if (isXml && strResp.body?.trim()?.startsWith("<?xml", true) == false) {
+            StrResponse(strResp.raw, "<?xml version=\"1.0\"?>" + strResp.body).apply { encoding = strResp.encoding }
+        } else if (bodyJs != null) {
+            val evaluated = evalJS(bodyJs!!, strResp.body).toString()
+            StrResponse(strResp.raw, evaluated).apply { encoding = strResp.encoding }
+        } else {
+            strResp
+        }
+    }
+
     private suspend fun httpStrRequest(): StrResponse {
-        io.legado.web.webview.ChallengeSolver.userAgentFor(url)?.let { headerMap[UA_NAME] = it }
+        applyChallengeUserAgent()
         return getClient().newCallStrResponse(retry) {
+                     tag(SourceCookieScope::class.java, cookieScope)
                     addHeaders(headerMap)
                     when (method) {
                         RequestMethod.POST -> {
@@ -629,7 +739,9 @@ class AnalyzeUrl(
     suspend fun getResponseAwait(onCall: (okhttp3.Call) -> Unit = {}): Response {
         concurrentRateLimiter.withLimit {
             setCookie()
+            applyChallengeUserAgent()
             val response = getClient().newCallResponse(retry, onCall) {
+                tag(SourceCookieScope::class.java, cookieScope)
                 addHeaders(headerMap)
                 when (method) {
                     RequestMethod.POST -> {
@@ -650,6 +762,36 @@ class AnalyzeUrl(
                 }
             }
             return response
+        }
+    }
+
+    internal suspend fun getHeadResponseAwait(): Response? {
+        if (method != RequestMethod.GET) return null
+        return concurrentRateLimiter.withLimit {
+            setCookie()
+            applyChallengeUserAgent()
+            getClient().newCallResponse {
+                tag(SourceCookieScope::class.java, cookieScope)
+                addHeaders(headerMap)
+                removeHeader("Range")
+                get(urlNoQuery, encodedQuery)
+                head()
+            }
+        }
+    }
+
+    internal suspend fun getRangePeekResponseAwait(maxBytes: Int = 511): Response? {
+        if (method != RequestMethod.GET) return null
+        return concurrentRateLimiter.withLimit {
+            setCookie()
+            applyChallengeUserAgent()
+            getClient().newCallResponse {
+                tag(SourceCookieScope::class.java, cookieScope)
+                addHeaders(headerMap)
+                removeHeader("Range")
+                header("Range", "bytes=0-${maxBytes.coerceAtLeast(63)}")
+                get(urlNoQuery, encodedQuery)
+            }
         }
     }
 
@@ -779,6 +921,7 @@ class AnalyzeUrl(
      */
     suspend fun upload(fileName: String, file: Any, contentType: String): StrResponse {
         return getClient().newCallStrResponse(retry) {
+            tag(SourceCookieScope::class.java, cookieScope)
             url(urlNoQuery)
             val bodyMap = GSON.fromJsonObject<HashMap<String, Any>>(body).getOrNull()!!
             bodyMap.forEach { entry ->
@@ -791,6 +934,17 @@ class AnalyzeUrl(
                 }
             }
             postMultipart(type, bodyMap)
+        }
+    }
+
+    private fun putHeaderCaseInsensitive(key: String, value: String) {
+        headerMap.keys.removeIf { it.equals(key, ignoreCase = true) }
+        headerMap[key] = value
+    }
+
+    private fun applyChallengeUserAgent() {
+        io.legado.web.webview.ChallengeSolver.userAgentFor(url)?.let { ua ->
+            putHeaderCaseInsensitive(UA_NAME, ua)
         }
     }
 
@@ -810,15 +964,18 @@ class AnalyzeUrl(
             */
             CookieStore.getCookie(domain)
         }
+        val existingCookie = headerMap.entries
+            .firstOrNull { it.key.equals("Cookie", ignoreCase = true) }
+            ?.value
         if (cookie.isNotEmpty()) {
-            mergeCookies(cookie, headerMap["Cookie"])?.let {
-                headerMap.put("Cookie", it)
+            mergeCookies(cookie, existingCookie)?.let {
+                putHeaderCaseInsensitive("Cookie", it)
             }
         }
         if (enabledCookieJar) {
-            headerMap[CookieManager.cookieJarHeader] = "1"
+            putHeaderCaseInsensitive(CookieManager.cookieJarHeader, "1")
         } else {
-            headerMap.remove(CookieManager.cookieJarHeader)
+            headerMap.keys.removeIf { it.equals(CookieManager.cookieJarHeader, ignoreCase = true) }
         }
     }
 
@@ -876,7 +1033,24 @@ class AnalyzeUrl(
 
     companion object {
         val paramPattern: Pattern = Pattern.compile("\\s*,\\s*(?=\\{)")
+
+        internal fun decodeOptions(json: String, onLegacyFormat: () -> Unit = {}): UrlOption? =
+            GSONStrict.fromJsonObject<UrlOption>(json).getOrNull()
+                ?: GSON.fromJsonObject<UrlOption>(json).getOrNull()?.also { onLegacyFormat() }
+
         private val pagePattern = Pattern.compile("<(.*?)>")
+
+        internal fun replacePageOptions(url: String, page: Int): String {
+            var result = url
+            val matcher = pagePattern.matcher(url)
+            while (matcher.find()) {
+                val pages = matcher.group(1)!!.split(",")
+                val selected = if (page < pages.size) pages[page - 1] else pages.last()
+                result = result.replace(matcher.group(), selected.trim { it <= ' ' })
+            }
+            return result
+        }
+
         private val queryEncoder =
             RFC3986.UNRESERVED.orNew(PercentCodec.of("!$%&()*+,/:;=?@[\\]^`{|}"))
 

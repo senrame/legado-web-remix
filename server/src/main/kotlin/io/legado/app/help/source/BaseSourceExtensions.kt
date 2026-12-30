@@ -2,14 +2,18 @@ package io.legado.app.help.source
 
 import com.script.ScriptBindings
 import com.script.SharedGlobalStateHandle
+import com.script.SharedGlobalStateKey
 import com.script.rhino.runScriptWithContext
 import io.legado.app.constant.BookSourceType
 import io.legado.app.constant.BookType
 import io.legado.app.constant.SourceType
 import io.legado.app.data.entities.BaseSource
 import io.legado.app.data.entities.BookSource
+import io.legado.app.data.entities.HttpTTS
+import io.legado.app.data.entities.RssSource
 import io.legado.app.data.entities.rule.ExploreKind
 import io.legado.app.help.CacheManager
+import io.legado.app.help.engine.EngineContext
 import io.legado.app.model.SharedJsScope
 import io.legado.app.utils.GSON
 import io.legado.app.utils.InfoMap
@@ -21,30 +25,42 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.CoroutineContext
 
-fun BaseSource.getShareScope(coroutineContext: CoroutineContext? = null): ScriptBindings? {
-    return SharedJsScope.getScope(jsLib, coroutineContext)
-}
+fun BaseSource.getShareScope(
+    coroutineContext: CoroutineContext? = null,
+    state: SharedGlobalStateHandle? = getSharedGlobalStateKey(),
+): ScriptBindings? = state?.libraryScope { SharedJsScope.createLibraryScope(state.library, coroutineContext) }
 
 fun BaseSource.getSharedGlobalStateKey(): SharedGlobalStateHandle? {
-    val library = jsLib?.takeIf { it.isNotBlank() } ?: return null
-    val key = "${MD5Utils.md5Encode(library)}:${javaClass.name}:${MD5Utils.md5Encode(getKey())}"
-    return ScriptBindings.getSharedGlobalStateHandle(key)
+    val key = jsLibStateKey() ?: return null
+    val context = EngineContext.current ?: return SharedGlobalStateHandle(key.library)
+    return if (context.userId > 0 && key.sourceId != null) {
+        ScriptBindings.getSharedGlobalStateHandle(context.userId, key)
+    } else {
+        context.transientJsLibStates.computeIfAbsent(key) { SharedGlobalStateHandle(key.library) }
+    }
 }
 
 fun BaseSource.clearSharedGlobalState() {
-    getSharedGlobalStateKey()?.let(ScriptBindings::removeSharedGlobalState)
+    val key = jsLibStateKey() ?: return
+    val context = EngineContext.current ?: return
+    if (context.userId > 0 && key.sourceId != null) {
+        ScriptBindings.removeSharedGlobalState(context.userId, key)
+    } else {
+        context.transientJsLibStates.remove(key)
+    }
 }
 
-fun clearSharedGlobalStateBySourceKey(
-    sourceClass: Class<out BaseSource>,
-    sourceKey: String,
-) {
-    ScriptBindings.removeSharedGlobalStatesBySource(
-        sourceClass.name,
-        MD5Utils.md5Encode(sourceKey),
-    )
+private fun BaseSource.jsLibStateKey(): SharedGlobalStateKey? {
+    val library = jsLib?.takeIf { it.isNotBlank() } ?: return null
+    return SharedGlobalStateKey(javaClass, storedJsLibSourceId(), getKey(), library)
 }
 
+internal fun BaseSource.storedJsLibSourceId(): Long? = when (this) {
+    is BookSource -> runtimeId
+    is RssSource -> runtimeId
+    is HttpTTS -> id.takeIf { it > 0 }
+    else -> null
+}
 fun BaseSource.getSourceType(): Int {
     return when (this) {
         is BookSource -> SourceType.book

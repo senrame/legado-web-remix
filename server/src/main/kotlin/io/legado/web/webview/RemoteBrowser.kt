@@ -4,12 +4,16 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import io.legado.web.security.NetworkGuard
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -28,6 +32,7 @@ class RemoteBrowserManager(
     private val contexts: BrowserContexts,
     private val queue: BrowserTaskQueue = BrowserTaskQueue(),
     private val browserConnection: BrowserConnection = BrowserConnection(cdp, contexts),
+    private val usingCloak: Boolean = false,
 ) : AutoCloseable {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -39,13 +44,11 @@ class RemoteBrowserManager(
     fun checkReachable(): String? = browserConnection.checkReachable()
 
     /** 打开的网页（按浏览器上下文）：每个网页独占一个上下文，上下文里出现的其他标签页就是它弹出的 */
-    private val byContext = java.util.concurrent.ConcurrentHashMap<String, RemoteSession>()
-
-    private fun onBrowserEvent(method: String, params: JsonObject) {
+    private fun onBrowserEvent(contextId: String, session: RemoteSession, method: String, params: JsonObject) {
         if (method != "Target.targetCreated" && method != "Target.targetInfoChanged") return
         val info = params.getAsJsonObject("targetInfo") ?: return
         if (info.get("type")?.asString != "page") return
-        val session = byContext[info.get("browserContextId")?.asString ?: return] ?: return
+        if (info.get("browserContextId")?.asString != contextId) return
         session.onPopup(info.get("targetId").asString, info.get("url")?.asString.orEmpty())
     }
 
@@ -87,62 +90,69 @@ class RemoteBrowserManager(
     )
 
     suspend fun open(req: OpenRequest): RemoteSession {
-        if (!kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { NetworkGuard.browserRequestAllowed(req.url) }) {
+        val scopedAdminProxy = req.proxyServer != null && req.proxySites != null &&
+            io.legado.web.security.ProxyResolver.allowsInBrowser(req.proxySites, req.url)
+        val urlAllowed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            if (scopedAdminProxy) NetworkGuard.browserRequestAllowedViaScopedProxy(req.url)
+            else NetworkGuard.browserRequestAllowed(req.url)
+        }
+        if (!urlAllowed) {
             throw io.legado.app.exception.NoStackTraceException("浏览器请求被阻止")
         }
         if (req.proxyServer != null && !req.proxyServer.startsWith("http") && !req.proxyUser.isNullOrEmpty()) {
             throw io.legado.app.exception.NoStackTraceException("浏览器不支持带账号密码的 SOCKS 代理，请改用 HTTP 代理")
         }
         // 书源规则可以自己写代理：与书源的 HTTP 请求相同，不允许代理指向本机和内网
-        req.proxyServer?.let { java.net.URI(it).host?.let(NetworkGuard::checkHost) }
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            req.proxyServer?.let(NetworkGuard::checkBrowserProxy)
+        }
         val (conn, addr) = browserConnection.acquire()
-        val browserListener: (String, JsonObject) -> Unit = ::onBrowserEvent
-        conn.addListener("", browserListener)
         var contextId: String? = null
         var session: RemoteSession? = null
         try {
-        contextId = conn.send("Target.createBrowserContext", JsonObject().apply {
-            addProperty("disposeOnDetach", true)
-            req.proxyServer?.let {
-                addProperty("proxyServer", it)
-                addProperty("proxyBypassList", "<-loopback>")
-            }
-        }).get("browserContextId").asString
-        contexts.add(addr, contextId)
-        // 远程浏览器里不下载文件（网页的“下载 App”等）
-        runCatching {
-            conn.send("Browser.setDownloadBehavior", JsonObject().apply {
-                addProperty("behavior", "deny")
-                addProperty("browserContextId", contextId)
+            val id = contexts.create(addr, conn, JsonObject().apply {
+                addProperty("disposeOnDetach", true)
+                req.proxyServer?.let {
+                    addProperty("proxyServer", it)
+                    addProperty("proxyBypassList", "<-loopback>")
+                }
             })
-        }
-        val targetId = conn.send("Target.createTarget", JsonObject().apply {
-            addProperty("url", "about:blank")
-            addProperty("browserContextId", contextId)
-        }).get("targetId").asString
-        val sessionId = conn.send("Target.attachToTarget", JsonObject().apply {
-            addProperty("targetId", targetId)
-            addProperty("flatten", true)
-        }).get("sessionId").asString
-        session = RemoteSession(conn, contextId, targetId, sessionId, req, scope) {
-            byContext.remove(contextId)
-            contexts.remove(addr, contextId)
-            conn.removeListener("", browserListener)
-            browserConnection.release()
-        }
-        byContext[contextId] = session
-        session.start()
-        return session
+            contextId = id
+            // 远程浏览器里不下载文件（网页的“下载 App”等）
+            try {
+                conn.send("Browser.setDownloadBehavior", JsonObject().apply {
+                    addProperty("behavior", "deny")
+                    addProperty("browserContextId", id)
+                })
+            } catch (_: CdpWebViewProvider.CdpCommandException) {
+            }
+            val targetId = conn.send("Target.createTarget", JsonObject().apply {
+                addProperty("url", "about:blank")
+                addProperty("browserContextId", id)
+            }).get("targetId").asString
+            val sessionId = conn.send("Target.attachToTarget", JsonObject().apply {
+                addProperty("targetId", targetId)
+                addProperty("flatten", true)
+            }).get("sessionId").asString
+            val browserListener: (String, JsonObject) -> Unit = { method, params ->
+                session?.let { onBrowserEvent(id, it, method, params) }
+            }
+            val opened = RemoteSession(conn, targetId, sessionId, req, scope, usingCloak = usingCloak) {
+                conn.removeListener("", browserListener)
+                try { contexts.dispose(addr, conn, id) }
+                finally { browserConnection.release() }
+            }
+            session = opened
+            conn.addListener("", browserListener)
+            opened.start()
+            return opened
         } catch (e: Exception) {
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
                 if (session != null) session.close()
                 else {
                     try {
-                        kotlinx.coroutines.withTimeout(5_000) { conn.send("Target.disposeBrowserContext", JsonObject().apply { addProperty("browserContextId", contextId) }) }
-                    } catch (cleanup: Exception) { conn.close() }
-                    contextId?.let { contexts.remove(addr, it) }
-                    conn.removeListener("", browserListener)
-                    browserConnection.release()
+                        contextId?.let { contexts.dispose(addr, conn, it) }
+                    } finally { browserConnection.release() }
                 }
             }
             throw e
@@ -196,13 +206,13 @@ private const val APP_LINK_JS = """(() => {
 /** 一个打开的远程网页 */
 class RemoteSession internal constructor(
     private val conn: CdpWebViewProvider.CdpConnection,
-    private val contextId: String,
     private val targetId: String,
     private val sessionId: String,
     private val req: RemoteBrowserManager.OpenRequest,
-    private val scope: CoroutineScope,
+    parentScope: CoroutineScope,
+    private val usingCloak: Boolean = false,
     /** 网页销毁后（从记录中移除） */
-    private val onDisposed: () -> Unit = {},
+    private val dispose: suspend () -> Unit,
 ) {
     /** 一帧画面：JPEG（Base64）；width / height 为网页视口的 CSS 像素（点击坐标按它换算） */
     data class Frame(val data: String, val width: Double, val height: Double, val offsetTop: Double)
@@ -218,8 +228,15 @@ class RemoteSession internal constructor(
         private set
 
     private val closed = AtomicBoolean(false)
+    private val scope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
+    internal val isClosed: Boolean get() = closed.get()
     private val closedSignal = kotlinx.coroutines.CompletableDeferred<Unit>()
+    val engine: String get() = if (usingCloak) "cloak" else "chromium"
     @Volatile var challenge = false
+        private set
+    @Volatile var everChallenged = false
+        private set
+    @Volatile var verifiedHint = false
         private set
 
     /** 等到网页关闭（用户完成、取消或等待超时） */
@@ -229,18 +246,31 @@ class RemoteSession internal constructor(
 
     /**
      * 电脑版：视口按电脑屏幕的宽度（[DESKTOP_WIDTH]）排版、关闭手机模式和触摸模拟，画面按比例缩小显示。
-     * 只有电脑版的网页（没有适配手机）在手机视口里会被截断或缩得很小，点不到；识别到时自动切换
+     * 只有电脑版的网页（没有适配手机）在手机视口里会被截断或缩得很小，点不到；识别到时自动切换。
+     * Cloak 默认以桌面原生窗口启动，不施加 DevTools 手机视口/触摸模拟，避免破坏 Cloak 桌面指纹一致性。
      */
     @Volatile
-    var desktop = false
+    var desktop = usingCloak
         private set
 
-    /** 用户手动切换过：不再自动切换 */
+    /** 用户手动切换过或 Cloak 默认桌面模式：不再自动切换 */
     @Volatile
-    private var modeLocked = false
+    private var modeLocked = usingCloak
 
     private companion object {
         const val DESKTOP_WIDTH = 1280
+        private val SKIPPED_EXTRA_HEADERS = setOf(
+            "user-agent", "cookie", "content-type", "content-length", "host",
+            "accept-encoding", "connection", "referer", "origin", "accept",
+            "accept-language", "upgrade-insecure-requests", "dnt",
+            "x-requested-with", "keep-alive", "transfer-encoding", "te",
+            "proxy-authorization", "cookiejar", "proxy",
+        )
+
+        internal fun isSkippedExtraHeader(name: String): Boolean {
+            val k = name.trim().lowercase()
+            return k.isEmpty() || k in SKIPPED_EXTRA_HEADERS || k.startsWith("sec-") || k.startsWith("proxy-")
+        }
 
         /** 识别电脑版网页：没有声明适配手机（viewport 的 width=device-width），或页面内容明显比视口宽 */
         const val DETECT_DESKTOP_JS = """(() => {
@@ -282,19 +312,29 @@ class RemoteSession internal constructor(
         // Referer 只用于第一次打开页面。全局覆盖会连验证码服务（challenges.cloudflare.com）的请求一起改掉，验证框就不出现
         val referer = headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value
             ?.takeIf { it.startsWith("http", true) }
-        // 由浏览器自己生成的请求头不要覆盖
-        headers.keys.removeIf { k -> listOf("User-Agent", "Cookie", "Content-Type", "Content-Length", "Host", "Accept-Encoding", "Connection", "Referer").any { it.equals(k, true) } }
-        // User-Agent 不用书源的，始终用浏览器自己的（与浏览器的其他特征一致）
-        if (headers.isNotEmpty()) {
-            cmd("Network.setExtraHTTPHeaders", JsonObject().apply {
-                add("headers", JsonObject().apply { headers.forEach { (k, v) -> addProperty(k, v) } })
-            })
+        if (!usingCloak) {
+            // 由浏览器自己生成的请求头不要覆盖；Cloak 模式完全保留浏览器原生请求头，避免污染第三方验证码接口
+            headers.keys.removeIf(::isSkippedExtraHeader)
+            // User-Agent 不用书源的，始终用浏览器自己的（与浏览器的其他特征一致）
+            if (headers.isNotEmpty()) {
+                cmd("Network.setExtraHTTPHeaders", JsonObject().apply {
+                    add("headers", JsonObject().apply { headers.forEach { (k, v) -> addProperty(k, v) } })
+                })
+            }
         }
-        applyViewport()
+        if (usingCloak) {
+            ensureDesktopWindowBounds()
+        } else {
+            applyViewport()
+        }
         setCookies()
-        // 画面里只有一个标签页：链接、表单、window.open 要在新标签页打开的，改为在当前页打开
-        runCatching { cmd("Page.addScriptToEvaluateOnNewDocument", JsonObject().apply { addProperty("source", SAME_TAB_JS) }) }
-        runCatching { cmd("Page.addScriptToEvaluateOnNewDocument", JsonObject().apply { addProperty("source", APP_LINK_JS) }) }
+        if (!usingCloak) {
+            // 画面里只有一个标签页：链接、表单、window.open 要在新标签页打开的，改为在当前页打开。
+            // Cloak 模式禁止向主世界和验证码 iframe 注入脚本（避免覆盖原生 window.open 触发风控拦截），
+            // 新标签页仍由后端 Target.targetCreated -> onPopup 兜底接管。
+            runCatching { cmd("Page.addScriptToEvaluateOnNewDocument", JsonObject().apply { addProperty("source", SAME_TAB_JS) }) }
+            runCatching { cmd("Page.addScriptToEvaluateOnNewDocument", JsonObject().apply { addProperty("source", APP_LINK_JS) }) }
+        }
         // 拦截请求：第一个页面请求按书源的方式发（POST）；主页面跳转限制在书源的网站内；其余请求做内网防护检查
         cmd("Fetch.enable", JsonObject().apply {
             add("patterns", JsonArray().apply { add(JsonObject().apply { addProperty("urlPattern", "*") }) })
@@ -305,6 +345,33 @@ class RemoteSession internal constructor(
             addProperty("url", req.url)
             referer?.let { addProperty("referrer", it) }
         })
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                conn.disconnected.await()
+            } finally {
+                if (!closed.get()) withContext(NonCancellable) { close() }
+            }
+        }
+    }
+
+    /** Cloak 桌面模式下仅调整真实的操作系统窗口（最大化），不触发 DevTools 视口模拟，保持 outerWidth >= innerWidth */
+    private suspend fun ensureDesktopWindowBounds() {
+        runCatching {
+            val info = conn.send("Browser.getWindowForTarget", JsonObject().apply {
+                addProperty("targetId", targetId)
+            })
+            val windowId = info.get("windowId")?.asInt ?: return
+            val bounds = info.getAsJsonObject("bounds")
+            val state = bounds?.get("windowState")?.asString.orEmpty()
+            val width = bounds?.get("width")?.asInt ?: 0
+            val height = bounds?.get("height")?.asInt ?: 0
+            if (state != "maximized" && (width < 1024 || height < 700)) {
+                conn.send("Browser.setWindowBounds", JsonObject().apply {
+                    addProperty("windowId", windowId)
+                    add("bounds", JsonObject().apply { addProperty("windowState", "maximized") })
+                })
+            }
+        }
     }
 
     private suspend fun applyViewport() {
@@ -329,7 +396,17 @@ class RemoteSession internal constructor(
     private suspend fun setDesktop(on: Boolean, auto: Boolean = false) {
         if (desktop == on) return
         desktop = on
-        applyViewport()
+        if (usingCloak && on) {
+            runCatching { cmd("Emulation.clearDeviceMetricsOverride") }
+            runCatching {
+                cmd("Emulation.setTouchEmulationEnabled", JsonObject().apply {
+                    addProperty("enabled", false)
+                })
+            }
+            ensureDesktopWindowBounds()
+        } else {
+            applyViewport()
+        }
         startScreencast()
         events.tryEmit("mode" to if (on) "desktop" else "mobile")
         if (auto) events.tryEmit("auto" to "desktop")
@@ -338,7 +415,7 @@ class RemoteSession internal constructor(
 
     /** 网页加载完：手机版下识别到电脑版网页时自动切换到电脑版 */
     private fun detectDesktop() {
-        if (!currentUrl.startsWith("http", true)) return
+        if (usingCloak || desktop || modeLocked || !currentUrl.startsWith("http", true)) return
         scope.launch {
             if (desktop || modeLocked) return@launch
             val isDesktopPage = runCatching { evaluate(DETECT_DESKTOP_JS) }.getOrNull() == "true"
@@ -361,13 +438,18 @@ class RemoteSession internal constructor(
     private suspend fun startScreencast() = screencastLock.withLock {
         if (screencasting) runCatching { cmd("Page.stopScreencast") }
         // 画面不超过画面区域的 2 倍像素（电脑版的视口很大，按原尺寸推送太占流量）
-        val (mw, mh) = metrics()
         val (w, h) = viewport
+        val (maxW, maxH) = if (usingCloak && desktop) {
+            maxOf(w * 2, DESKTOP_WIDTH).coerceAtMost(1920) to maxOf(h * 2, 900).coerceAtMost(1440)
+        } else {
+            val (mw, mh) = metrics()
+            minOf(mw, w * 2) to minOf(mh, h * 2)
+        }
         cmd("Page.startScreencast", JsonObject().apply {
             addProperty("format", "jpeg")
             addProperty("quality", 80)
-            addProperty("maxWidth", minOf(mw, w * 2))
-            addProperty("maxHeight", minOf(mh, h * 2))
+            addProperty("maxWidth", maxW)
+            addProperty("maxHeight", maxH)
             addProperty("everyNthFrame", 1)
         })
         screencasting = true
@@ -393,9 +475,21 @@ class RemoteSession internal constructor(
         when (method) {
             "Network.responseReceived" -> {
                 if (params.get("type")?.asString == "Document" && params.get("frameId")?.asString == targetId) {
-                    val status = params.getAsJsonObject("response")?.get("status")?.asInt ?: 0
-                    challenge = cloakSwitchStatus(status)
-                    events.tryEmit("challenge" to if (challenge) status.toString() else "")
+                    val response = params.getAsJsonObject("response")
+                    val status = response?.get("status")?.asInt ?: 0
+                    val isChallenge = cloakSwitchStatus(status) || hasChallengeHeader(response?.getAsJsonObject("headers"))
+                    challenge = isChallenge
+                    if (isChallenge) {
+                        everChallenged = true
+                        if (verifiedHint) {
+                            verifiedHint = false
+                            events.tryEmit("verified" to "")
+                        }
+                    } else if (everChallenged && status in 200..399 && !verifiedHint) {
+                        verifiedHint = true
+                        events.tryEmit("verified" to "1")
+                    }
+                    events.tryEmit("challenge" to if (isChallenge) status.toString() else "")
                 }
             }
             "Page.screencastFrame" -> {
@@ -528,8 +622,14 @@ class RemoteSession internal constructor(
             return
         }
         // 内网防护：网页里的请求目标是本机或内网地址时让它失败（解析域名不能在 CDP 消息线程里阻塞）
+        val scopedAdminProxy = req.proxyServer != null && req.proxySites != null
         scope.launch {
-            if (!NetworkGuard.browserRequestAllowed(reqUrl)) {
+            val allowed = if (scopedAdminProxy) {
+                NetworkGuard.browserRequestAllowedViaScopedProxy(reqUrl)
+            } else {
+                NetworkGuard.browserRequestAllowed(reqUrl)
+            }
+            if (!allowed) {
                 cmdAsync("Fetch.failRequest", JsonObject().apply {
                     addProperty("requestId", requestId)
                     addProperty("errorReason", "AccessDenied")
@@ -617,7 +717,7 @@ class RemoteSession internal constructor(
                 val v = e.width.coerceIn(280, 1600) to e.height.coerceIn(280, 1600)
                 if (v != viewport) {
                     viewport = v
-                    applyViewport()
+                    if (!usingCloak || !desktop) applyViewport()
                     // 画面尺寸跟着视口变
                     startScreencast()
                 }
@@ -625,14 +725,18 @@ class RemoteSession internal constructor(
         }
     }
 
-    /** 完成：当前网址、网页源码和网页里的 Cookie（按网站整理成 a=1; b=2） */
-    data class Result(val url: String, val html: String, val cookies: Map<String, String>)
+    /** 完成：当前网址、网页源码、网页里的 Cookie（按网站整理成 a=1; b=2）及浏览器 User-Agent */
+    data class Result(val url: String, val html: String, val cookies: Map<String, String>, val userAgent: String? = null)
 
     suspend fun result(): Result {
         val url = evaluate("location.href") ?: currentUrl
         val html = evaluate("'<!DOCTYPE html>' + document.documentElement.outerHTML").orEmpty()
-        return Result(url, html, cookies(url))
+        return Result(url, html, cookies(url), userAgent())
     }
+
+    /** 当前浏览器的真实 User-Agent（验证通过后需与 cf_clearance 配对供后续书源 HTTP 请求使用） */
+    suspend fun userAgent(): String? =
+        runCatching { evaluate("navigator.userAgent") }.getOrNull()?.takeIf { it.isNotBlank() }
 
     /** 当前网页和打开的网页上的 Cookie（含 HttpOnly），按网站整理成 a=1; b=2 */
     suspend fun cookies(url: String = currentUrl): Map<String, String> {
@@ -667,14 +771,10 @@ class RemoteSession internal constructor(
         conn.removeListener(sessionId, listener)
         // 必须等上下文销毁后再释放队列；先释放会让下一个网站与旧验证页同时占用浏览器。
         kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            scope.coroutineContext[Job]?.cancel()
             try {
-                kotlinx.coroutines.withTimeout(5_000) {
-                    conn.send("Target.disposeBrowserContext", JsonObject().apply { addProperty("browserContextId", contextId) })
-                }
-            } catch (e: Exception) {
-                conn.close()
+                dispose()
             } finally {
-                onDisposed()
                 closedSignal.complete(Unit)
             }
         }
