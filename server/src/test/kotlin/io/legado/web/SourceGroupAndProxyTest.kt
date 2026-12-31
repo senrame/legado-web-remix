@@ -389,4 +389,41 @@ class SourceGroupAndProxyTest {
             io.legado.app.help.source.parseExploreKindsJson("[,,,]")
         }
     }
+
+    @Test
+    fun rewriteHlsPlaylistDistinguishesDrmAndAllowsInlineAesKeyDataUri() {
+        val drmM3u8 = """
+            #EXTM3U
+            #EXT-X-VERSION:6
+            #EXT-X-KEY:METHOD=SAMPLE-AES,URI="uri:skd://abcdef",KEYFORMAT="com.apple.streamingkeydelivery"
+            #EXTINF:5.0,
+            https://cdn.example/seg0.m4s
+        """.trimIndent()
+        val drmErr = assertFailsWith<BadRequestException> {
+            io.legado.web.service.rewriteHlsPlaylist(drmM3u8) { it }
+        }
+        assertTrue(drmErr.message?.contains("DRM") == true, "Expected clear DRM error, got: ${drmErr.message}")
+
+        val inlineAesM3u8 = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-KEY:METHOD=AES-128,URI="data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAA=="
+            #EXTINF:4.0,
+            seg1.ts
+        """.trimIndent()
+        val rewritten = io.legado.web.service.rewriteHlsPlaylist(inlineAesM3u8) { raw -> "https://proxy.example/$raw" }
+        assertTrue(rewritten.contains("""URI="data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAA==""""))
+        assertTrue(rewritten.contains("https://proxy.example/seg1.ts"))
+    }
+
+    @Test
+    fun disguisedTsHeaderStrippingSupportsOpenStartRangeAndProtectsBoundedRange() {
+        assertTrue(io.legado.web.service.shouldStripDisguisedTsHeader(true, null, 200, null))
+        assertTrue(io.legado.web.service.shouldStripDisguisedTsHeader(true, "bytes=0-", 200, null))
+        assertTrue(io.legado.web.service.shouldStripDisguisedTsHeader(true, "bytes=0-", 206, "bytes 0-9999/10000"))
+        assertFalse(io.legado.web.service.shouldStripDisguisedTsHeader(true, "bytes=0-1023", 206, "bytes 0-1023/10000"))
+        assertFalse(io.legado.web.service.shouldStripDisguisedTsHeader(true, "bytes=1024-", 206, "bytes 1024-9999/10000"))
+        assertFalse(io.legado.web.service.shouldStripDisguisedTsHeader(false, "bytes=0-", 206, "bytes 0-9999/10000"))
+        assertFalse(io.legado.web.service.shouldStripDisguisedTsHeader(true, "bytes=0-", 206, "bytes 100-9999/10000"))
+    }
 }

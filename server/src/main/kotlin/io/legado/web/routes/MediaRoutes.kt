@@ -83,7 +83,7 @@ private class UpstreamContent(
     private val skipLeadingBytes: Int = 0,
     overrideContentType: String? = null,
 ) : OutgoingContent.ReadChannelContent() {
-    override val status = HttpStatusCode.fromValue(res.code)
+    override val status = if (skipLeadingBytes > 0 && res.code == 206) HttpStatusCode.OK else HttpStatusCode.fromValue(res.code)
     override val contentType = safeMediaType(overrideContentType ?: res.header("Content-Type"))
     override val contentLength = res.body.contentLength().takeIf { it >= 0 }?.let { len ->
         when {

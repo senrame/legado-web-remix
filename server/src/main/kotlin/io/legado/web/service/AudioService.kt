@@ -57,6 +57,23 @@ internal enum class MediaStreamType(val wireName: String) {
 
 private const val MAX_DISGUISED_TS_PEEK = 16_384L
 
+/**
+ * 伪装图片头 TS 分片剥离条件：仅对子分片的完整 200 响应，或原生 HLS（iOS Safari / 新版 Chromium）
+ * 发出的开放式 `Range: bytes=0-` 响应执行前导嗅探；有界 Range（如 #EXT-X-BYTERANGE）不做剥离避免偏移错位。
+ */
+internal fun shouldStripDisguisedTsHeader(
+    isChildSegment: Boolean,
+    range: String?,
+    statusCode: Int,
+    contentRange: String?,
+): Boolean {
+    if (!isChildSegment) return false
+    val openFromStart = range == null || range.trim().equals("bytes=0-", ignoreCase = true)
+    if (!openFromStart) return false
+    if (statusCode == 200) return true
+    return statusCode == 206 && contentRange.orEmpty().startsWith("bytes 0-", ignoreCase = true)
+}
+
 private fun pathExtension(path: String): String {
     val file = path.substringAfterLast('/')
     val dot = file.lastIndexOf('.')
@@ -178,11 +195,30 @@ private suspend fun checkMediaHead(fallback: Boolean, check: suspend () -> Boole
 } ?: fallback
 
 private val uriAttr = Regex("""URI="([^"]+)"""")
+private val drmMethodPattern = Regex("""\bMETHOD=(SAMPLE-AES(?:-[A-Z0-9]+)?)\b""", RegexOption.IGNORE_CASE)
+private val drmKeyFormatPattern = Regex(
+    """\bKEYFORMAT="(?:com\.apple\.streamingkeydelivery|urn:uuid:[0-9a-f-]+|com\.microsoft\.playready)"""",
+    RegexOption.IGNORE_CASE,
+)
+private val inlineKeyDataUri = Regex(
+    """^data:(?:application/octet-stream|text/plain|application/vnd\.apple\.mpegkey)?;base64,[A-Za-z0-9+/=]+$""",
+    RegexOption.IGNORE_CASE,
+)
 
 internal fun rewriteHlsPlaylist(text: String, proxy: (String) -> String): String = text.lineSequence().joinToString("\n") { line ->
     val trimmed = line.trim()
     when {
         trimmed.isEmpty() -> line
+        trimmed.startsWith("#EXT-X-KEY:", ignoreCase = true) || trimmed.startsWith("#EXT-X-SESSION-KEY:", ignoreCase = true) -> {
+            if (drmMethodPattern.containsMatchIn(trimmed) || drmKeyFormatPattern.containsMatchIn(trimmed)) {
+                throw BadRequestException("该音视频受 DRM 加密保护，暂不支持直接播放")
+            }
+            uriAttr.replace(line) { match ->
+                val raw = match.groupValues[1].trim()
+                if (inlineKeyDataUri.matches(raw)) match.value
+                else "URI=\"${proxy(raw)}\""
+            }
+        }
         trimmed.startsWith("#") -> uriAttr.replace(line) { match -> "URI=\"${proxy(match.groupValues[1])}\"" }
         else -> proxy(trimmed)
     }
@@ -601,8 +637,8 @@ class AudioService(private val shelfService: ShelfService) {
                 if (res.isInvalidExpectedPlaylist()) {
                     throw BadRequestException("播放列表格式无效")
                 }
-                // 伪装图片头的 HLS TS 分片：仅对完整 200 子分片做 16KB 非破坏性前导嗅探，命中 3x188 字节 0x47 同步周期才剥离伪装头。
-                if (isChildSegment && range == null && res.code == 200) {
+                // 伪装图片头的 HLS TS 分片：对完整 200 或开放式 Range: bytes=0- 子分片做 16KB 非破坏性前导嗅探，命中 3x188 字节 0x47 同步周期才剥离伪装头。
+                if (shouldStripDisguisedTsHeader(isChildSegment, range, res.code, res.header("Content-Range"))) {
                     val headBytes = res.peekLeadingBytes(MAX_DISGUISED_TS_PEEK)
                     val skip = findDisguisedTsOffset(headBytes, headBytes.size, res.mediaType())
                     if (skip > 0) {
