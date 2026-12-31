@@ -55,7 +55,7 @@ internal enum class MediaStreamType(val wireName: String) {
     DIRECT("direct"),
 }
 
-private const val MAX_DISGUISED_TS_PEEK = 16_384L
+internal const val MAX_DISGUISED_TS_PEEK = 16_384L
 
 /**
  * 伪装图片头 TS 分片剥离条件：仅对子分片的完整 200 响应，或原生 HLS（iOS Safari / 新版 Chromium）
@@ -83,7 +83,7 @@ private fun pathExtension(path: String): String {
 
 internal fun isKnownDirectMediaPath(path: String): Boolean = pathExtension(path) in directMediaExtensions
 
-private fun Response.hasDirectMediaType(): Boolean {
+internal fun Response.hasDirectMediaType(): Boolean {
     val type = mediaType()
     if (type == "video/x-flv" || type == "video/mp2t") return false
     return (type.startsWith("audio/") || type.startsWith("video/")) && !type.contains("mpegurl")
@@ -124,7 +124,7 @@ internal fun startsWithExtM3u(bytes: ByteArray): Boolean {
     return next == null || next == '\r' || next == '\n' || next == ' ' || next == '\t'
 }
 
-private fun Response.peekLeadingBytes(maxBytes: Long): ByteArray {
+internal fun Response.peekLeadingBytes(maxBytes: Long): ByteArray {
     val peek = body.source().peek()
     val buf = Buffer()
     while (buf.size < maxBytes) {
@@ -184,7 +184,7 @@ internal fun Response.confirmsDirectMediaRedirect(): Boolean {
 
 internal suspend fun checkMp4Redirect(check: suspend () -> Boolean): Boolean = checkMediaHead(false, check)
 
-private suspend fun checkMediaHead(fallback: Boolean, check: suspend () -> Boolean): Boolean = withTimeoutOrNull(3_000) {
+internal suspend fun checkMediaHead(fallback: Boolean, check: suspend () -> Boolean): Boolean = withTimeoutOrNull(3_000) {
     try {
         check()
     } catch (e: CancellationException) {

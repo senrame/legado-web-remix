@@ -30,8 +30,10 @@ import org.jetbrains.exposed.v1.jdbc.update
 import org.jetbrains.exposed.v1.jdbc.upsert
 import java.net.URLDecoder
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.time.Instant
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.coroutineContext
@@ -44,8 +46,13 @@ data class RssSummary(val id: Long, val name: String, val group: String?, val en
 data class RssCategory(val name: String, val url: String)
 data class RssPage(val articles: List<RssArticle>, val next: String?, val nextAccess: String?, val nextPage: Int?)
 data class RssImportLink(val label: String, val url: String)
-data class RssDocument(val html: String?, val url: String?, val imports: List<RssImportLink> = emptyList(),
-    val video: RssVideoHint? = null)
+data class RssDocument(
+    val html: String?,
+    val url: String?,
+    val imports: List<RssImportLink> = emptyList(),
+    val video: RssVideoHint? = null,
+    val poster: String? = null,
+)
 data class RssEdit(val config: JsonObject? = null, val shared: Boolean = false)
 data class RssUpdate(val article: RssArticle, val read: Boolean, val starred: Boolean)
 data class RssSavedArticle(val sourceId: Long, val article: RssArticle)
@@ -55,6 +62,31 @@ class RssService(private val sources: SourceService, secret: String) {
     internal var legacyPlayer: RssPlayerBrowser? = null
     private val signingKey = SecretKeySpec(secret.toByteArray(), "HmacSHA256")
     private val dataHtml = Regex("^data:(?:text/html(?:;charset=utf-8)?|/[^;,]*\\.html\\??)(;base64)?,", RegexOption.IGNORE_CASE)
+    private val random = SecureRandom()
+    private val ephemeralMediaCookies = ConcurrentHashMap<String, EphemeralMediaCookies>()
+
+    private fun storeEphemeralCookies(userId: Long, sourceId: Long, entry: EphemeralMediaCookies): String {
+        val now = Instant.now().epochSecond
+        ephemeralMediaCookies.entries.removeIf { it.value.expiresAt <= now }
+        if (ephemeralMediaCookies.size >= 256) {
+            ephemeralMediaCookies.entries.sortedBy { it.value.expiresAt }.take(64).forEach { ephemeralMediaCookies.remove(it.key) }
+        }
+        val bytes = ByteArray(16).also(random::nextBytes)
+        val token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+        ephemeralMediaCookies["$userId:$sourceId:$token"] = entry
+        return token
+    }
+
+    private fun lookupEphemeralCookies(userId: Long, sourceId: Long, token: String?): EphemeralMediaCookies? {
+        if (token.isNullOrBlank()) return null
+        val key = "$userId:$sourceId:$token"
+        val entry = ephemeralMediaCookies[key] ?: return null
+        if (entry.expiresAt <= Instant.now().epochSecond) {
+            ephemeralMediaCookies.remove(key)
+            return null
+        }
+        return entry
+    }
 
     private fun ResultRow.config() = JsonParser.parseString(this[RssSources.json]).asJsonObject
     private fun JsonObject.source(): RssSource = GSON.fromJson(this, RssSource::class.java)
@@ -281,18 +313,39 @@ class RssService(private val sources: SourceService, secret: String) {
             val (rule, pageUrl) = articleRules(source, target)
             val raw = source.ruleContent?.takeIf(String::isNotBlank)?.let { rule.getString(it) }
             val doc = raw?.let(Jsoup::parseBodyFragment)
-            val video = RssVideo.articleHint(source.ruleVideo, doc)
-            val scriptPlayer = source.enableJs && doc?.selectFirst("video") != null && doc.selectFirst("script:not([src])") != null
-            RssDocument(raw?.let { cleanRssArticleHtml(it, pageUrl, scriptPlayer) }, target, video = video)
+            val video = RssVideo.articleHint(source.ruleVideo, raw, doc, source.enableJs)
+            val scriptPlayer = RssVideo.hasScriptPlayer(raw, doc, source.enableJs)
+            val poster = if (video != null && doc != null) {
+                val rawPoster = doc.selectFirst("video[poster]")?.attr("poster")?.takeIf(String::isNotBlank)
+                    ?: doc.selectFirst("img[src]")?.attr("src")?.takeIf(String::isNotBlank)
+                rssHttpUrl(pageUrl, rawPoster)
+            } else null
+            RssDocument(raw?.let { cleanRssArticleHtml(it, pageUrl, scriptPlayer) }, target, video = video, poster = poster)
         }
     }
+
+    private data class ResolvedVideo(
+        val target: okhttp3.HttpUrl,
+        val episodes: Int,
+        val hlsHint: Boolean = false,
+        val episodeLabels: List<String> = emptyList(),
+        val routes: List<String> = emptyList(),
+        val route: Int = 1,
+        val seasons: List<String> = emptyList(),
+        val season: Int = 1,
+        val cookies: List<okhttp3.Cookie> = emptyList(),
+        val cookieOrigin: okhttp3.HttpUrl? = null,
+    )
 
     suspend fun video(user: UserPrincipal, id: Long, selection: RssVideoSelection, session: RssMediaSession): RssVideoStream {
         val source = active(user, id)
         if (selection.episode !in 1..RssVideo.MAX_EPISODES) throw BadRequestException("订阅视频集数无效")
+        if (selection.route !in 1..RssVideo.MAX_CONTROLS || selection.season !in 1..RssVideo.MAX_CONTROLS) {
+            throw BadRequestException("订阅视频线路或季数无效")
+        }
         val article = checkedUrl(user, id, "article", selection.url, selection.access)
         val selector = source.ruleVideo?.takeIf(String::isNotBlank)
-        val (target, count) = runEngine(user.id, 30_000) {
+        val resolved = runEngine(user.id, 30_000) {
             val (rule, pageUrl) = articleRules(source, article)
             val raw = if (selector == null) rule.getString(source.ruleContent) else null
             val doc = raw?.let(Jsoup::parseBodyFragment)
@@ -300,36 +353,69 @@ class RssService(private val sources: SourceService, secret: String) {
                 else doc?.let { RssVideo.embeddedTargets(it, pageUrl) }.orEmpty()
             if (targets.isNotEmpty()) {
                 val selected = targets.getOrNull(selection.episode - 1) ?: throw BadRequestException("订阅视频集数无效")
-                return@runEngine selected to targets.size
+                return@runEngine ResolvedVideo(selected, targets.size)
             }
             if (selector != null) throw BadRequestException("订阅源未返回可播放的视频")
-            if (!source.enableJs || raw == null || doc?.selectFirst("video") == null) {
+            if (!RssVideo.hasScriptPlayer(raw, doc, source.enableJs) || raw == null) {
                 throw BadRequestException("此订阅源需要配置媒体规则")
             }
             val player = legacyPlayer ?: throw BadRequestException("未配置默认浏览器，无法解析旧版订阅视频")
             val base = pageUrl.toHttpUrlOrNull() ?: throw BadRequestException("链接无效")
             val userAgent = source.getHeaderMap().entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
-            val playback = player.resolve(RssPlayerBrowser.Page(base, raw, source.loadWithBaseUrl, source.preloadJs, source.injectJs, userAgent), selection.episode)
-                ?: throw BadRequestException("未能解析旧版订阅播放器")
+            val playback = player.resolve(
+                RssPlayerBrowser.Page(base, raw, source.loadWithBaseUrl, source.preloadJs, source.injectJs, userAgent),
+                episode = selection.episode,
+                route = selection.route,
+                season = selection.season,
+            ) ?: throw BadRequestException("未能解析旧版订阅播放器")
             if (selection.episode > playback.episodes) throw BadRequestException("订阅视频集数无效")
-            val selected = RssVideo.legacyTarget(base, playback.url) ?: throw BadRequestException("未能解析旧版订阅播放器")
-            selected to playback.episodes
+            val selected = RssVideo.legacyTarget(base, playback.url)
+                ?: throw BadRequestException(playback.message?.takeIf(String::isNotBlank) ?: "未能解析旧版订阅播放器")
+            ResolvedVideo(
+                target = selected,
+                episodes = playback.episodes,
+                hlsHint = playback.hlsHint,
+                episodeLabels = playback.episodeLabels,
+                routes = playback.routes,
+                route = playback.route,
+                seasons = playback.seasons,
+                season = playback.season,
+                cookies = playback.cookies,
+                cookieOrigin = playback.cookieOrigin,
+            )
         }
+        val mediaHeaders = RssVideo.safeMediaHeaders(source)
         val expiresAt = minOf(Instant.now().epochSecond + 7200, session.expiresAt)
-        val src = if (selection.direct) target.toString() else videoPath(user, id, target.toString(), expiresAt, session.version)
-        return RssVideoStream(src, count, RssVideo.playbackIsHls(target, selection.direct))
+        val cookieEntry = resolved.cookieOrigin?.takeIf { resolved.cookies.isNotEmpty() }
+            ?.let { EphemeralMediaCookies(it, resolved.cookies, expiresAt) }
+        val cookieKey = if (!selection.direct && cookieEntry != null) storeEphemeralCookies(user.id, id, cookieEntry) else null
+        val src = if (selection.direct) resolved.target.toString()
+            else videoPath(user, id, resolved.target.toString(), expiresAt, session.version, cookieKey)
+        return RssVideoStream(
+            src = src,
+            episodes = resolved.episodes,
+            hls = RssVideo.playbackIsHls(resolved.target, selection.direct, resolved.hlsHint, mediaHeaders, cookieEntry),
+            episodeLabels = resolved.episodeLabels,
+            routes = resolved.routes,
+            route = resolved.route,
+            seasons = resolved.seasons,
+            season = resolved.season,
+        )
     }
 
     internal suspend fun openMedia(id: Long, ticket: RssMediaTicket, range: String?, users: UserService): AudioService.Upstream {
-        val (userId, version, expiresAt, target, proof) = ticket
+        val (userId, version, expiresAt, target, proof, cookieKey) = ticket
         if (expiresAt <= Instant.now().epochSecond) throw ForbiddenException("订阅视频地址已过期")
         val url = target.toHttpUrlOrNull()?.takeIf(RssVideo::validTarget) ?: throw ForbiddenException()
-        val expected = sign(userId, id, videoScope(expiresAt, version), url.toString())
+        val expected = sign(userId, id, videoScope(expiresAt, version, cookieKey), url.toString())
         if (!MessageDigest.isEqual(proof.toByteArray(), expected.toByteArray())) throw ForbiddenException()
         val account = users.findActive(userId)?.takeIf { it.tokenVersion == version } ?: throw ForbiddenException()
         val user = UserPrincipal(account.id, account.username, account.role)
-        active(user, id)
-        return RssVideo.open(url, range) { videoPath(user, id, it.toString(), expiresAt, version) }
+        val source = active(user, id)
+        val cookieEntry = lookupEphemeralCookies(userId, id, cookieKey)
+        return RssVideo.open(url, range, RssVideo.safeMediaHeaders(source), cookieEntry) {
+            videoPath(user, id, it.toString(), expiresAt, version, cookieKey)
+        }
     }
 
     private suspend fun articleRules(source: RssSource, target: String): Pair<AnalyzeRule, String> {
@@ -340,13 +426,22 @@ class RssService(private val sources: SourceService, secret: String) {
         } to res.url
     }
 
-    private fun videoScope(expiresAt: Long, version: Int): String = "media:$version:$expiresAt"
+    private fun videoScope(expiresAt: Long, version: Int, cookieKey: String? = null): String =
+        if (cookieKey.isNullOrBlank()) "media:$version:$expiresAt" else "media:$version:$expiresAt:$cookieKey"
 
-    private fun videoPath(user: UserPrincipal, id: Long, url: String, expiresAt: Long, version: Int): String =
+    private fun videoPath(
+        user: UserPrincipal,
+        id: Long,
+        url: String,
+        expiresAt: Long,
+        version: Int,
+        cookieKey: String? = null,
+    ): String =
         okhttp3.HttpUrl.Builder().scheme("http").host("localhost").encodedPath("/api/rss/$id/media")
             .addQueryParameter("u", url).addQueryParameter("expires", expiresAt.toString())
-            .addQueryParameter("sig", sign(user.id, id, videoScope(expiresAt, version), url))
+            .addQueryParameter("sig", sign(user.id, id, videoScope(expiresAt, version, cookieKey), url))
             .addQueryParameter("uid", user.id.toString()).addQueryParameter("ver", version.toString())
+            .apply { if (!cookieKey.isNullOrBlank()) addQueryParameter("ck", cookieKey) }
             .build().let { "${it.encodedPath}?${it.encodedQuery}" }
 
     suspend fun single(user: UserPrincipal, id: Long, category: Int): RssDocument {

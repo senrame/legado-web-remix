@@ -37,7 +37,11 @@ class RssSubscriptionsTest {
             <div><button>下一集</button><select><option>第一集</option></select></div>
             <section><span>线路（点一条切换）</span><div id="choices"></div></section>
             <div><span>倍速</span><div id="rates"></div></div>
-            <div><span>选集</span><div id="episodes"><a data-ep="1">第 1 集</a></div></div>"""
+            <div><span>选集</span><div id="episodes"><a data-ep="1">第 1 集</a></div></div>
+            <div id="ex">退出横屏</div><div class="ctl"><span id="tm">0:00 / 0:00</span></div>
+            <div id="st">正在加载选集…</div><label><input type="checkbox" id="auto"> 连续播放</label>
+            <div><span>播放路线（点一条切换）</span><div id="routes"></div></div>
+            <div><span>季数切换</span><div id="seasons"></div></div>"""
         val intro = """<article><h2>剧集简介</h2><p>在两条线路间穿行。<a href="cast">演职员</a></p><img src="poster.jpg"></article>"""
         val page = """<!doctype html><html><head><title>原播放器标题</title></head>
             <body>$controls$intro<script>init()</script></body></html>"""
@@ -92,6 +96,8 @@ class RssSubscriptionsTest {
             val request = selection.copy(direct = direct)
             assertFailsWith<NotFoundException> { rss.video(reader, id, request, session) }
             assertFailsWith<BadRequestException> { rss.video(admin, id, request.copy(episode = 501), session) }
+            assertFailsWith<BadRequestException> { rss.video(admin, id, request.copy(route = 51), session) }
+            assertFailsWith<BadRequestException> { rss.video(admin, id, request.copy(season = 0), session) }
             assertFailsWith<ForbiddenException> { rss.video(admin, id, request, session) }
         }
         assertFailsWith<ForbiddenException> {

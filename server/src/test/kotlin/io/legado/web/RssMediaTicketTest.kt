@@ -22,8 +22,99 @@ import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class RssMediaTicketTest {
+    @Test
+    fun legacyTargetAndDynamicHlsDetectionSupportQueryParamStreams() {
+        val base = "https://feed.example/article/1".toHttpUrl()
+        val dynamicHls = io.legado.web.service.RssVideo.legacyTarget(
+            base,
+            "https://media.example/api/resource-pool/m3u8/decode/by/path?path=drama%2Fep1%2Findex.m3u8",
+        )
+        assertNotNull(dynamicHls)
+        assertTrue(io.legado.web.service.RssVideo.looksLikeHlsUrl(dynamicHls))
+
+        val extensionless = io.legado.web.service.RssVideo.legacyTarget(base, "https://media.example/play?id=123")
+        assertNotNull(extensionless)
+        assertFalse(io.legado.web.service.RssVideo.looksLikeHlsUrl(extensionless))
+
+        // Security boundaries remain enforced: http, credentials, scripts, and Legado urlOptions rejected.
+        assertNull(io.legado.web.service.RssVideo.legacyTarget(base, "http://media.example/play.m3u8"))
+        assertNull(io.legado.web.service.RssVideo.legacyTarget(base, "https://user:pass@media.example/play.m3u8"))
+        assertNull(io.legado.web.service.RssVideo.legacyTarget(base, "https://media.example/play.m3u8,<js>1</js>"))
+        assertNull(io.legado.web.service.RssVideo.legacyTarget(base, "https://media.example/play.m3u8,{\"headers\":{}}"))
+    }
+
+    @Test
+    fun resolveResultParserAndScriptPlayerDetectionAndSafeHeadersWork() {
+        val parsed = io.legado.web.webview.RssPlayerBrowser.parseResolveResult(
+            """{"url":"https://cdn.example/live.m3u8","hls":true,"episodes":3,"episodeLabels":["第1集","第2集","第3集"],"routes":["线路1","线路2"],"route":2,"seasons":["第1季","第2季"],"season":1}""",
+        )
+        assertNotNull(parsed)
+        assertEquals("https://cdn.example/live.m3u8", parsed.url)
+        assertEquals(3, parsed.episodes)
+        assertTrue(parsed.hlsHint)
+        assertEquals(listOf("第1集", "第2集", "第3集"), parsed.episodeLabels)
+        assertEquals(listOf("线路1", "线路2"), parsed.routes)
+        assertEquals(2, parsed.route)
+        assertEquals(listOf("第1季", "第2季"), parsed.seasons)
+        assertEquals(1, parsed.season)
+
+        val unavailable = io.legado.web.webview.RssPlayerBrowser.parseResolveResult(
+            """{"url":"","hls":false,"episodes":1,"episodeLabels":[],"routes":[],"route":1,"seasons":[],"season":1,"message":"该片源暂无可播放线路"}""",
+        )
+        assertNotNull(unavailable)
+        assertEquals("", unavailable.url)
+        assertEquals("该片源暂无可播放线路", unavailable.message)
+
+        assertTrue(io.legado.web.webview.RssPlayerBrowser.isShimmedPlayerScript("https://cdn.example/npm/hls.js@1.5/dist/hls.min.js"))
+        assertTrue(io.legado.web.webview.RssPlayerBrowser.isShimmedPlayerScript("https://cdn.example/artplayer.js?v=1"))
+        assertFalse(io.legado.web.webview.RssPlayerBrowser.isShimmedPlayerScript("https://cdn.example/app.js"))
+
+        // Dynamic script players without initial <video> tag (e.g. Artplayer / createElement('video')) are detected when enableJs=true.
+        val dynamicHtml = """<div id="player"></div><script>new Artplayer({container:'#player',url:'https://cdn.example/a.m3u8'});</script>"""
+        val dynamicDoc = org.jsoup.Jsoup.parseBodyFragment(dynamicHtml)
+        assertTrue(io.legado.web.service.RssVideo.hasScriptPlayer(dynamicHtml, dynamicDoc, enableJs = true))
+        assertFalse(io.legado.web.service.RssVideo.hasScriptPlayer(dynamicHtml, dynamicDoc, enableJs = false))
+        assertEquals(
+            io.legado.web.service.RssVideoHint.CANDIDATE,
+            io.legado.web.service.RssVideo.articleHint(null, dynamicHtml, dynamicDoc, enableJs = true),
+        )
+
+        // Safe media headers supply browser UA and valid HTTPS Referer while never forwarding Cookie or Authorization.
+        val rssSource = io.legado.app.data.entities.RssSource(
+            sourceUrl = "https://feed.example",
+            sourceName = "Test",
+            header = """{"User-Agent":"CustomUA/1.0","Referer":"https://feed.example/play","Cookie":"sid=secret","Authorization":"Bearer secret"}""",
+        )
+        val headers = io.legado.web.service.RssVideo.safeMediaHeaders(rssSource)
+        assertEquals("CustomUA/1.0", headers["User-Agent"])
+        assertEquals("https://feed.example/play", headers["Referer"])
+        assertFalse(headers.containsKey("Cookie"))
+        assertFalse(headers.containsKey("Authorization"))
+        val defaultHeaders = io.legado.web.service.RssVideo.safeMediaHeaders(
+            io.legado.app.data.entities.RssSource(sourceUrl = "https://feed.example", sourceName = "Default"),
+        )
+        assertTrue(defaultHeaders["User-Agent"].orEmpty().contains("Mozilla/5.0"))
+    }
+
+    @Test
+    fun emptySourceGetResultIsFalsyInRhinoFallbackExpressions() {
+        io.legado.app.help.engine.Engine.store = io.legado.app.help.engine.MemoryEngineStore()
+        val source = io.legado.app.data.entities.RssSource(
+            sourceUrl = "https://fallback.example",
+            sourceName = "Fallback",
+        )
+        val resolved = source.evalJS("source.get('missing_host') || 'https://fallback.example'")
+        assertEquals("https://fallback.example", resolved?.toString())
+        source.put("missing_host", "https://custom.example")
+        val custom = source.evalJS("source.get('missing_host') || 'https://fallback.example'")
+        assertEquals("https://custom.example", custom?.toString())
+    }
+
     @Test
     fun playbackUrlWithoutLoginOnlyOpensItsSignedResourceAndExpiresOnPasswordChange() {
         val dir = Files.createTempDirectory("rss-media-ticket-").toFile()

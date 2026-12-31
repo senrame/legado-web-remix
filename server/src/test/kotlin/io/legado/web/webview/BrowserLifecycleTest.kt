@@ -138,7 +138,7 @@ class BrowserLifecycleTest {
                 "Runtime.evaluate" -> {
                     reply(JsonObject().apply {
                         add("result", JsonObject().apply {
-                            if (params["expression"].asString == "window.__rssResolve(1)") addProperty("value", "1\n$media")
+                            if (params["expression"].asString == "window.__rssResolve(1, 1, 1)") addProperty("value", "1\n$media")
                         })
                     })
                     true

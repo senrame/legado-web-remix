@@ -54,6 +54,18 @@ object RhinoWrapFactory : WrapFactory() {
     private val urlBlockedMethods = setOf("openConnection", "openStream", "getContent")
     private val urlConnectionBlockedMethods = setOf("getInputStream", "getOutputStream", "connect", "getContent")
 
+    override fun wrap(
+        cx: Context,
+        scope: VarScope?,
+        obj: Any?,
+        staticType: TypeInfo?
+    ): Any? {
+        // Java 空字符串若被包装为 NativeJavaObject，在 JS 中会被视为真值，导致 `source.get('k') || 'default'` 失效；
+        // 仅解包空字符串可保持 JS 布尔语义自然，同时不破坏非空 Java 字符串上的历史方法调用。
+        if (obj is String && obj.isEmpty()) return ""
+        return super.wrap(cx, scope, obj, staticType)
+    }
+
     override fun wrapAsJavaObject(
         cx: Context,
         scope: VarScope?,

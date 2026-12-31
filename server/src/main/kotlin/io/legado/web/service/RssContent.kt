@@ -39,20 +39,45 @@ internal val rssHtmlSafelist: Safelist = Safelist.relaxed()
 internal fun cleanRssHtml(html: String, base: String): String = Jsoup.clean(html, base, rssHtmlSafelist)
 
 private val rssPlayerGroupLabel = Regex(
-    "^(?:线路(?:[（(]点一条切换[）)])?|倍速|播放速度|选集|剧集|episodes?|playback speed|speed|streams?)\\s*[:：]?$",
+    "^(?:(?:播放)?(?:线路|路线)(?:\\s*[（(][^）)]{0,24}[）)])?|倍速|播放速度(?:\\s*[（(][^）)]{0,24}[）)])?|季数切换|季\\s*/\\s*系列|选集(?:播放)?|剧集(?:列表)?(?:\\s*[（(][^）)]{0,24}[）)])?|episodes?|playback speed|speed|streams?)\\s*[:：]?$",
     RegexOption.IGNORE_CASE,
 )
+
+private val rssPlayerChromeText = Regex(
+    "^(?:连续播放|自动连播|退出横屏|横屏|全屏|弹幕设置|点击播放|选择播放线路|换线路会用该线路.*|播放凭证由页面自动向站点申请.*|正在加载选集[….]*|正在解析播放地址[….]*|请选择线路与选集|加载中[….]*|Loading[….]*|\\d{1,2}:\\d{2}\\s*/\\s*\\d{1,2}:\\d{2}|第\\s*\\d+\\s*集|倍速|选集|剧集|线路|路线|季数切换|取消|关闭|✕|×|—)$",
+    RegexOption.IGNORE_CASE,
+)
+
+private val rssPlayerChromeSelector = listOf(
+    "video", "button", "select", "input", "label:has(input)",
+    "[role=button]", "[data-episode]", "[data-ep]", "[data-ep-id]", "a[onclick]:not([href])",
+    "#lines", "#routes", "#ts", "#es", "#eps", "#episodes", "#epGrid", "#epbar", "#speeds", "#seasons",
+    "#secRoute", "#secSeason", "#lineRow", "#routeRow", "#speedRow", "#lineList",
+    "#mask", "#overlay", "#msg", "#st", "#status", "#tip", "#log", "#toast", "#spin", "#ov", "#ctrl", "#sheet",
+    "#ex", "#ds", "#dpg", "#badge", "#foot", "#now", "#top", "#playbtn", "#tap",
+    "#k8-lines", "#k8-act", "#k8-tip", "#k8-eps", "#k8-lab", "#k8-ph",
+    "#mv-route-row", "#mv-speed-row", "#mv-quality-row", "#mv-eps-grid", "#mv-eps-title", "#mv-mask", "#mv-status",
+    ".ctl", ".epbar", ".mv-tip",
+).joinToString(", ")
 
 internal fun cleanRssArticleHtml(raw: String, base: String, scriptPlayer: Boolean): String? {
     if (!scriptPlayer) return cleanRssHtml(raw, base)
 
     val body = Jsoup.parse(raw, base).body()
-    body.select("video, button, select, [role=button], [data-episode], [data-ep], a[onclick]:not([href])").remove()
+    body.select(rssPlayerChromeSelector).remove()
     for (group in body.select("div, section")) {
         val children = group.children()
         if (children.size == 2 && group.ownText().isBlank() && children[1].id().isNotEmpty() &&
-            children[1].childNodeSize() == 0 && rssPlayerGroupLabel.matches(children[0].text())) {
+            children[1].childNodeSize() == 0 && rssPlayerGroupLabel.matches(children[0].text().trim())) {
             group.remove()
+        }
+    }
+    // 清理脚本播放器遗留的纯控制标签、空进度条和占位提示，保留真正的剧情简介、图片和链接。
+    for (el in body.select("div, section, p, span, h3, h4").reversed()) {
+        if (el.selectFirst("img, a[href], article") != null) continue
+        val text = el.text().trim()
+        if (text.isEmpty() || rssPlayerGroupLabel.matches(text) || rssPlayerChromeText.matches(text)) {
+            el.remove()
         }
     }
     val cleaned = cleanRssHtml(body.html(), base)

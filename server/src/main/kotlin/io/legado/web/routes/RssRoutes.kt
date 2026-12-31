@@ -124,6 +124,7 @@ internal fun Route.rssMediaRoutes(service: RssService, users: UserService) {
             q["expires"]?.toLongOrNull() ?: throw ForbiddenException(),
             q["u"] ?: throw ForbiddenException(),
             q["sig"]?.takeIf { it.length == 43 } ?: throw ForbiddenException(),
+            q["ck"]?.takeIf { it.length in 16..48 },
         )
         call.respondMedia(service.openMedia(call.longParam("id"), ticket, call.request.header(HttpHeaders.Range), users))
     }
