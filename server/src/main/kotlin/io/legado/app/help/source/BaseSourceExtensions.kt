@@ -112,7 +112,7 @@ suspend fun BookSource.exploreKinds(infoMap: InfoMap = exploreInfoMap()): List<E
                 else -> exploreUrl
             }
             if (ruleStr.isJsonArray()) {
-                GSON.fromJsonArray<ExploreKind>(ruleStr).getOrThrow().let {
+                parseExploreKindsJson(ruleStr).let {
                     kinds.addAll(it)
                 }
             } else {
@@ -131,6 +131,19 @@ suspend fun BookSource.exploreKinds(infoMap: InfoMap = exploreInfoMap()): List<E
 
 fun BookSource.clearExploreKindsCache() {
     CacheManager.delete(getExploreKindsKey())
+}
+
+/**
+ * 解析发现分类 JSON 数组：兼容部分真实书源数组末尾多余逗号（Gson 宽松模式下会解析出尾随 null）。
+ */
+internal fun parseExploreKindsJson(json: String): List<ExploreKind> {
+    return GSON.fromJsonArray<ExploreKind>(json).getOrElse { err ->
+        val parsed = runCatching {
+            val type = com.google.gson.reflect.TypeToken.getParameterized(List::class.java, ExploreKind::class.java).type
+            (GSON.fromJson<List<ExploreKind?>>(json, type) ?: emptyList()).filterNotNull()
+        }.getOrNull()
+        if (!parsed.isNullOrEmpty()) parsed else throw err
+    }
 }
 
 fun BookSource.exploreKindsJson(): String {

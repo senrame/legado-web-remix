@@ -372,4 +372,21 @@ class SourceGroupAndProxyTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun parseExploreKindsToleratesTrailingCommasAndRejectsGarbage() {
+        val withTrailingComma = """
+            [
+              {"title":"玄幻","url":"/cat/1"},
+              {"title":"都市","url":"/cat/2"},
+            ]
+        """.trimIndent()
+        val parsed = io.legado.app.help.source.parseExploreKindsJson(withTrailingComma)
+        assertEquals(listOf("玄幻", "都市"), parsed.map { it.title })
+        assertEquals(listOf("/cat/1", "/cat/2"), parsed.map { it.url })
+
+        assertFailsWith<Exception> {
+            io.legado.app.help.source.parseExploreKindsJson("[,,,]")
+        }
+    }
 }
