@@ -69,6 +69,31 @@ function parseServerErrorText(text?: string): string | undefined {
   return undefined
 }
 
+function readServerErrorText(data: Pick<ErrorData, 'response' | 'networkDetails'>): string | undefined {
+  const candidates: string[] = []
+  if (typeof data.response?.text === 'string') candidates.push(data.response.text)
+  const respData = (data.response as { data?: unknown } | undefined)?.data
+  if (typeof respData === 'string') candidates.push(respData)
+  const net = data.networkDetails
+  if (net && typeof net === 'object') {
+    try {
+      const xhr = net as XMLHttpRequest
+      if ((!xhr.responseType || xhr.responseType === 'text') && typeof xhr.responseText === 'string') {
+        candidates.push(xhr.responseText)
+      } else if (xhr.response instanceof ArrayBuffer && xhr.response.byteLength > 0 && xhr.response.byteLength <= 16_384) {
+        candidates.push(new TextDecoder().decode(xhr.response))
+      }
+    } catch {
+      // 忽略受限或非文本响应读取异常
+    }
+  }
+  for (const text of candidates) {
+    const msg = parseServerErrorText(text)
+    if (msg) return msg
+  }
+  return undefined
+}
+
 function readHeader(networkDetails: unknown, name: string): string | null {
   if (!networkDetails || typeof networkDetails !== 'object') return null
   if ('getResponseHeader' in networkDetails && typeof networkDetails.getResponseHeader === 'function') {
@@ -115,7 +140,7 @@ const NON_RECOVERABLE_FORMAT_DETAILS = new Set([
 export function classifyHlsFatalError(data: Pick<ErrorData, 'type' | 'details' | 'response' | 'networkDetails'>): PlaybackError {
   const details = String(data.details || '')
   const status = typeof data.response?.code === 'number' && data.response.code > 0 ? data.response.code : undefined
-  const serverMsg = parseServerErrorText(data.response?.text)
+  const serverMsg = readServerErrorText(data)
   const refreshed = readHeader(data.networkDetails, 'X-Media-Refreshed') === '1'
 
   if (serverMsg && /内容为空|正文为空|Content is empty/i.test(serverMsg)) {
@@ -138,6 +163,16 @@ export function classifyHlsFatalError(data: Pick<ErrorData, 'type' | 'details' |
 
   if (status === 401 || status === 403 || status === 410) {
     return { kind: 'expired', message: serverMsg || t('播放地址已过期，请重新加载'), status, refreshed, recoverable: !refreshed }
+  }
+
+  if (status === 400) {
+    return {
+      kind: 'format',
+      message: serverMsg || t('媒体格式识别或解析失败'),
+      status,
+      refreshed,
+      recoverable: false,
+    }
   }
 
   if (FORMAT_ERROR_DETAILS.has(details) || (data.type === 'mediaError' && (!status || status < 400))) {
@@ -346,34 +381,40 @@ export async function attachMedia(
 ): Promise<() => void> {
   signal?.throwIfAborted()
   const resolvedType: MediaStreamType = streamType ?? (hlsStream ? 'hls' : 'direct')
-  if (resolvedType === 'hls' && !el.canPlayType('application/vnd.apple.mpegurl')) {
+  if (resolvedType === 'hls') {
+    // 优先使用 hls.js（含支持原生 HLS 的桌面 Safari / 新版 Chromium），保留服务端错误详情、起播位置与分片容错；
+    // 仅在不支持 MSE（如 iOS Safari）时回退到原生 <video> HLS。
     const { default: Hls } = await import('hls.js')
     signal?.throwIfAborted()
-    if (!Hls.isSupported()) throw new Error(t('当前浏览器不支持播放 m3u8'))
-    const config: Partial<HlsConfig> = {}
-    if (startPosition && startPosition > 0) config.startPosition = startPosition
-    if (disableManifestRetry) {
-      // 章节清单请求已由服务端 openMedia 负责单次刷新，避免 hls.js 叠加重复重试。
-      config.manifestLoadPolicy = {
-        default: {
-          maxTimeToFirstByteMs: 15_000,
-          maxLoadTimeMs: 30_000,
-          timeoutRetry: null,
-          errorRetry: null,
-        },
+    if (Hls.isSupported()) {
+      const config: Partial<HlsConfig> = {}
+      if (startPosition && startPosition > 0) config.startPosition = startPosition
+      if (disableManifestRetry) {
+        // 章节清单请求已由服务端 openMedia 负责单次刷新，避免 hls.js 叠加重复重试。
+        config.manifestLoadPolicy = {
+          default: {
+            maxTimeToFirstByteMs: 15_000,
+            maxLoadTimeMs: 30_000,
+            timeoutRetry: null,
+            errorRetry: null,
+          },
+        }
       }
+      const hls = new Hls(config)
+      let reported = false
+      hls.on(Hls.Events.ERROR, (_: unknown, data: ErrorData) => {
+        if (data.fatal && !reported && !signal?.aborted) {
+          reported = true
+          onFatalError(classifyHlsFatalError(data))
+        }
+      })
+      hls.loadSource(src)
+      hls.attachMedia(el)
+      return () => hls.destroy()
     }
-    const hls = new Hls(config)
-    let reported = false
-    hls.on(Hls.Events.ERROR, (_: unknown, data: ErrorData) => {
-      if (data.fatal && !reported && !signal?.aborted) {
-        reported = true
-        onFatalError(classifyHlsFatalError(data))
-      }
-    })
-    hls.loadSource(src)
-    hls.attachMedia(el)
-    return () => hls.destroy()
+    if (!el.canPlayType('application/vnd.apple.mpegurl')) {
+      throw new Error(t('当前浏览器不支持播放 m3u8'))
+    }
   }
   if (resolvedType === 'dash') {
     const dashjs = await import('dashjs')
