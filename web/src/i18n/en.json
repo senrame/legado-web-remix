@@ -1515,5 +1515,17 @@
   "已清除跳过设置": "Skip settings cleared",
   "有未保存的设置": "Unsaved settings",
   "展开全部分类 ({0})": "Show all categories ({0})",
-  "重新连接": "Reconnect"
+  "重新连接": "Reconnect",
+  "播放": "Play",
+  "播放进度": "Playback progress",
+  "缓冲中…": "Buffering…",
+  "静音": "Mute",
+  "连播": "Auto-next",
+  "选择季数": "Select season",
+  "选择线路": "Select route",
+  "自动连播": "Auto-play next episode",
+  "直连": "Direct",
+  "服务端转发": "Server relay",
+  "快退 10 秒": "Rewind 10s",
+  "快进 10 秒": "Forward 10s"
 }

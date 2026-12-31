@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { NButton, NCheckbox, NEmpty, NInput, NPopconfirm, NSelect, NSpin, useMessage } from 'naive-ui'
 import { sourceApi, subscriptionApi } from '@/api'
 import { proxyImage } from '@/api/http'
 import { rssApi, type RssArticle, type RssDocument, type RssFavorite, type RssPage, type RssSource } from '@/api/rss'
 import type { Subscription } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
+import { useUiStore } from '@/stores/ui'
 import { safeHref } from '@/utils/safeUrl'
 import { splitSourceGroups } from '@/utils/sourceGroups'
 import { t } from '@/i18n'
@@ -15,6 +16,7 @@ import RssDebug from '@/components/RssDebug.vue'
 import RssVideoPlayer from '@/components/RssVideoPlayer.vue'
 
 const auth = useAuthStore()
+const ui = useUiStore()
 const message = useMessage()
 const sources = ref<RssSource[]>([])
 const group = ref<string | null>(null)
@@ -55,7 +57,55 @@ const groupOptions = computed(() => [...new Set(sources.value.flatMap((item) => 
 const sourceOptions = computed(() => sources.value.filter((item) => item.enabled && (!group.value || splitSourceGroups(item.group).includes(group.value)))
   .map((item) => ({ label: item.name, value: item.id })))
 const categoryOptions = computed(() => categories.value.map((label, value) => ({ label, value })))
-const frameHtml = computed(() => displayed.value?.html == null ? undefined : `<!doctype html><html lang="${document.documentElement.lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'"><style>:root{color-scheme:light dark}body{margin:1rem;font:1rem/1.65 system-ui;overflow-wrap:anywhere}img{max-width:100%;height:auto}pre{white-space:pre-wrap}</style></head><body>${displayed.value.html}</body></html>`)
+const rawVideoPoster = computed(() => displayed.value?.poster || reading.value?.article.image || '')
+const videoPoster = computed(() => (rawVideoPoster.value ? proxyImage(rawVideoPoster.value) : ''))
+
+function stripDuplicatePoster(html: string, posterUrl: string): string | null {
+  if (!posterUrl || typeof DOMParser === 'undefined') return html
+  const parsed = new DOMParser().parseFromString(html, 'text/html')
+  const norm = (u: string) => u.trim().replace(/^https?:/i, '').replace(/#.*$/, '')
+  const target = norm(posterUrl)
+  const imgs = Array.from(parsed.body.querySelectorAll('img'))
+  for (const img of imgs) {
+    const src = img.getAttribute('src') || ''
+    if (!src) continue
+    if (norm(src) === target || (imgs.length === 1 && displayed.value?.poster && norm(displayed.value.poster) === norm(src))) {
+      const parent = img.parentElement
+      img.remove()
+      if (parent && parent !== parsed.body && !parent.textContent?.trim() && !parent.querySelector('img, a')) {
+        parent.remove()
+      }
+    }
+  }
+  const hasText = Boolean(parsed.body.textContent?.trim())
+  const hasImg = Boolean(parsed.body.querySelector('img'))
+  return hasText || hasImg ? parsed.body.innerHTML : null
+}
+
+const frameHtml = computed(() => {
+  if (displayed.value?.html == null) return undefined
+  void ui.isDark
+  const isVideo = Boolean(displayed.value.video)
+  const bodyHtml = isVideo && rawVideoPoster.value
+    ? stripDuplicatePoster(displayed.value.html, rawVideoPoster.value)
+    : displayed.value.html
+  if (!bodyHtml) return undefined
+  const styles = getComputedStyle(document.documentElement)
+  const text = styles.getPropertyValue('--app-text').trim() || 'CanvasText'
+  const muted = styles.getPropertyValue('--app-text-2').trim() || 'GrayText'
+  const border = styles.getPropertyValue('--app-border').trim() || 'rgba(128,128,128,0.25)'
+  const extraCss = isVideo
+    ? `body{margin:0;padding:14px 16px;background:transparent;color:${text};font:0.95rem/1.65 system-ui,-apple-system,sans-serif;overflow-wrap:anywhere}
+       img{display:block;max-width:100%;max-height:280px;width:auto;height:auto;border-radius:8px;margin-bottom:10px;object-fit:cover}
+       h1,h2,h3{margin:0 0 8px;font-size:1.05rem;line-height:1.4}
+       p,div{margin:0 0 6px}
+       small,.muted{color:${muted}}
+       hr{border:0;border-top:1px solid ${border};margin:10px 0}`
+    : `body{margin:1rem;background:transparent;color:${text};font:1rem/1.65 system-ui,-apple-system,sans-serif;overflow-wrap:anywhere}
+       img{max-width:100%;height:auto;border-radius:6px}`
+  return `<!doctype html><html lang="${document.documentElement.lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'"><style>:root{color-scheme:light dark}${extraCss}pre{white-space:pre-wrap}a{color:inherit}</style></head><body>${bodyHtml}</body></html>`
+})
+let frameResizeCleanup: (() => void) | null = null
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : t('执行失败')
@@ -336,7 +386,14 @@ function reviewImport(link: string) {
   manage.value = true
 }
 
+onBeforeUnmount(() => {
+  frameResizeCleanup?.()
+  frameResizeCleanup = null
+})
+
 function frameLoaded(event: Event) {
+  frameResizeCleanup?.()
+  frameResizeCleanup = null
   const frame = event.target as HTMLIFrameElement
   const doc = frame.contentDocument
   if (!doc?.body.children.length) return
@@ -354,6 +411,29 @@ function frameLoaded(event: Event) {
     }
   }
   doc.addEventListener('click', followLink, { capture: true })
+
+  // 视频详情下方的封面与简介按内容真实高度自适应展开，避免再嵌一层带滚动条的小框。
+  if (displayed.value?.video) {
+    const syncHeight = () => {
+      const h = Math.max(doc.body.scrollHeight, doc.documentElement.scrollHeight)
+      if (h > 0) frame.style.height = `${Math.min(4000, Math.ceil(h) + 2)}px`
+    }
+    syncHeight()
+    const imgs = Array.from(doc.querySelectorAll('img'))
+    for (const img of imgs) {
+      img.addEventListener('load', syncHeight)
+      img.addEventListener('error', syncHeight)
+    }
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncHeight) : null
+    ro?.observe(doc.body)
+    frameResizeCleanup = () => {
+      ro?.disconnect()
+      for (const img of imgs) {
+        img.removeEventListener('load', syncHeight)
+        img.removeEventListener('error', syncHeight)
+      }
+    }
+  }
   frame.dataset.ready = 'true'
 }
 </script>
@@ -379,7 +459,8 @@ function frameLoaded(event: Event) {
       <template v-if="displayed">
         <a v-if="safeHref(displayed.url)" :href="safeHref(displayed.url)" target="_blank" rel="noopener noreferrer">{{ t('在新标签页打开') }}</a>
         <rss-video-player v-if="reading?.article.access && displayed.url && displayed.video" :key="`${reading.sourceId}:${displayed.url}`"
-          :source-id="reading.sourceId" :url="displayed.url" :access="reading.article.access" />
+          :source-id="reading.sourceId" :url="displayed.url" :access="reading.article.access" :title="reading.article.title"
+          :poster="videoPoster" />
         <div v-if="displayed.imports?.length" class="rss-actions">
           <n-button v-for="item in displayed.imports" :key="item.url" @click="reviewImport(item.url)">{{ item.label || t('导入链接') }}</n-button>
         </div>
@@ -475,8 +556,8 @@ function frameLoaded(event: Event) {
 .rss-article { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px; margin-bottom: 8px; }
 .rss-article img { width: 48px; height: 48px; object-fit: cover; border-radius: 4px; }
 .rss-title { flex: 1 1 120px; min-width: 0; white-space: normal; text-align: start; justify-content: start; overflow-wrap: anywhere; }
-.rss iframe { display: block; width: 100%; height: 65dvh; min-height: 240px; margin-top: 8px; border: 1px solid var(--border); border-radius: 8px; }
-.rss iframe.rss-video-description { height: 160px; min-height: 0; }
+.rss iframe { display: block; width: 100%; height: 65dvh; min-height: 240px; margin-top: 8px; border: 1px solid var(--app-border); border-radius: 10px; background: var(--app-surface); }
+.rss iframe.rss-video-description { height: 120px; min-height: 0; margin-top: 4px; }
 .rss-file { max-width: 100%; }
 .rss-file input { max-width: 100%; }
 .rss-source { padding-block: 6px; overflow-wrap: anywhere; }
