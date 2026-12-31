@@ -153,13 +153,20 @@ onActivated(() => {
   if (needsReload && !loading.value) load()
 })
 
+/** 按当前作用域过滤（管理员区分私有/公共列表，避免同一书源在分组统计里被重复计数） */
+const scopedSources = computed(() =>
+  auth.isAdmin
+    ? sources.value.filter((s) => (scope.value === 'public' ? s.isPublic : s.owned))
+    : sources.value,
+)
+
 const {
   groups, showGroups, groupStats, filteredGroupStats, groupSearch, groupSort,
   selectedGroups, groupBusy, singleGroupCount, disabledGroupCount, junkGroupCount,
   toggleGroupSelect, selectGroupsMatching, selectAllFilteredGroups, clearSelectedGroups,
   batchDeleteGroups, showMergeGroup, mergeTarget, openMergeGroup, doMergeGroups,
   renaming, renameInput, doRenameGroup, deleteGroup,
-} = useSourceGroups({ sources, group, reload: load, message, dialog })
+} = useSourceGroups({ sources: scopedSources, group, reload: load, message, dialog })
 
 const {
   showImport, importTab, importUrl, importText, importFile, importGroupMode, importCustomGroup,
@@ -179,8 +186,7 @@ const importGroupModeOptions = computed(() => [
 
 const filtered = computed(() => {
   const k = debouncedKeyword.value.trim().toLowerCase()
-  return sources.value.filter((s) => {
-    if (auth.isAdmin && (scope.value === 'public' ? !s.isPublic : !s.owned)) return false
+  return scopedSources.value.filter((s) => {
     if (k && !s.bookSourceName.toLowerCase().includes(k) && !s.bookSourceUrl.toLowerCase().includes(k)
       && !(s.bookSourceGroup || '').toLowerCase().includes(k)) return false
     if (group.value && !(s.bookSourceGroup || '').split(/[,;，；]/).map((g) => g.trim()).includes(group.value)) return false

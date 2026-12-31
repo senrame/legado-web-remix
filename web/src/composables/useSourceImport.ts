@@ -48,11 +48,6 @@ export function useSourceImport(options: {
   })
 
   async function doImport() {
-    if (importGroupMode.value === 'replace') {
-      const g = importCustomGroup.value.trim()
-      if (!g) return message.warning(t('请输入统一分组名'))
-      if (/[,;，；]/.test(g)) return message.warning(t('分组名不能包含逗号或分号'))
-    }
     importing.value = true
     try {
       let r: ImportResult
@@ -63,6 +58,11 @@ export function useSourceImport(options: {
         previewItems.value = items
         previewSelected.value = new Set(items.map((_, i) => i))
         return
+      }
+      if (importGroupMode.value === 'replace') {
+        const g = importCustomGroup.value.trim()
+        if (!g) return message.warning(t('请输入统一分组名'))
+        if (/[,;，；]/.test(g)) return message.warning(t('分组名不能包含逗号或分号'))
       }
       const mode = importGroupMode.value
       const custom = mode === 'replace' ? importCustomGroup.value.trim() : null

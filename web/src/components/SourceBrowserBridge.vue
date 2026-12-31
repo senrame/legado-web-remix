@@ -208,6 +208,14 @@ function onVisibilityChange() {
   if (document.visibilityState === 'visible') reconnectIfNeeded()
 }
 
+function onPageHide() {
+  disconnect()
+}
+
+function onPageShow(e: PageTransitionEvent) {
+  if (e.persisted) reconnectIfNeeded()
+}
+
 watch(
   () => auth.token,
   (t) => {
@@ -243,12 +251,18 @@ function onShowPhoto(e: Event) {
 
 onMounted(() => {
   window.addEventListener('online', onOnline)
+  window.addEventListener('pagehide', onPageHide)
+  window.addEventListener('beforeunload', onPageHide)
+  window.addEventListener('pageshow', onPageShow)
   window.addEventListener('legado:show-photo', onShowPhoto)
   document.addEventListener('visibilitychange', onVisibilityChange)
 })
 onBeforeUnmount(() => {
   unmounted = true
   window.removeEventListener('online', onOnline)
+  window.removeEventListener('pagehide', onPageHide)
+  window.removeEventListener('beforeunload', onPageHide)
+  window.removeEventListener('pageshow', onPageShow)
   window.removeEventListener('legado:show-photo', onShowPhoto)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   disconnect()
