@@ -208,7 +208,7 @@ fun Application.module() {
     settingService.onChange { keys -> if (keys.any { it in setOf(SettingService.BROWSER_CDP, SettingService.CLOAK_BROWSER_CDP) }) applyBrowser() }
     browserBridge.remoteEnabled = { settingService.getBool(SettingService.REMOTE_BROWSER_ENABLED) }
     configService.remoteBrowser = { browserBridge.remoteAvailable() }
-    val proxyService = ProxyService(sourceService, shelfService)
+    val proxyService = ProxyService(sourceService, shelfService, rssService = rssService)
     val apiKeyService = ApiKeyService(userService)
 
     // ---------- 插件 ----------

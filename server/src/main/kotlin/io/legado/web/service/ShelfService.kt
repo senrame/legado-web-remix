@@ -1133,6 +1133,14 @@ class ShelfService(
     /** 获取书籍对应的引擎对象和书源（图片代理解密用） */
     suspend fun engineBook(user: UserPrincipal, bookId: Long): Book = bookRow(user, bookId).toEngineBook()
 
+    /** 获取当前用户指定章节的引擎对象（图片代理透传章节 Referer 与 imageDecode 章节上下文用） */
+    suspend fun engineChapter(user: UserPrincipal, bookId: Long, index: Int): BookChapter? {
+        val book = bookRow(user, bookId).toEngineBook()
+        return dbQuery {
+            Chapters.selectAll().where { (Chapters.bookId eq bookId) and (Chapters.index eq index) }.firstOrNull()
+        }?.toChapter(book.bookUrl)
+    }
+
     // ---------------- 分组 ----------------
 
     suspend fun groups(user: UserPrincipal): List<GroupDto> = dbQuery {

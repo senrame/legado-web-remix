@@ -357,7 +357,10 @@ fun Route.shelfRoutes(
                 val url = q["url"] ?: throw BadRequestException("缺少 url")
                 proxyService.image(
                     call.user, url, q["sourceId"]?.toLongOrNull(), q["origin"],
-                    q["bookId"]?.toLongOrNull(), q["cover"] == "true"
+                    q["bookId"]?.toLongOrNull(), q["cover"] == "true",
+                    q["chapterIndex"]?.toIntOrNull(),
+                    q["refresh"] == "true" || q["refresh"] == "1",
+                    q["rssSourceId"]?.toLongOrNull(),
                 )
             } catch (error: UpstreamImageException) {
                 call.response.header(HttpHeaders.CacheControl, "no-store")

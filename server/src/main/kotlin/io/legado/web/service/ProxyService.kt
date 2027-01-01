@@ -2,7 +2,9 @@ package io.legado.web.service
 
 import android.util.Base64
 import io.legado.app.data.entities.Book
+import io.legado.app.data.entities.BookChapter
 import io.legado.app.model.analyzeRule.AnalyzeRule
+import io.legado.app.model.analyzeRule.AnalyzeRule.Companion.setChapter
 import io.legado.app.model.analyzeRule.AnalyzeRule.Companion.setCoroutineContext
 import io.legado.app.model.analyzeRule.AnalyzeUrl
 import io.legado.web.auth.BadRequestException
@@ -11,27 +13,110 @@ import io.legado.web.engine.runEngine
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Response
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.UnknownHostException
+import java.util.LinkedHashMap
+import java.util.concurrent.ConcurrentHashMap
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.coroutines.coroutineContext
 
 private const val MAX_IMAGE_BYTES = 16 * 1024 * 1024
 private const val MAX_IMAGE_CACHE_SECONDS = 7 * 86400
+private const val DEFAULT_CACHE_MAX_BYTES = 64L * 1024 * 1024
+private const val MAX_CACHED_ENTRY_BYTES = 4 * 1024 * 1024
+private const val MAX_SERVER_CACHE_TTL_SECONDS = 600
+private const val THUMB_HOST_FAIL_THRESHOLD = 2
+private const val THUMB_HOST_COOLDOWN_MS = 20_000L
+private const val THUMB_HOST_FAIL_WINDOW_MS = 30_000L
 private val svgRoot = Regex("""\A\uFEFF?\s*(?:<\?xml\s[^?]*\?>\s*)?<svg(?=[\s/>])""")
 
 data class ProxiedImage(val bytes: ByteArray, val contentType: String, val maxAgeSeconds: Int)
 
 internal class UpstreamImageException(val status: Int) : IOException("图片下载失败: HTTP $status")
 
+private data class ImageCacheKey(
+    val userId: Long,
+    val sourceId: Long?,
+    val rssSourceId: Long?,
+    val origin: String?,
+    val bookId: Long?,
+    val chapterIndex: Int?,
+    val url: String,
+    val cover: Boolean,
+)
+
+private data class CachedImage(
+    val image: ProxiedImage,
+    val expiresAtMs: Long,
+)
+
+private data class HostFailureState(
+    val count: Int,
+    val lastFailMs: Long,
+    val coolUntilMs: Long,
+)
+
 class ProxyService(
     private val sourceService: SourceService,
     private val shelfService: ShelfService,
     private val maxImageBytes: Int = MAX_IMAGE_BYTES,
+    private val maxCacheBytes: Long = DEFAULT_CACHE_MAX_BYTES,
+    private val rssService: RssService? = null,
 ) {
+    private val cacheLock = Any()
+    private val imageCache = LinkedHashMap<ImageCacheKey, CachedImage>(64, 0.75f, true)
+    private var cachedBytes: Long = 0L
+    private val thumbHostFailures = ConcurrentHashMap<String, HostFailureState>()
+
+    private fun thumbHostKey(userId: Long, rawUrl: String): String? {
+        val host = rawUrl.substringBefore(",{").trim().toHttpUrlOrNull()?.host?.lowercase() ?: return null
+        return "$userId:$host"
+    }
+
+    private fun checkThumbCooldown(userId: Long, rawUrl: String) {
+        val key = thumbHostKey(userId, rawUrl) ?: return
+        val st = thumbHostFailures[key] ?: return
+        if (st.coolUntilMs > System.currentTimeMillis()) {
+            throw UpstreamImageException(504)
+        }
+    }
+
+    private fun recordThumbSuccess(userId: Long, rawUrl: String) {
+        val key = thumbHostKey(userId, rawUrl) ?: return
+        thumbHostFailures.remove(key)
+    }
+
+    private fun recordThumbFailure(userId: Long, rawUrl: String, cause: Throwable) {
+        val isTimeoutOrUnreachable = (cause is UpstreamImageException && cause.status in setOf(502, 503, 504, 522, 524)) ||
+            cause is kotlinx.coroutines.TimeoutCancellationException ||
+            cause is InterruptedIOException ||
+            cause is ConnectException ||
+            cause is UnknownHostException ||
+            cause.cause is InterruptedIOException ||
+            cause.cause is ConnectException ||
+            cause.cause is UnknownHostException
+        if (!isTimeoutOrUnreachable) return
+        val key = thumbHostKey(userId, rawUrl) ?: return
+        val now = System.currentTimeMillis()
+        if (thumbHostFailures.size > 512) {
+            thumbHostFailures.entries.removeIf { now - it.value.lastFailMs > THUMB_HOST_FAIL_WINDOW_MS }
+        }
+        thumbHostFailures.compute(key) { _, prev ->
+            val count = if (prev != null && now - prev.lastFailMs <= THUMB_HOST_FAIL_WINDOW_MS) prev.count + 1 else 1
+            val coolUntil = if (count >= THUMB_HOST_FAIL_THRESHOLD) now + THUMB_HOST_COOLDOWN_MS else 0L
+            HostFailureState(count, now, coolUntil)
+        }
+    }
 
     /**
-     * 通过书源（带请求头、cookie、并发限制）获取图片，支持封面解密和正文图片解密 js
+     * 通过书源（带请求头、cookie、并发限制）获取图片，支持封面解密、正文图片解密 js、
+     * 章节级 Referer 透传以及按账号隔离的有界服务端短期缓存。
      * @param sourceId 书源 id（可选）
-     * @param bookId 书籍 id（正文图片解密时使用）
+     * @param bookId 书籍 id（正文图片解密与章节上下文使用）
      * @param cover 是否封面
+     * @param chapterIndex 章节序号（用于透传章节 Referer 与 imageDecode 章节上下文）
+     * @param refresh 是否跳过服务端短期缓存强制重新拉取
      */
     suspend fun image(
         user: UserPrincipal,
@@ -40,6 +125,9 @@ class ProxyService(
         origin: String?,
         bookId: Long?,
         cover: Boolean,
+        chapterIndex: Int? = null,
+        refresh: Boolean = false,
+        rssSourceId: Long? = null,
     ): ProxiedImage {
         val inline = url.startsWith("data:")
         if (!inline && !url.startsWith("http://", true) && !url.startsWith("https://", true)) {
@@ -47,16 +135,71 @@ class ProxyService(
         }
         sourceService.requireTrustedUrls(user, url)
         val book: Book? = bookId?.let { runCatching { shelfService.engineBook(user, it) }.getOrNull() }
+        val chapter: BookChapter? = if (!cover && book != null && chapterIndex != null) {
+            runCatching { shelfService.engineChapter(user, bookId, chapterIndex) }.getOrNull()
+        } else null
         val stored = sourceId?.let { runCatching { sourceService.get(user, it) }.getOrNull() }
             ?: (origin ?: book?.origin)?.let { sourceService.findByUrl(user, it) }
-        val source = stored?.source
-        // 图片地址参数里的 js 会在加载时执行（与 App 相同），但加载图片不应弹出书源网页
+        val bookSource = stored?.source
+        val rssSource = if (bookSource == null && rssSourceId != null) {
+            rssService?.sourceForProxy(user, rssSourceId)
+        } else null
+        val baseSource: io.legado.app.data.entities.BaseSource? = bookSource ?: rssSource
+        val decodeJs = if (cover) bookSource?.coverDecodeJs else bookSource?.getContentRule()?.imageDecode
+        val chapterAbsUrl = chapter?.getAbsoluteURL()
+            ?.substringBefore('#')
+            ?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+        val fallbackReferer = chapterAbsUrl
+            ?: rssSource?.sourceUrl?.substringBefore("##")?.substringBefore('#')
+                ?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+
+        val cacheKey = if (!inline && maxCacheBytes > 0) {
+            ImageCacheKey(
+                userId = user.id,
+                sourceId = stored?.id,
+                rssSourceId = if (rssSource != null) rssSourceId else null,
+                origin = stored?.source?.bookSourceUrl ?: rssSource?.sourceUrl ?: origin ?: book?.origin,
+                bookId = if (!decodeJs.isNullOrBlank()) bookId else null,
+                chapterIndex = if (chapterAbsUrl != null || !decodeJs.isNullOrBlank()) chapterIndex else null,
+                url = url,
+                cover = cover,
+            )
+        } else null
+
+        if (cacheKey != null && !refresh) {
+            getCached(cacheKey)?.let { return it }
+        }
+        if (cover && !inline && !refresh) {
+            checkThumbCooldown(user.id, url)
+        }
+
+        // 图片地址参数里的 js 会在加载时执行（与 App 相同），但加载图片不应弹出书源网页；
+        // 封面/缩略图使用更短超时，避免慢图床长期占满浏览器 HTTP/1.1 连接池阻塞其它操作。
+        val engineTimeoutMs = if (cover) 10_000L else 25_000L
+        val reqReadTimeoutMs = if (cover) 6_000L else 15_000L
+        val reqCallTimeoutMs = if (cover) 8_000L else 22_000L
         val ctx = io.legado.app.help.engine.EngineContext(user.id).apply { suppressUi = true }
-        return runEngine(user.id, 60_000, ctx = ctx) {
+        val result = try {
+            runEngine(user.id, engineTimeoutMs, ctx = ctx) {
             val image = if (inline) {
                 dataImage(url)
             } else {
-                val analyzeUrl = AnalyzeUrl(url, source = source, ruleData = book, coroutineContext = coroutineContext)
+                val analyzeUrl = AnalyzeUrl(
+                    url,
+                    baseUrl = fallbackReferer ?: "",
+                    source = baseSource,
+                    ruleData = book,
+                    chapter = chapter,
+                    readTimeout = reqReadTimeoutMs,
+                    callTimeout = reqCallTimeoutMs,
+                    coroutineContext = coroutineContext,
+                )
+                if (fallbackReferer != null &&
+                    analyzeUrl.headerMap.keys.none { it.equals("Referer", ignoreCase = true) } &&
+                    !(fallbackReferer.startsWith("https://", true) && analyzeUrl.url.startsWith("http://", true))
+                ) {
+                    analyzeUrl.headerMap["Referer"] = fallbackReferer
+                }
                 analyzeUrl.getResponseAwait().use { res ->
                     if (res.code in 400..599) throw UpstreamImageException(res.code)
                     if (!res.isSuccessful || res.code in 204..206 || res.header("Content-Range") != null) {
@@ -69,9 +212,8 @@ class ProxyService(
                     )
                 }
             }
-            val decodeJs = if (cover) source?.coverDecodeJs else source?.getContentRule()?.imageDecode
-            val decoded = if (!decodeJs.isNullOrBlank() && source != null) {
-                val rule = AnalyzeRule(book, source).setCoroutineContext(coroutineContext)
+            val decoded = if (!decodeJs.isNullOrBlank() && bookSource != null) {
+                val rule = AnalyzeRule(book, bookSource).setCoroutineContext(coroutineContext).setChapter(chapter)
                 rule.setContent(url)
                 rule.evalJS(decodeJs, image.bytes) as? ByteArray
             } else null
@@ -88,6 +230,55 @@ class ProxyService(
             }
             if (type == null) throw IOException("下载内容不是图片")
             image.copy(bytes = bytes, contentType = type)
+        }
+        } catch (cause: Throwable) {
+            if (cover && !inline) recordThumbFailure(user.id, url, cause)
+            throw cause
+        }
+        if (cover && !inline) recordThumbSuccess(user.id, url)
+        if (cacheKey != null) {
+            putCached(cacheKey, result)
+        }
+        return result
+    }
+
+    private fun getCached(key: ImageCacheKey): ProxiedImage? {
+        val now = System.currentTimeMillis()
+        synchronized(cacheLock) {
+            val entry = imageCache[key] ?: return null
+            if (entry.expiresAtMs <= now) {
+                imageCache.remove(key)
+                cachedBytes = (cachedBytes - entry.image.bytes.size).coerceAtLeast(0L)
+                return null
+            }
+            val remainingSec = ((entry.expiresAtMs - now) / 1000L).toInt().coerceAtLeast(1)
+            return entry.image.copy(maxAgeSeconds = minOf(entry.image.maxAgeSeconds, remainingSec))
+        }
+    }
+
+    private fun putCached(key: ImageCacheKey, image: ProxiedImage) {
+        if (image.maxAgeSeconds <= 0 || image.bytes.size > MAX_CACHED_ENTRY_BYTES || image.bytes.size > maxCacheBytes) {
+            synchronized(cacheLock) {
+                imageCache.remove(key)?.let { old ->
+                    cachedBytes = (cachedBytes - old.image.bytes.size).coerceAtLeast(0L)
+                }
+            }
+            return
+        }
+        val ttlSec = minOf(image.maxAgeSeconds, MAX_SERVER_CACHE_TTL_SECONDS)
+        val expiresAt = System.currentTimeMillis() + ttlSec * 1000L
+        synchronized(cacheLock) {
+            imageCache.remove(key)?.let { old ->
+                cachedBytes = (cachedBytes - old.image.bytes.size).coerceAtLeast(0L)
+            }
+            imageCache[key] = CachedImage(image, expiresAt)
+            cachedBytes += image.bytes.size
+            val iter = imageCache.entries.iterator()
+            while (cachedBytes > maxCacheBytes && iter.hasNext()) {
+                val eldest = iter.next()
+                iter.remove()
+                cachedBytes = (cachedBytes - eldest.value.image.bytes.size).coerceAtLeast(0L)
+            }
         }
     }
 
