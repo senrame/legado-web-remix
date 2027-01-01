@@ -20,6 +20,7 @@ import io.legado.web.service.SourceService
 import io.legado.web.service.UserService
 import io.legado.web.service.parseStandardRss
 import io.legado.web.service.cleanRssArticleHtml
+import io.legado.web.service.extractRssAudios
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import kotlin.test.Test
@@ -210,5 +211,43 @@ class RssSubscriptionsTest {
         assertEquals(mapOf("account" to "reader-value"), login.loginConfig(reader, shared, source).loginInfo)
         assertEquals("", login.loginConfig(reader, own, rss.loginSource(reader, own)).loginInfo["account"].orEmpty())
         assertEquals("", login.loginConfig(publisher, shared, rss.loginSource(publisher, shared)).loginInfo["account"].orEmpty())
+    }
+
+    @Test
+    fun extractsRssAudioTracksAndEnforcesSignedAudioTickets() = runBlocking {
+        val base = "https://podcast.example.org/episodes/1"
+        val entries = parseStandardRss("""<rss version="2.0"><channel><item>
+          <title>Ep 1</title><link>/ep/1</link><guid>ep1</guid>
+          <enclosure url="https://cdn.example.org/ep1.mp3" type="audio/mpeg" length="1024"/>
+          <description><![CDATA[<p>Show notes</p>]]></description>
+          </item></channel></rss>""", base)
+        assertEquals("https://cdn.example.org/ep1.mp3", entries.single().audio)
+
+        val html = """<audio title="Intro" src="/media/intro.mp3"></audio>
+            <audio><source src="https://cdn.example.org/main.m4a" title="Main"></audio>
+            <a href="http://insecure.example.org/no.mp3">Insecure</a>
+            <a href="https://cdn.example.org/bonus.flac">Bonus Track</a>"""
+        val tracks = extractRssAudios(html, base)
+        assertEquals(
+            listOf(
+                "Intro" to "https://podcast.example.org/media/intro.mp3",
+                "Main" to "https://cdn.example.org/main.m4a",
+                "Bonus Track" to "https://cdn.example.org/bonus.flac",
+            ),
+            tracks,
+        )
+
+        val file = Files.createTempFile("rss-audio-ticket-", ".db").toFile().apply { deleteOnExit() }
+        DatabaseFactory.init(DbSettings("sqlite", "jdbc:sqlite:${file.absolutePath}", "", "", 1))
+        val settings = SettingService()
+        val rss = RssService(SourceService(settings, UserService(settings)), "rss-audio-secret")
+        val admin = UserPrincipal(1, "admin", "admin")
+        rss.import(admin, """{"sourceName":"Pod","sourceUrl":"https://podcast.example.org/feed"}""")
+        val id = rss.list(admin).single().id
+        val session = RssMediaSession(0, Long.MAX_VALUE)
+        assertFailsWith<ForbiddenException> {
+            rss.audioTicket(admin, id, "https://cdn.example.org/ep1.mp3", "bad-sig", "Ep 1", session)
+        }
+        Unit
     }
 }

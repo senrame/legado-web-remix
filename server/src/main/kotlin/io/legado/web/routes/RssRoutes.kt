@@ -40,6 +40,7 @@ import io.legado.web.service.UserService
 
 private data class RssPageRequest(val category: Int = 0, val next: String? = null, val access: String? = null, val page: Int = 1)
 private data class RssArticleRequest(val url: String = "", val access: String? = null)
+private data class RssAudioRequest(val url: String = "", val access: String? = null, val title: String = "")
 // Keep the existing 4 Mi UTF-16 code-unit limit, even for multibyte JSON encodings.
 private const val MAX_RSS_IMPORT_BYTES = 16L * 1024 * 1024
 
@@ -99,7 +100,18 @@ fun Route.rssRoutes(service: RssService, sources: SourceService, tts: TtsService
         }
         post("/{id}/article") {
             val req = call.receive<RssArticleRequest>()
-            call.respond(service.article(call.user, call.longParam("id"), req.url, req.access))
+            val jwt = call.principal<JWTPrincipal>()?.payload
+            val session = jwt?.expiresAtAsInstant?.epochSecond?.let { exp ->
+                RssMediaSession(jwt.getClaim("ver").asInt() ?: 0, exp)
+            }
+            call.respond(service.article(call.user, call.longParam("id"), req.url, req.access, session))
+        }
+        post("/{id}/audio") {
+            val req = call.receive<RssAudioRequest>()
+            val jwt = call.principal<JWTPrincipal>()?.payload ?: throw UnauthorizedException()
+            val expires = jwt.expiresAtAsInstant?.epochSecond ?: throw UnauthorizedException()
+            val session = RssMediaSession(jwt.getClaim("ver").asInt() ?: 0, expires)
+            call.respond(service.audioTicket(call.user, call.longParam("id"), req.url, req.access, req.title, session))
         }
         post("/{id}/video") {
             val selection = call.receive<RssVideoSelection>()

@@ -21,6 +21,8 @@ data class RssArticle(
     val read: Boolean = false,
     val starred: Boolean = false,
     val access: String? = null,
+    val audio: String? = null,
+    val audioAccess: String? = null,
 )
 
 private val rssArticleKey = Regex("[0-9a-f]{64}")
@@ -37,6 +39,39 @@ internal val rssHtmlSafelist: Safelist = Safelist.relaxed()
     .addTags("details", "summary")
 
 internal fun cleanRssHtml(html: String, base: String): String = Jsoup.clean(html, base, rssHtmlSafelist)
+
+private val rssAudioExt = Regex("\\.(?:mp3|m4a|aac|ogg|opus|wav|flac|weba)(?:[?#]|$)", RegexOption.IGNORE_CASE)
+
+internal fun extractRssAudios(raw: String, base: String): List<Pair<String, String>> {
+    if (raw.isBlank()) return emptyList()
+    val doc = Jsoup.parseBodyFragment(raw, base)
+    val seen = LinkedHashSet<String>()
+    val result = ArrayList<Pair<String, String>>()
+    fun addCandidate(rawUrl: String?, label: String?) {
+        if (result.size >= 50) return
+        val resolved = rssHttpUrl(base, rawUrl) ?: return
+        val http = resolved.toHttpUrlOrNull() ?: return
+        if (!RssVideo.validTarget(http)) return
+        val normalized = http.toString()
+        if (!seen.add(normalized)) return
+        val fallback = http.pathSegments.lastOrNull { it.isNotBlank() }?.substringBeforeLast('.') ?: ""
+        result.add((label?.trim()?.takeIf(String::isNotEmpty) ?: fallback) to normalized)
+    }
+    for (audio in doc.select("audio")) {
+        val label = audio.attr("title").ifBlank { audio.attr("data-title") }
+        addCandidate(audio.attr("src"), label)
+        for (src in audio.select("source[src]")) {
+            addCandidate(src.attr("src"), src.attr("title").ifBlank { label })
+        }
+    }
+    for (link in doc.select("a[href]")) {
+        val href = link.attr("href")
+        if (rssAudioExt.containsMatchIn(href)) {
+            addCandidate(href, link.text())
+        }
+    }
+    return result
+}
 
 private val rssPlayerGroupLabel = Regex(
     "^(?:(?:播放)?(?:线路|路线)(?:\\s*[（(][^）)]{0,24}[）)])?|倍速|播放速度(?:\\s*[（(][^）)]{0,24}[）)])?|季数切换|季\\s*/\\s*系列|选集(?:播放)?|剧集(?:列表)?(?:\\s*[（(][^）)]{0,24}[）)])?|episodes?|playback speed|speed|streams?)\\s*[:：]?$",
@@ -104,9 +139,14 @@ internal fun parseStandardRss(body: String, base: String): List<RssArticle> {
         val html = entry.field("content:encoded", "content") ?: entry.field("description", "summary")
         val content = html?.let { if (it.children().isEmpty()) it.wholeText() else it.html() }.orEmpty()
         val image = entry.field("media:thumbnail", "media:content")?.attr("url")
+        val audio = entry.children().firstOrNull { el ->
+            (el.normalName() == "enclosure" || el.normalName() == "media:content") &&
+                (el.attr("type").startsWith("audio/", ignoreCase = true) || rssAudioExt.containsMatchIn(el.attr("url")))
+        }?.attr("url")?.let { rssHttpUrl(base, it) }
+            ?: extractRssAudios(content, base).firstOrNull()?.second
         val date = entry.field("pubdate", "published", "updated", "dc:date")?.text().orEmpty()
         val identity = entry.field("guid", "id")?.text()?.takeIf(String::isNotBlank) ?: link ?: "$title|$date"
-        RssArticle(rssKey(identity), title, link, date, cleanRssHtml(content, base), rssHttpUrl(base, image))
+        RssArticle(rssKey(identity), title, link, date, cleanRssHtml(content, base), rssHttpUrl(base, image), audio = audio)
     }.distinctBy { it.key }.toList()
 }
 

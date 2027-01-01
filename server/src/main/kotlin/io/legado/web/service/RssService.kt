@@ -46,12 +46,14 @@ data class RssSummary(val id: Long, val name: String, val group: String?, val en
 data class RssCategory(val name: String, val url: String)
 data class RssPage(val articles: List<RssArticle>, val next: String?, val nextAccess: String?, val nextPage: Int?)
 data class RssImportLink(val label: String, val url: String)
+data class RssAudioTrack(val title: String, val src: String, val directUrl: String)
 data class RssDocument(
     val html: String?,
     val url: String?,
     val imports: List<RssImportLink> = emptyList(),
     val video: RssVideoHint? = null,
     val poster: String? = null,
+    val audios: List<RssAudioTrack> = emptyList(),
 )
 data class RssEdit(val config: JsonObject? = null, val shared: Boolean = false)
 data class RssUpdate(val article: RssArticle, val read: Boolean, val starred: Boolean)
@@ -104,6 +106,9 @@ class RssService(private val sources: SourceService, secret: String) {
     internal suspend fun loginSource(user: UserPrincipal, id: Long): RssSource = active(user, id).also {
         if (!it.hasLogin()) throw NotFoundException("订阅源没有设置登录界面")
     }
+
+    internal suspend fun sourceForProxy(user: UserPrincipal, id: Long): RssSource? =
+        runCatching { active(user, id) }.getOrNull()
 
     suspend fun list(user: UserPrincipal): List<RssSummary> = dbQuery {
         RssSources.selectAll().where { visible(user) }.map { row ->
@@ -298,13 +303,42 @@ class RssService(private val sources: SourceService, secret: String) {
         }
         return result.copy(articles = result.articles.map { article ->
             val state = states[article.key]
-            article.copy(read = state?.get(RssArticleStates.read) == true, starred = state?.get(RssArticleStates.starred) == true,
+            val validAudio = article.audio?.toHttpUrlOrNull()?.takeIf(RssVideo::validTarget)?.toString()
+            article.copy(
+                read = state?.get(RssArticleStates.read) == true,
+                starred = state?.get(RssArticleStates.starred) == true,
                 access = article.link?.takeUnless { source.ruleContent.isNullOrBlank() && source.ruleVideo.isNullOrBlank() }
-                    ?.let { sign(user.id, id, "article", it) })
+                    ?.let { sign(user.id, id, "article", it) },
+                audio = validAudio,
+                audioAccess = validAudio?.let { sign(user.id, id, "audio", it) },
+            )
         })
     }
 
-    suspend fun article(user: UserPrincipal, id: Long, url: String, access: String?): RssDocument {
+    suspend fun audioTicket(
+        user: UserPrincipal,
+        id: Long,
+        url: String,
+        access: String?,
+        title: String,
+        session: RssMediaSession,
+    ): RssAudioTrack {
+        active(user, id)
+        val target = checkedUrl(user, id, "audio", url, access)
+        val parsed = target.toHttpUrlOrNull()?.takeIf(RssVideo::validTarget)
+            ?: throw BadRequestException("音频地址无效")
+        val expiresAt = minOf(Instant.now().epochSecond + 7200, session.expiresAt)
+        val src = videoPath(user, id, parsed.toString(), expiresAt, session.version)
+        return RssAudioTrack(title = title.ifBlank { parsed.pathSegments.lastOrNull().orEmpty() }, src = src, directUrl = parsed.toString())
+    }
+
+    suspend fun article(
+        user: UserPrincipal,
+        id: Long,
+        url: String,
+        access: String?,
+        session: RssMediaSession? = null,
+    ): RssDocument {
         val source = active(user, id)
         val target = plainUrl(url)
         if (source.ruleContent.isNullOrBlank() && source.ruleVideo.isNullOrBlank()) return RssDocument(null, target)
@@ -315,12 +349,30 @@ class RssService(private val sources: SourceService, secret: String) {
             val doc = raw?.let(Jsoup::parseBodyFragment)
             val video = RssVideo.articleHint(source.ruleVideo, raw, doc, source.enableJs)
             val scriptPlayer = RssVideo.hasScriptPlayer(raw, doc, source.enableJs)
-            val poster = if (video != null && doc != null) {
+            val poster = if (doc != null) {
                 val rawPoster = doc.selectFirst("video[poster]")?.attr("poster")?.takeIf(String::isNotBlank)
                     ?: doc.selectFirst("img[src]")?.attr("src")?.takeIf(String::isNotBlank)
                 rssHttpUrl(pageUrl, rawPoster)
             } else null
-            RssDocument(raw?.let { cleanRssArticleHtml(it, pageUrl, scriptPlayer) }, target, video = video, poster = poster)
+            val rawAudios = if (raw != null) extractRssAudios(raw, pageUrl) else emptyList()
+            val expiresAt = session?.let { minOf(Instant.now().epochSecond + 7200, it.expiresAt) }
+            val audios = rawAudios.mapIndexed { idx, (label, audioUrl) ->
+                val src = if (session != null && expiresAt != null) {
+                    videoPath(user, id, audioUrl, expiresAt, session.version)
+                } else audioUrl
+                RssAudioTrack(
+                    title = label.ifBlank { "Track ${idx + 1}" },
+                    src = src,
+                    directUrl = audioUrl,
+                )
+            }
+            RssDocument(
+                html = raw?.let { cleanRssArticleHtml(it, pageUrl, scriptPlayer) },
+                url = target,
+                video = video,
+                poster = if (video != null || audios.isNotEmpty()) poster else null,
+                audios = audios,
+            )
         }
     }
 
@@ -476,7 +528,7 @@ class RssService(private val sources: SourceService, secret: String) {
         if (!article.isValidSnapshot()) throw BadRequestException("文章无效")
         val html = if (request.starred) cleanRssHtml(article.html, "") else ""
         if (html.length > MAX_RSS_ARTICLE_HTML) throw BadRequestException("文章无效")
-        val snapshot = article.copy(html = html, read = request.read, starred = request.starred)
+        val snapshot = article.copy(html = html, read = request.read, starred = request.starred, audioAccess = null)
         val json = GSON.toJson(snapshot)
         dbQuery {
             find(user, id)
@@ -496,7 +548,12 @@ class RssService(private val sources: SourceService, secret: String) {
             RssArticleStates.sourceId eq RssSources.id
         }).selectAll().where {
             (RssArticleStates.userId eq user.id) and (RssArticleStates.starred eq true) and visible(user)
-        }.map { RssSavedArticle(it[RssArticleStates.sourceId], GSON.fromJson(it[RssArticleStates.article], RssArticle::class.java)) }
+        }.map { row ->
+            val sid = row[RssArticleStates.sourceId]
+            val art = GSON.fromJson(row[RssArticleStates.article], RssArticle::class.java)
+            val validAudio = art.audio?.toHttpUrlOrNull()?.takeIf(RssVideo::validTarget)?.toString()
+            RssSavedArticle(sid, art.copy(audio = validAudio, audioAccess = validAudio?.let { sign(user.id, sid, "audio", it) }))
+        }
     }
 
     private fun plainUrl(url: String): String = url.trim().toHttpUrlOrNull()?.toString()
