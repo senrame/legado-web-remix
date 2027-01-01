@@ -524,21 +524,39 @@ class AnalyzeUrl(
                     }
                 }
                 strResponse = if (io.legado.web.webview.ChallengeSolver.isChallenge(first.raw, first.body)) {
-                    activity?.invoke(RequestActivity.verification, first.code())
-                    val solved = io.legado.web.webview.ChallengeSolver.solve(source, url, proxy) ||
-                        manualChallenge()
-                    val retried = if (solved) {
-                        setCookie()
+                    val staticCookies = io.legado.web.webview.ChallengeSolver.extractStaticJsChallengeCookies(first.raw, first.body)
+                    val fastRetried = if (staticCookies != null) {
+                        val targetUrl = first.url.ifBlank { url }
+                        CookieStore.replaceCookie(targetUrl, staticCookies)
+                        refreshChallengeCookies(staticCookies)
                         activity?.invoke(RequestActivity.http, null)
                         httpStrRequest()
                     } else {
-                        first
+                        null
                     }
-                    if (isAntiBotStatus(retried.code()) && canUseCloakFetch()) {
-                        activity?.invoke(RequestActivity.browser, null)
-                        cloakHttpStrRequest()
+                    if (fastRetried != null &&
+                        !io.legado.web.webview.ChallengeSolver.isChallenge(fastRetried.raw, fastRetried.body) &&
+                        !isAntiBotStatus(fastRetried.code())
+                    ) {
+                        fastRetried
                     } else {
-                        retried
+                        val challengeBase = fastRetried ?: first
+                        activity?.invoke(RequestActivity.verification, challengeBase.code())
+                        val solved = io.legado.web.webview.ChallengeSolver.solve(source, url, proxy) ||
+                            manualChallenge()
+                        val retried = if (solved) {
+                            refreshChallengeCookies()
+                            activity?.invoke(RequestActivity.http, null)
+                            httpStrRequest()
+                        } else {
+                            challengeBase
+                        }
+                        if (isAntiBotStatus(retried.code()) && canUseCloakFetch()) {
+                            activity?.invoke(RequestActivity.browser, null)
+                            cloakHttpStrRequest()
+                        } else {
+                            retried
+                        }
                     }
                 } else if (isAntiBotStatus(first.code()) && canUseCloakFetch()) {
                     activity?.invoke(RequestActivity.browser, null)
@@ -946,6 +964,17 @@ class AnalyzeUrl(
         io.legado.web.webview.ChallengeSolver.userAgentFor(url)?.let { ua ->
             putHeaderCaseInsensitive(UA_NAME, ua)
         }
+    }
+
+    /** 质询/拦截页通过后用新 Cookie 覆盖请求头中旧的同名 Cookie，避免重试继续带上过期值 */
+    private fun refreshChallengeCookies(extraCookies: String? = null) {
+        val existingCookie = headerMap.entries
+            .firstOrNull { it.key.equals("Cookie", ignoreCase = true) }
+            ?.value
+        val freshDbCookie = CookieStore.getCookie(domain)
+        mergeCookies(existingCookie, freshDbCookie, extraCookies)
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { putHeaderCaseInsensitive("Cookie", it) }
     }
 
     /**

@@ -54,12 +54,79 @@ object ChallengeSolver {
         "jschl-answer",
     )
 
+    private const val MAX_JS_COOKIE_GATE_BYTES = 16 * 1024
+    private const val MAX_JS_COOKIE_GATE_VISIBLE_CHARS = 240
+    private val scriptBlockRegex = Regex("""<script(?![^>]*\bsrc\s*=)[^>]*>([\s\S]*?)</script>""", RegexOption.IGNORE_CASE)
+    private val stripNonVisibleRegex = Regex("""<(?:script|style|head)\b[^>]*>[\s\S]*?</(?:script|style|head)>|<[^>]+>""", RegexOption.IGNORE_CASE)
+    private val anchorOrImageRegex = Regex("""<(?:a|img)\b""", RegexOption.IGNORE_CASE)
+    private val docAliasRegex = Regex("""(?:^|[;,\s(])(?:(?:var|let|const)\s+)?([A-Za-z_$][\w$]*)\s*=\s*(?:window\.)?document\b""")
+    private val locationReloadRegex = Regex("""\b(?:window\.)?location\s*(?:\.\s*(?:reload|replace|assign)\s*\(|\.\s*href\s*=|\s*=)""")
+    private val cookieWriteRegex = Regex("""(?:^|[^.\w$])(?:(?:window\.)?document|[A-Za-z_$][\w$]*)\.cookie\s*=""")
+
+    /**
+     * 检测 HTTP 200/202 等状态码返回的轻量 JS Cookie 跳转拦截页：
+     * 页面很短、几乎无正文与链接/图片，仅通过内联脚本写 Cookie 后立即刷新/跳转当前页。
+     */
+    fun isJsCookieChallenge(res: Response, body: String?): Boolean {
+        if (res.code !in setOf(200, 202, 403, 429, 503)) return false
+        val ct = res.header("Content-Type").orEmpty().lowercase()
+        if (ct.isNotEmpty() && !ct.contains("html")) return false
+        val html = body ?: return false
+        if (html.length !in 80..MAX_JS_COOKIE_GATE_BYTES) return false
+        val scripts = scriptBlockRegex.findAll(html).map { it.groupValues[1] }.toList()
+        if (scripts.isEmpty()) return false
+        val hasCookieReloadScript = scripts.any { script ->
+            val aliases = docAliasRegex.findAll(script).map { it.groupValues[1] }.toSet()
+            val writesCookie = script.contains("document.cookie") ||
+                aliases.any { alias -> Regex("""\b${Regex.escape(alias)}\.cookie\s*=""").containsMatchIn(script) }
+            writesCookie && cookieWriteRegex.containsMatchIn(script) && locationReloadRegex.containsMatchIn(script)
+        }
+        if (!hasCookieReloadScript) return false
+        if (anchorOrImageRegex.findAll(html).count() > 2) return false
+        val visible = stripNonVisibleRegex.replace(html, " ").replace(Regex("""\s+"""), " ").trim()
+        return visible.length <= MAX_JS_COOKIE_GATE_VISIBLE_CHARS
+    }
+
+    /**
+     * 若拦截页仅写入静态字面量 Cookie（如 `document.cookie="k=v; Path=/"` 或 `var d=document;d.cookie="..."`），
+     * 直接提取 `k=v` 供即时重试，无需额外拉起浏览器；动态计算的 Cookie 返回 null 交由浏览器求解。
+     */
+    fun extractStaticJsChallengeCookies(res: Response, body: String?): String? {
+        if (!isJsCookieChallenge(res, body)) return null
+        val html = body ?: return null
+        val cookies = LinkedHashMap<String, String>()
+        for (match in scriptBlockRegex.findAll(html)) {
+            val script = match.groupValues[1]
+            if (!locationReloadRegex.containsMatchIn(script)) continue
+            val targets = buildSet {
+                add("document")
+                add("window\\.document")
+                docAliasRegex.findAll(script).forEach { add(Regex.escape(it.groupValues[1])) }
+            }
+            val assignRegex = Regex("""(?:^|[^.\w$])(?:${targets.joinToString("|")})\.cookie\s*=\s*(["'])([^"'\\\r\n]{1,512})\1\s*(?=[;\r\n})]|$)""")
+            for (assign in assignRegex.findAll(script)) {
+                val rawPair = assign.groupValues[2].substringBefore(';').trim()
+                val eq = rawPair.indexOf('=')
+                if (eq <= 0 || eq >= rawPair.lastIndex) continue
+                val name = rawPair.substring(0, eq).trim()
+                val value = rawPair.substring(eq + 1).trim()
+                if (name.isEmpty() || value.isEmpty()) continue
+                if (name.any { it.isWhitespace() || it == ';' || it == ',' }) continue
+                if (value.any { it.isISOControl() || it == ';' }) continue
+                cookies[name] = value
+            }
+        }
+        return cookies.takeIf { it.isNotEmpty() }?.entries?.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
     /** 响应是否是网站验证的质询页 */
     fun isChallenge(res: Response, body: String?): Boolean {
         if (res.header("cf-mitigated")?.equals("challenge", true) == true) return true
-        if (res.code != 403 && res.code != 429 && res.code != 503) return false
-        val head = body?.take(32 * 1024) ?: return false
-        return markers.any { head.contains(it, true) }
+        if (res.code == 403 || res.code == 429 || res.code == 503) {
+            val head = body?.take(32 * 1024) ?: return false
+            if (markers.any { head.contains(it, true) }) return true
+        }
+        return isJsCookieChallenge(res, body)
     }
 
     private fun uaKey(url: String) = "challengeUA_" + NetworkUtils.getSubDomain(url)

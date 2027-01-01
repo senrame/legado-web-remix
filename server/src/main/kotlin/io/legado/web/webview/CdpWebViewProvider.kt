@@ -911,7 +911,9 @@ class CdpWebViewProvider(
     /** 等待质询页自动跳转到真正的页面，最多 45 秒；取出页面的 Cookie 与浏览器 User-Agent */
     private suspend fun awaitChallenge(conn: CdpConnection, session: String, navUrl: String): WebViewProvider.Result {
         val stillChallenge = """(function(){var t=document.title||'';var h=document.documentElement?document.documentElement.innerHTML.slice(0,32768):'';
-            |return document.readyState!=='complete'||/Just a moment|Checking your browser|请稍候|请稍后/i.test(t)||h.indexOf('/cdn-cgi/challenge-platform/')>=0||h.indexOf('_cf_chl_opt')>=0})()""".trimMargin()
+            |var txt=(document.body&&document.body.innerText?document.body.innerText:'').trim();
+            |var jsCookieGate=txt.length<=240&&h.length<=16384&&/\.cookie\s*=/.test(h)&&/location\s*(?:\.\s*(?:reload|replace|assign)\s*\(|\.\s*href\s*=|\s*=)/.test(h);
+            |return document.readyState!=='complete'||jsCookieGate||/Just a moment|Checking your browser|请稍候|请稍后/i.test(t)||h.indexOf('/cdn-cgi/challenge-platform/')>=0||h.indexOf('_cf_chl_opt')>=0})()""".trimMargin()
         delay(2000)
         var passed = false
         for (i in 0 until 45) {
