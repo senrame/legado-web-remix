@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { NDropdown, NIcon } from 'naive-ui'
 import {
   MusicalNotesOutline, Pause, Play, PlaySkipBack, PlaySkipForward,
@@ -9,6 +9,7 @@ import type { RssAudioTrack } from '@/api/rss'
 import {
   claimMediaSession, releaseMediaSession, updateMediaSessionPosition, updateMediaSessionState,
 } from '@/utils/mediaSession'
+import { attachMedia } from '@/utils/mediaSource'
 import { useAudioPlayerStore } from '@/stores/audioPlayer'
 import { t } from '@/i18n'
 
@@ -40,6 +41,11 @@ const bufferedEnd = ref(0)
 const muted = ref(false)
 const reloadNonce = ref(0)
 const mediaOwner = Symbol('rss-audio')
+let detachMedia: (() => void) | undefined
+let pendingAutoPlay = false
+
+const isHlsAudioUrl = (url?: string | null) =>
+  !!url && /\.(?:m3u8|m3u)(?:$|[?#])|\/(?:m3u8|hls)(?:\/|$)/i.test(url)
 
 const currentTrack = computed(() => props.tracks[currentIndex.value] ?? props.tracks[0] ?? null)
 const activeSrc = computed(() => {
@@ -155,47 +161,43 @@ function selectTrack(idx: number, autoplay = true) {
   position.value = 0
   duration.value = 0
   bufferedEnd.value = 0
-  if (autoplay) {
-    void nextTick(() => {
-      audioRef.value?.load()
-      void play()
-    })
-  }
+  pendingAutoPlay = autoplay
 }
 
 function reloadTrack() {
   error.value = ''
   buffering.value = true
+  pendingAutoPlay = true
   reloadNonce.value += 1
-  void nextTick(() => {
-    audioRef.value?.load()
-    void play()
-  })
 }
 
 function toggleDirect() {
-  const wasPlaying = playing.value
+  pendingAutoPlay = playing.value
   direct.value = !direct.value
   error.value = ''
   position.value = 0
   bufferedEnd.value = 0
-  void nextTick(() => {
-    audioRef.value?.load()
-    if (wasPlaying) void play()
-  })
 }
 
 function toggleMute() {
   const el = audioRef.value
   if (!el) return
-  el.muted = !el.muted
-  muted.value = el.muted
+  if (muted.value || el.muted || el.volume <= 0) {
+    el.volume = 1
+    el.muted = false
+    muted.value = false
+  } else {
+    el.muted = true
+    muted.value = true
+  }
 }
 
 function onLoadedMetadata() {
   const el = audioRef.value
   if (!el) return
   el.playbackRate = rate.value
+  el.volume = 1
+  el.muted = muted.value
   duration.value = Number.isFinite(el.duration) ? el.duration : 0
   syncBuffered()
   syncMediaSession()
@@ -243,7 +245,47 @@ watch(() => props.tracks, () => {
   bufferedEnd.value = 0
 })
 
+watch([activeSrc, audioRef], async ([src, el], _, onCleanup) => {
+  detachMedia?.()
+  detachMedia = undefined
+  if (!el || !src) return
+  const controller = new AbortController()
+  const { signal } = controller
+  onCleanup(() => {
+    controller.abort()
+    detachMedia?.()
+    detachMedia = undefined
+  })
+  const useHls = isHlsAudioUrl(currentTrack.value?.directUrl) || isHlsAudioUrl(src)
+  const shouldPlay = pendingAutoPlay
+  pendingAutoPlay = false
+  try {
+    const resolved = new URL(src, location.href).href
+    const release = await attachMedia(el, resolved, {
+      hls: useHls,
+      onFatalError: () => { if (!signal.aborted) onError() },
+      onReady: () => {
+        if (signal.aborted) return
+        el.playbackRate = rate.value
+        el.volume = 1
+        el.muted = muted.value
+        if (shouldPlay) void play()
+      },
+      signal,
+    })
+    if (signal.aborted) {
+      release()
+      return
+    }
+    detachMedia = release
+  } catch {
+    if (!signal.aborted) onError()
+  }
+}, { flush: 'post', immediate: true })
+
 onBeforeUnmount(() => {
+  detachMedia?.()
+  detachMedia = undefined
   audioRef.value?.pause()
   releaseMediaSession(mediaOwner)
 })
@@ -372,7 +414,6 @@ onBeforeUnmount(() => {
 
     <audio
       ref="audioRef"
-      :src="activeSrc"
       preload="metadata"
       @loadedmetadata="onLoadedMetadata"
       @timeupdate="onTimeUpdate"

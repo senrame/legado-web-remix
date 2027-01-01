@@ -569,7 +569,7 @@ function frameLoaded(event: Event) {
     <div class="rss-actions">
       <n-select v-model:value="group" clearable :options="groupOptions" :placeholder="t('选择分组')"
         @update:value="() => { if (!sourceOptions.some((item) => item.value === source)) selectSource(null) }" />
-      <n-select :value="source" :options="sourceOptions" filterable :placeholder="t('选择订阅源')" @update:value="selectSource" />
+      <n-select :value="source" :options="sourceOptions" :virtual-scroll="false" filterable :placeholder="t('选择订阅源')" @update:value="selectSource" />
       <n-button :type="favorites ? 'primary' : 'default'" @click="showFavorites">{{ t('收藏') }}</n-button>
       <n-button @click="manage = true">{{ t('管理订阅源') }}</n-button>
       <n-button v-if="selected?.hasLogin" @click="openLogin(selected.id)">{{ t('订阅源登录') }}</n-button>

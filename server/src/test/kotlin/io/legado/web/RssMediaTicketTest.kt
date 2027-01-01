@@ -37,6 +37,14 @@ class RssMediaTicketTest {
         assertNotNull(dynamicHls)
         assertTrue(io.legado.web.service.RssVideo.looksLikeHlsUrl(dynamicHls))
 
+        val noTrailingM3u8 = io.legado.web.service.RssVideo.legacyTarget(base, "https://media.example/media/m3u8?id=42")
+        assertNotNull(noTrailingM3u8)
+        assertTrue(io.legado.web.service.RssVideo.looksLikeHlsUrl(noTrailingM3u8))
+
+        val hlsSegmentPath = io.legado.web.service.RssVideo.legacyTarget(base, "https://media.example/api/hls?token=abc")
+        assertNotNull(hlsSegmentPath)
+        assertTrue(io.legado.web.service.RssVideo.looksLikeHlsUrl(hlsSegmentPath))
+
         val extensionless = io.legado.web.service.RssVideo.legacyTarget(base, "https://media.example/play?id=123")
         assertNotNull(extensionless)
         assertFalse(io.legado.web.service.RssVideo.looksLikeHlsUrl(extensionless))

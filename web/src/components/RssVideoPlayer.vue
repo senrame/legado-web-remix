@@ -109,6 +109,7 @@ const mediaFailed = ref(false)
 
 const playing = ref(false)
 const muted = ref(false)
+const autoMuted = ref(false)
 const hasFrame = ref(false)
 const position = ref(0)
 const duration = ref(0)
@@ -277,6 +278,13 @@ function selectSeason(nextSeason: number) {
   triggerLoad(true)
 }
 
+function restoreAudible(el: HTMLVideoElement) {
+  el.volume = 1
+  el.muted = false
+  muted.value = false
+  autoMuted.value = false
+}
+
 function togglePlay() {
   const el = player.value
   if (!el) return
@@ -288,7 +296,13 @@ function togglePlay() {
     start()
     return
   }
+  if (autoMuted.value && !el.paused) {
+    restoreAudible(el)
+    revealControls()
+    return
+  }
   if (el.paused) {
+    if (autoMuted.value || el.volume <= 0) restoreAudible(el)
     el.play().catch(() => {})
   } else {
     el.pause()
@@ -305,8 +319,13 @@ function toggleDirect() {
 function toggleMute() {
   const el = player.value
   if (!el) return
-  el.muted = !el.muted
-  muted.value = el.muted
+  if (muted.value || el.muted || el.volume <= 0) {
+    restoreAudible(el)
+  } else {
+    el.muted = true
+    muted.value = true
+    autoMuted.value = false
+  }
   revealControls()
 }
 
@@ -366,7 +385,7 @@ function onVideoClick(event: MouseEvent) {
     suppressClick = false
     return
   }
-  if (attempts.value === 0 || error.value) {
+  if (attempts.value === 0 || error.value || autoMuted.value) {
     togglePlay()
     return
   }
@@ -477,6 +496,8 @@ function onLoadedMetadata() {
   mediaReady = true
   if (el.readyState >= 2) hasFrame.value = true
   el.playbackRate = rate.value
+  el.volume = 1
+  el.muted = muted.value
   duration.value = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0
   if (pendingSeek > 1 && duration.value > 5 && pendingSeek < duration.value - 3) {
     try {
@@ -630,19 +651,53 @@ watch(loadNonce, async (nonce, _, onCleanup) => {
     }
 
     const target = new URL(res.src, location.href)
+    if (autoMuted.value) {
+      autoMuted.value = false
+      muted.value = false
+    }
+    let playAttempted = false
+    const tryAutoPlay = async () => {
+      if (signal.aborted || failed || playAttempted) return
+      playAttempted = true
+      el.playbackRate = rate.value
+      el.volume = 1
+      el.muted = muted.value
+      try {
+        await el.play()
+      } catch (cause: unknown) {
+        if (signal.aborted || failed) return
+        if (cause instanceof DOMException && cause.name === 'NotAllowedError') {
+          el.muted = true
+          muted.value = true
+          autoMuted.value = true
+          await el.play().catch(() => {})
+          return
+        }
+        // hls.js 尚未完成 MSE 挂载时过早 play() 可能触发 NotSupportedError，交由 onReady / hls 错误回调处理
+        if (cause instanceof DOMException && (cause.name === 'AbortError' || (res.hls && cause.name === 'NotSupportedError'))) {
+          playAttempted = false
+          return
+        }
+        playbackError()
+      }
+    }
     const detach = await attachMedia(el, target.href, {
       hls: res.hls,
       startPosition: pendingSeek > 1 ? pendingSeek : undefined,
       onFatalError: playbackError,
+      onReady: () => { void tryAutoPlay() },
       signal,
     })
     if (signal.aborted) return detach()
     release = detach
     el.playbackRate = rate.value
+    el.volume = 1
     el.muted = muted.value
-    await el.play().catch((cause: unknown) => {
-      if (!(cause instanceof DOMException && ['NotAllowedError', 'AbortError'].includes(cause.name))) playbackError()
-    })
+    // 所有引擎路径（hls.js MANIFEST_PARSED / iOS 原生 HLS / MP4）均通过 onReady 触发起播；
+    // 若同步路径触发 onReady 时尚未赋值 release，这里兜底确保已经执行过一次起播。
+    if (!playAttempted && el.readyState >= 1) {
+      await tryAutoPlay()
+    }
   } catch (cause) {
     if (!signal.aborted) {
       error.value = cause instanceof Error ? cause.message : t('执行失败')
@@ -691,7 +746,7 @@ onBeforeUnmount(() => {
         class="rss-video-el"
         playsinline
         webkit-playsinline
-        preload="none"
+        preload="metadata"
         :poster="poster || undefined"
         :aria-label="title ? `${t('订阅视频')}：${title}` : t('订阅视频')"
         @click="onVideoClick"
@@ -731,6 +786,15 @@ onBeforeUnmount(() => {
         <span>{{ t('{0}x 快速播放中', [boostRate()]) }}</span>
       </div>
       <div v-else-if="hudHint" class="hud-hint" aria-hidden="true">{{ hudHint }}</div>
+      <button
+        v-else-if="autoMuted && playing && !error"
+        type="button"
+        class="hud-hint unmute-btn"
+        @click.stop="togglePlay"
+      >
+        <n-icon :component="VolumeMuteOutline" size="15" aria-hidden="true" />
+        <span>{{ t('已静音，点击开启声音') }}</span>
+      </button>
 
       <div v-if="loading || (buffering && !error)" class="stage-overlay status-overlay" role="progressbar" :aria-label="t('正在加载订阅视频')">
         <n-spin size="large" />
@@ -988,6 +1052,7 @@ onBeforeUnmount(() => {
   object-fit: contain;
   background: #000;
   cursor: pointer;
+  touch-action: manipulation;
   -webkit-touch-callout: none;
 }
 
@@ -1063,6 +1128,20 @@ onBeforeUnmount(() => {
   pointer-events: none;
   white-space: nowrap;
   z-index: 4;
+}
+
+.unmute-btn {
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  min-height: 36px;
+  padding: 6px 14px;
+  gap: 6px;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.unmute-btn:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
 }
 
 .stage-overlay {

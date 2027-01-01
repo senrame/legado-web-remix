@@ -156,7 +156,7 @@ internal object RssVideo {
 
     internal fun looksLikeHlsUrl(url: HttpUrl): Boolean =
         isHls(url) || url.toString().contains(".m3u8", ignoreCase = true) ||
-            url.encodedPath.contains("/m3u8/", ignoreCase = true)
+            Regex("""/(?:m3u8|hls)(?:/|$)""", RegexOption.IGNORE_CASE).containsMatchIn(url.encodedPath)
 
     private fun isPlayable(url: HttpUrl) = isHls(url) || isMp4(url) || looksLikeHlsUrl(url)
 
