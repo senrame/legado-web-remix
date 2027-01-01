@@ -227,6 +227,14 @@ internal fun detectTextChapter(content: String): Boolean {
         chapterCjkProseRegex.containsMatchIn(trimmed)
 }
 
+internal fun isCacheableChapterContent(bookType: Int, content: String): Boolean {
+    if (content.isBlank() || BookContent.isIncomplete(content)) return false
+    if ((bookType and (BookType.audio or BookType.video)) != 0) {
+        return isPlayableTarget(extractMediaUrl(content))
+    }
+    return true
+}
+
 /** 按书类型与本章实际内容判定阅读器形态，不把单章形态写死到整本书。 */
 internal fun detectChapterMediaMode(bookType: Int, content: String): String {
     if (bookType and BookType.video != 0) return "video"
@@ -807,7 +815,13 @@ class ShelfService(
         return lyric to danmaku
     }
 
-    internal suspend fun rawContentWithType(user: UserPrincipal, bookId: Long, index: Int, refresh: Boolean): Pair<Int, String> {
+    internal data class RawChapterContent(
+        val bookType: Int,
+        val content: String,
+        val fromCache: Boolean,
+    )
+
+    internal suspend fun rawChapterContent(user: UserPrincipal, bookId: Long, index: Int, refresh: Boolean): RawChapterContent {
         val row = bookRow(user, bookId)
         val book = row.toEngineBook()
         val chapter = dbQuery {
@@ -820,11 +834,14 @@ class ShelfService(
                     .firstOrNull()
             }
             if (cached != null && cached[ChapterContents.chapterUrl] == chapter.url) {
-                return row[Books.type] to cached[ChapterContents.content]
+                return RawChapterContent(row[Books.type], cached[ChapterContents.content], fromCache = true)
             }
         }
-        return row[Books.type] to fetchContent(user, bookId, book, chapter)
+        return RawChapterContent(row[Books.type], fetchContent(user, bookId, book, chapter), fromCache = false)
     }
+
+    internal suspend fun rawContentWithType(user: UserPrincipal, bookId: Long, index: Int, refresh: Boolean): Pair<Int, String> =
+        rawChapterContent(user, bookId, index, refresh).let { it.bookType to it.content }
 
     suspend fun rawContent(user: UserPrincipal, bookId: Long, index: Int, refresh: Boolean): String =
         rawContentWithType(user, bookId, index, refresh).second
@@ -900,8 +917,8 @@ class ShelfService(
             WebBook.getContentAwait(stored.source, book, chapter, nextUrl, needSave = false)
         }
         dbQuery {
-            // 不完整的正文不缓存，下次打开时重新获取
-            if (content.isNotBlank() && !BookContent.isIncomplete(content)) {
+            // 不完整的正文与音视频书源的非可播放错误文案不缓存，下次打开时重新获取
+            if (isCacheableChapterContent(book.type, content)) {
                 ChapterContents.upsert {
                     it[ChapterContents.bookId] = bookId
                     it[index] = chapter.index

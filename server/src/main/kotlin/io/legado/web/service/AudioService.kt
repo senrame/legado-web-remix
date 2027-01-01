@@ -282,10 +282,10 @@ private fun sameRegistrableSite(first: HttpUrl?, second: HttpUrl): Boolean {
     return a.equals(b, ignoreCase = true)
 }
 
-private fun isPlayableTarget(url: String): Boolean =
+internal fun isPlayableTarget(url: String): Boolean =
     url.isNotEmpty() && (isInlinePlaylist(url) || stripUrlOptions(url).toHttpUrlOrNull() != null)
 
-private fun extractMediaUrl(raw: String): String =
+internal fun extractMediaUrl(raw: String): String =
     detectVideoUrl(raw)
         ?: detectAudioUrl(raw)
         ?: raw.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
@@ -305,11 +305,21 @@ class AudioService(private val shelfService: ShelfService) {
         data class DashManifest(val text: String, override val refreshed: Boolean = false) : Upstream
     }
 
-    /** 正文中的音频/视频播放地址（取第一行非空内容） */
+    /** 正文中的音频/视频播放地址（取第一行非空内容）；缓存中若存有历史错误文案则自动重拉一次 */
     private suspend fun audioUrl(user: UserPrincipal, bookId: Long, index: Int, refresh: Boolean): String {
-        val raw = shelfService.rawContent(user, bookId, index, refresh)
+        var loaded = shelfService.rawChapterContent(user, bookId, index, refresh)
         // 一般正文就是地址；聚合书源的短剧/有声可能是“开启播放…播放直链：<网址>”
-        val url = extractMediaUrl(raw)
+        var url = extractMediaUrl(loaded.content)
+        if (!refresh && loaded.fromCache && !isPlayableTarget(url)) {
+            val retried = runCatching { shelfService.rawChapterContent(user, bookId, index, refresh = true) }.getOrNull()
+            if (retried != null) {
+                val retriedUrl = extractMediaUrl(retried.content)
+                if (isPlayableTarget(retriedUrl)) {
+                    loaded = retried
+                    url = retriedUrl
+                }
+            }
+        }
         if (url.isEmpty()) {
             throw BadRequestException("正文为空，未获取到播放地址")
         }
@@ -319,35 +329,49 @@ class AudioService(private val shelfService: ShelfService) {
         return url
     }
 
-    /** 播放信息：是否为 m3u8（前端需要用 hls.js 播放）；混合型书源按本章实际内容附带 chapterType */
-    suspend fun info(user: UserPrincipal, bookId: Long, index: Int, refresh: Boolean, playback: Boolean = false): Map<String, Any> {
-        val (bookType, raw) = shelfService.rawContentWithType(user, bookId, index, refresh)
+    private fun resolveInfoTarget(bookType: Int, raw: String): Triple<String?, String, Map<String, Any>?> {
         val isMixedBook = (bookType and (BookType.audio or BookType.video)) == 0
-        if (raw.isBlank()) {
-            throw BadRequestException("正文为空，未获取到播放地址")
-        }
+        if (raw.isBlank()) return Triple(null, "", null)
         val videoUrl = detectVideoUrl(raw)
         val audioUrl = detectAudioUrl(raw)
         val trimmed = raw.trim()
         val singlePlayable = trimmed.takeIf { isPlayableUrlLine(it) && isPlayableTarget(it) }
-        var chapterType: String? = null
-        val url = if (isMixedBook && videoUrl == null && audioUrl == null && singlePlayable == null) {
-            when {
-                detectImageChapter(raw) -> return mapOf("hls" to false, "chapterType" to "image")
-                detectTextChapter(raw) -> return mapOf("hls" to false, "chapterType" to "text")
-                else -> extractMediaUrl(raw)
+        if (isMixedBook && videoUrl == null && audioUrl == null && singlePlayable == null) {
+            return when {
+                detectImageChapter(raw) -> Triple("image", "", mapOf("hls" to false, "chapterType" to "image"))
+                detectTextChapter(raw) -> Triple("text", "", mapOf("hls" to false, "chapterType" to "text"))
+                else -> Triple(null, extractMediaUrl(raw), null)
             }
-        } else {
-            if (isMixedBook) {
-                chapterType = when {
-                    videoUrl != null -> "video"
-                    audioUrl != null -> "audio"
-                    else -> null
+        }
+        val chapterType = if (isMixedBook) {
+            when {
+                videoUrl != null -> "video"
+                audioUrl != null -> "audio"
+                else -> null
+            }
+        } else null
+        val url = videoUrl ?: audioUrl ?: singlePlayable ?: extractMediaUrl(raw)
+        return Triple(chapterType, url, null)
+    }
+
+    /** 播放信息：是否为 m3u8（前端需要用 hls.js 播放）；混合型书源按本章实际内容附带 chapterType */
+    suspend fun info(user: UserPrincipal, bookId: Long, index: Int, refresh: Boolean, playback: Boolean = false): Map<String, Any> {
+        var loaded = shelfService.rawChapterContent(user, bookId, index, refresh)
+        var (chapterType, url, nonMediaResponse) = resolveInfoTarget(loaded.bookType, loaded.content)
+        if (nonMediaResponse != null) return nonMediaResponse
+        if (!refresh && loaded.fromCache && !isPlayableTarget(url)) {
+            val retried = runCatching { shelfService.rawChapterContent(user, bookId, index, refresh = true) }.getOrNull()
+            if (retried != null) {
+                val (rType, rUrl, rNonMedia) = resolveInfoTarget(retried.bookType, retried.content)
+                if (rNonMedia != null) return rNonMedia
+                if (isPlayableTarget(rUrl)) {
+                    loaded = retried
+                    chapterType = rType
+                    url = rUrl
                 }
             }
-            videoUrl ?: audioUrl ?: singlePlayable ?: extractMediaUrl(raw)
         }
-        if (url.isEmpty()) {
+        if (loaded.content.isBlank() || url.isEmpty()) {
             throw BadRequestException("正文为空，未获取到播放地址")
         }
         if (!isPlayableTarget(url)) {
@@ -389,8 +413,12 @@ class AudioService(private val shelfService: ShelfService) {
     }
 
     private fun streamHintForPath(url: String, path: String): MediaStreamType = when {
-        isInlinePlaylist(url) || path.endsWith(".m3u8", true) || path.endsWith(".m3u", true) -> MediaStreamType.HLS
-        path.endsWith(".mpd", true) -> MediaStreamType.DASH
+        isInlinePlaylist(url) ||
+            path.endsWith(".m3u8", true) ||
+            path.endsWith(".m3u", true) ||
+            Regex("""/(?:m3u8|hls)(?:/|$)""", RegexOption.IGNORE_CASE).containsMatchIn(path) -> MediaStreamType.HLS
+        path.endsWith(".mpd", true) ||
+            Regex("""/mpd(?:/|$)""", RegexOption.IGNORE_CASE).containsMatchIn(path) -> MediaStreamType.DASH
         path.endsWith(".flv", true) -> MediaStreamType.FLV
         path.endsWith(".ts", true) -> MediaStreamType.TS
         else -> MediaStreamType.DIRECT

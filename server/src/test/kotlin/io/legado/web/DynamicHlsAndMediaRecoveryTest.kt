@@ -55,6 +55,7 @@ class DynamicHlsAndMediaRecoveryTest {
         val dir = Files.createTempDirectory("dynamic-hls-").toFile()
         val expiredFetches = AtomicInteger()
         val htmlExpiredFetches = AtomicInteger()
+        val poisonedRefetches = AtomicInteger()
         val upstream = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val base = "http://127.0.0.1:${upstream.address.port}"
         upstream.createContext("/") { exchange ->
@@ -117,6 +118,21 @@ class DynamicHlsAndMediaRecoveryTest {
                 if (path == "/chapter-stale-html") {
                     val body = "$base/play.php?id=refreshed".toByteArray()
                     it.responseHeaders.set("Content-Type", "text/plain")
+                    it.sendResponseHeaders(200, if (head) -1 else body.size.toLong())
+                    if (!head) it.responseBody.write(body)
+                    return@use
+                }
+                if (path == "/chapter-poisoned-recovered") {
+                    poisonedRefetches.incrementAndGet()
+                    val body = "$base/media/m3u8?id=recovered".toByteArray()
+                    it.responseHeaders.set("Content-Type", "text/plain; charset=utf-8")
+                    it.sendResponseHeaders(200, if (head) -1 else body.size.toLong())
+                    if (!head) it.responseBody.write(body)
+                    return@use
+                }
+                if (path == "/media/m3u8") {
+                    val body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:5.0,\n$base/seg.ts\n#EXT-X-ENDLIST\n".toByteArray()
+                    it.responseHeaders.set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
                     it.sendResponseHeaders(200, if (head) -1 else body.size.toLong())
                     if (!head) it.responseBody.write(body)
                     return@use
@@ -340,6 +356,56 @@ class DynamicHlsAndMediaRecoveryTest {
                 val brokenResp = client.get(brokenHtmlInfo["src"].asString)
                 assertEquals(HttpStatusCode.BadRequest, brokenResp.status)
                 assertTrue(brokenResp.bodyAsText().contains("播放列表格式无效"))
+
+                // 13: Poisoned cached error text on an explicit video book auto-refreshes once and recovers to /media/m3u8 HLS
+                val videoBookId = dbQuery {
+                    val vid = Books.insertAndGetId {
+                        it[Books.userId] = userId
+                        it[bookUrl] = "$base/video-book"
+                        it[origin] = base
+                        it[name] = "PoisonedCacheVideo"
+                        it[type] = io.legado.app.constant.BookType.video
+                        it[createdAt] = 0
+                    }.value
+                    Chapters.insert {
+                        it[Chapters.bookId] = vid
+                        it[Chapters.index] = 0
+                        it[Chapters.url] = "$base/chapter-poisoned-recovered"
+                        it[title] = "Ep 1"
+                    }
+                    ChapterContents.insert {
+                        it[ChapterContents.bookId] = vid
+                        it[ChapterContents.index] = 0
+                        it[ChapterContents.chapterUrl] = "$base/chapter-poisoned-recovered"
+                        it[ChapterContents.content] = "解析失败，请刷新目录后重试"
+                        it[updatedAt] = 0
+                    }
+                    vid
+                }
+                val recoveredInfoResp = client.get("/api/shelf/$videoBookId/audio/0/info?ticket=1") {
+                    bearerAuth(checkNotNull(token))
+                }
+                assertEquals(HttpStatusCode.OK, recoveredInfoResp.status, recoveredInfoResp.bodyAsText())
+                val recoveredInfo = JsonParser.parseString(recoveredInfoResp.bodyAsText()).asJsonObject
+                assertTrue(recoveredInfo["hls"].asBoolean, "Extensionless /media/m3u8 must be detected as HLS")
+                assertEquals(1, poisonedRefetches.get(), "Poisoned cache must auto-refresh once on first info call")
+                val recoveredM3u8 = client.get(recoveredInfo["src"].asString)
+                assertEquals(HttpStatusCode.OK, recoveredM3u8.status)
+                assertEquals("#EXTM3U", recoveredM3u8.bodyAsText().lineSequence().first().trim())
+
+                // 14: Unplayable error text is not cacheable for explicit audio/video books
+                assertFalse(
+                    io.legado.web.service.isCacheableChapterContent(
+                        io.legado.app.constant.BookType.video,
+                        "解析失败，请刷新目录后重试",
+                    ),
+                )
+                assertTrue(
+                    io.legado.web.service.isCacheableChapterContent(
+                        io.legado.app.constant.BookType.video,
+                        "$base/media/m3u8?id=1",
+                    ),
+                )
             }
         } finally {
             upstream.stop(0)
