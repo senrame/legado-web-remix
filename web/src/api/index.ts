@@ -213,12 +213,12 @@ export const sourceApi = {
     return `/api/sources/export${params.size ? `?${params}` : ''}`
   },
   ...sourceLoginApi('/api/sources', sourceMutated),
-  exploreKinds: (id: number, refresh = false) =>
-    http.get<{ kinds: ExploreKind[]; infoMap: Record<string, string> }>(`/api/sources/${id}/explore${refresh ? "?refresh=true" : ""}`),
-  exploreAction: (id: number, body: { title: string; value?: string | null; action?: string | null }) =>
-    sourceMutated(http.post<ActionResult>(`/api/sources/${id}/explore/action`, body)),
-  explore: (sourceId: number, url: string, page: number) =>
-    http.post<{ books: SearchBook[]; messages: string[]; openUrls: string[] }>("/api/explore", { sourceId, url, page }),
+  exploreKinds: (id: number, refresh = false, signal?: AbortSignal) =>
+    http.get<{ kinds: ExploreKind[]; infoMap: Record<string, string> }>(`/api/sources/${id}/explore${refresh ? "?refresh=true" : ""}`, signal),
+  exploreAction: (id: number, body: { title: string; value?: string | null; action?: string | null }, signal?: AbortSignal) =>
+    sourceMutated(http.post<ActionResult>(`/api/sources/${id}/explore/action`, body, signal)),
+  explore: (sourceId: number, url: string, page: number, signal?: AbortSignal) =>
+    http.post<{ books: SearchBook[]; messages: string[]; openUrls: string[] }>("/api/explore", { sourceId, url, page }, signal),
   debug: (
     body: { sourceId?: number; source?: string; key: string },
     onLog: (item: { state: number; msg: string }) => void,

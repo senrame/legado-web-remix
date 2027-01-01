@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, toRefs, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, toRefs, watch } from 'vue'
 import { useExploreStore } from '@/stores/explore'
 import { flexItemStyle } from '@/utils/flex'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
@@ -7,6 +7,7 @@ import { NButton, NEmpty, NInput, NSelect, NSpin, NTabPane, NTabs, useMessage } 
 import SearchResultItem from '@/components/SearchResultItem.vue'
 import RssSubscriptions from '@/components/RssSubscriptions.vue'
 import { shelfApi, sourceApi, toOpenRequest } from '@/api'
+import { isAbortError } from '@/api/http'
 import type { ExploreKind, SearchBook } from '@/api/types'
 import { safeHref } from '@/utils/safeUrl'
 import { showSourceToast } from '@/utils/effects'
@@ -34,23 +35,48 @@ const collapsibleKinds = computed(() => kinds.value.length > 14)
 let kindsRequest = 0
 let resultsRequest = 0
 let controlRequest = 0
+let kindsAbort: AbortController | null = null
+let resultsAbort: AbortController | null = null
+let controlAbort: AbortController | null = null
 let loadMoreObserver: IntersectionObserver | null = null
+const activeTab = ref<'books' | 'rss'>('books')
 
-// 切换时立即作废请求；只比较书源 ID 无法拦住 A → B → A 后迟到的第一次响应。
+function abortResults() {
+  resultsAbort?.abort()
+  resultsAbort = null
+}
+
+// 切换书源、切到订阅源或离开页面时立即中止在途请求，释放浏览器 HTTP/1.1 连接避免阻塞其它页面操作。
 function invalidateRequests() {
   kindsRequest++
   resultsRequest++
   controlRequest++
+  kindsAbort?.abort()
+  kindsAbort = null
+  abortResults()
+  controlAbort?.abort()
+  controlAbort = null
   kindsLoading.value = false
   loading.value = false
   acting.value = null
   openLinks.value = []
 }
 
+watch(activeTab, (tab) => {
+  if (tab !== 'books') {
+    invalidateRequests()
+  } else if (explore.state.initialized && sourceId.value !== null && !kinds.value.length && !kindsLoading.value) {
+    void loadKinds()
+  }
+})
+
 watch([sourceId, () => auth.user?.id], () => {
   invalidateRequests()
   kindsExpanded.value = false
 }, { flush: 'sync' })
+onDeactivated(() => {
+  invalidateRequests()
+})
 onBeforeUnmount(() => {
   invalidateRequests()
   loadMoreObserver?.disconnect()
@@ -75,6 +101,7 @@ watch(loadMoreEl, (el, prev) => {
 
 function clearDiscovery() {
   resultsRequest++
+  abortResults()
   loading.value = false
   kinds.value = []
   infoMap.value = {}
@@ -174,7 +201,7 @@ onMounted(async () => {
   if (explore.state.initialized) return
   try {
     await reloadSources()
-    if (sourceId.value) await loadKinds()
+    if (sourceId.value && activeTab.value === 'books') await loadKinds()
     explore.state.initialized = true
   } catch (e: any) {
     message.error(e.message)
@@ -201,20 +228,26 @@ async function loadKinds(refresh = false, keepSelection = false) {
   const id = sourceId.value
   if (id === null) return
   const request = ++kindsRequest
+  kindsAbort?.abort()
+  const controller = new AbortController()
+  kindsAbort = controller
   kindsLoading.value = true
   const prevTitle = activeKind.value?.title
   if (!keepSelection) clearDiscovery()
   try {
-    const r = await sourceApi.exploreKinds(id, refresh)
-    if (request !== kindsRequest) return
+    const r = await sourceApi.exploreKinds(id, refresh, controller.signal)
+    if (request !== kindsRequest || controller.signal.aborted) return
     kinds.value = r.kinds
     infoMap.value = r.infoMap
     const again = keepSelection && prevTitle ? r.kinds.find((k) => k.title === prevTitle && k.url) : null
     const first = again ?? r.kinds.find((k) => isLink(k))
-    if (first) await selectKind(first)
+    if (first && activeTab.value === 'books') await selectKind(first)
   } catch (error) {
-    if (request === kindsRequest) message.error(error instanceof Error ? error.message : String(error))
+    if (request === kindsRequest && !controller.signal.aborted && !isAbortError(error)) {
+      message.error(error instanceof Error ? error.message : String(error))
+    }
   } finally {
+    if (kindsAbort === controller) kindsAbort = null
     if (request === kindsRequest) kindsLoading.value = false
   }
 }
@@ -253,22 +286,32 @@ async function runControl(k: ExploreKind, value: string | null) {
   const id = sourceId.value
   if (id === null || !kinds.value.includes(k)) return
   const request = ++controlRequest
+  controlAbort?.abort()
+  const controller = new AbortController()
+  controlAbort = controller
   if (value !== null) infoMap.value[k.title] = value
   acting.value = k.title
   try {
-    const r = await sourceApi.exploreAction(id, {
-      title: k.title,
-      value,
-      action: k.action,
-    })
-    if (request !== controlRequest) return
+    const r = await sourceApi.exploreAction(
+      id,
+      {
+        title: k.title,
+        value,
+        action: k.action,
+      },
+      controller.signal,
+    )
+    if (request !== controlRequest || controller.signal.aborted) return
     applyEffects(r)
     if (!r.ok) message.error(r.message || t('执行失败'))
     else if (r.result && /^https?:\/\//.test(r.result)) window.open(r.result, '_blank', 'noopener')
     await loadKinds(false, true)
   } catch (error) {
-    if (request === controlRequest) message.error(error instanceof Error ? error.message : String(error))
+    if (request === controlRequest && !controller.signal.aborted && !isAbortError(error)) {
+      message.error(error instanceof Error ? error.message : String(error))
+    }
   } finally {
+    if (controlAbort === controller) controlAbort = null
     if (request === controlRequest) acting.value = null
   }
 }
@@ -288,9 +331,12 @@ async function clickKind(k: ExploreKind) {
   if (isJsLink(k)) {
     // 只执行 js 的分类（如打开登录页），不影响当前列表
     const request = resultsRequest
+    controlAbort?.abort()
+    const controller = new AbortController()
+    controlAbort = controller
     try {
-      const r = await sourceApi.explore(id, url, 1)
-      if (request !== resultsRequest) return
+      const r = await sourceApi.explore(id, url, 1, controller.signal)
+      if (request !== resultsRequest || controller.signal.aborted) return
       applyEffects(r)
       if (r.books.length) {
         resultsRequest++
@@ -301,13 +347,18 @@ async function clickKind(k: ExploreKind) {
         noMore.value = false
       }
     } catch (error) {
-      if (request === resultsRequest) message.error(error instanceof Error ? error.message : String(error))
+      if (request === resultsRequest && !controller.signal.aborted && !isAbortError(error)) {
+        message.error(error instanceof Error ? error.message : String(error))
+      }
+    } finally {
+      if (controlAbort === controller) controlAbort = null
     }
   }
 }
 
 async function selectKind(k: ExploreKind) {
   if (!k.url) return
+  abortResults()
   loading.value = false
   activeKind.value = k
   page.value = 1
@@ -321,10 +372,13 @@ async function loadPage() {
   const url = activeKind.value?.url
   if (id === null || !url || loading.value) return
   const request = ++resultsRequest
+  abortResults()
+  const controller = new AbortController()
+  resultsAbort = controller
   loading.value = true
   try {
-    const r = await sourceApi.explore(id, url, page.value)
-    if (request !== resultsRequest) return
+    const r = await sourceApi.explore(id, url, page.value, controller.signal)
+    if (request !== resultsRequest || controller.signal.aborted) return
     applyEffects(r)
     const exists = new Set(books.value.map((b) => b.bookUrl))
     const fresh = r.books.filter((b) => !exists.has(b.bookUrl))
@@ -332,8 +386,11 @@ async function loadPage() {
     if (!fresh.length) noMore.value = true
     page.value++
   } catch (error) {
-    if (request === resultsRequest) message.error(error instanceof Error ? error.message : String(error))
+    if (request === resultsRequest && !controller.signal.aborted && !isAbortError(error)) {
+      message.error(error instanceof Error ? error.message : String(error))
+    }
   } finally {
+    if (resultsAbort === controller) resultsAbort = null
     if (request === resultsRequest) loading.value = false
   }
 }
@@ -353,7 +410,7 @@ async function open(b: SearchBook) {
 
 <template>
   <div class="page">
-    <n-tabs type="segment">
+    <n-tabs v-model:value="activeTab" type="segment">
       <n-tab-pane name="books" :tab="t('书源发现')" display-directive="show">
     <div class="page-header explore-header">
       <h2>{{ t('发现') }}</h2>

@@ -82,8 +82,12 @@ export default defineConfig({
             options: { cacheName: 'pdfjs', expiration: { maxEntries: 300 }, cacheableResponse: { statuses: [200] } },
           },
           {
-            // 封面图片：按已确认的可信账号上下文隔离缓存键、剥离 JWT，并拦截登出在途响应回写
-            urlPattern: ({ url }) => url.pathname === '/api/proxy/image' && url.searchParams.get('cover') === 'true',
+            // 书架封面图片：按已确认的可信账号上下文隔离缓存键、剥离 JWT，并拦截登出在途响应回写；
+            // 订阅源列表缩略图（rssSourceId）不进离线封面缓存，避免慢图源被 SW 留住连接。
+            urlPattern: ({ url }) =>
+              url.pathname === '/api/proxy/image' &&
+              url.searchParams.get('cover') === 'true' &&
+              !url.searchParams.has('rssSourceId'),
             handler: 'CacheFirst',
             options: {
               cacheName: 'covers-v2',
@@ -165,7 +169,7 @@ export default defineConfig({
                       return null
                     }
                   },
-                  requestWillFetch: async ({ request, state }: { request: Request; state?: Record<string, unknown> }) => {
+                  requestWillFetch: async ({ request, event, state }: { request: Request; event?: Event; state?: Record<string, unknown> }) => {
                     if (state) {
                       let tokenSub: string | null = null
                       try {
@@ -197,7 +201,17 @@ export default defineConfig({
                         state.fetchEpoch = null
                       }
                     }
-                    return request
+                    // 透传客户端取消信号并加 9s 兜底超时，防止离开书架后 SW 留住慢封面连接占满 HTTP/1.1 并发槽
+                    const reqSignal = (event as { request?: Request } | undefined)?.request?.signal ?? request.signal
+                    const timeoutSignal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+                      ? AbortSignal.timeout(9000)
+                      : undefined
+                    const signal = reqSignal && timeoutSignal && typeof AbortSignal.any === 'function'
+                      ? AbortSignal.any([reqSignal, timeoutSignal])
+                      : (reqSignal ?? timeoutSignal)
+                    const init = { priority: 'low' } as RequestInit
+                    if (signal) init.signal = signal
+                    return new Request(request, init)
                   },
                   cacheWillUpdate: async ({ request, response, state }: { request: Request; response: Response; state?: Record<string, unknown> }) => {
                     if (!response || response.status !== 200) return null

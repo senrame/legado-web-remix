@@ -23,15 +23,23 @@ export interface RssArticle {
   read: boolean
   starred: boolean
   access: string | null
+  audio?: string | null
+  audioAccess?: string | null
 }
 
 export type RssVideoHint = 'CONFIGURED' | 'CANDIDATE'
+export interface RssAudioTrack {
+  title: string
+  src: string
+  directUrl: string
+}
 export interface RssDocument {
   html: string | null
   url: string | null
   imports?: { label: string; url: string }[]
   video?: RssVideoHint | null
   poster?: string | null
+  audios?: RssAudioTrack[]
 }
 export interface RssPage { articles: RssArticle[]; next: string | null; nextAccess: string | null; nextPage: number | null }
 export interface RssFavorite { sourceId: number; article: RssArticle }
@@ -57,7 +65,7 @@ export interface RssVideoStream {
 }
 
 export const rssApi = {
-  list: () => http.get<RssSource[]>('/api/rss'),
+  list: (signal?: AbortSignal) => http.get<RssSource[]>('/api/rss', signal),
   edit: (id: number) => http.get<{ config: Record<string, unknown>; shared: boolean }>(`/api/rss/${id}/edit`),
   save: (id: number, config: unknown, shared: boolean) => http.put(`/api/rss/${id}`, { config, shared }),
   remove: (id: number) => http.del(`/api/rss/${id}`),
@@ -65,16 +73,18 @@ export const rssApi = {
   importUrl: (url: string) => http.post('/api/rss/import-url', { url }),
   importTts: (url: string) => http.post('/api/rss/import-tts-url', { url }),
   export: () => http.get<unknown[]>('/api/rss/export'),
-  categories: (id: number) => http.get<string[]>(`/api/rss/${id}/categories`),
-  page: (id: number, category: number, previous?: RssPage) => http.post<RssPage>(`/api/rss/${id}/page`, {
+  categories: (id: number, signal?: AbortSignal) => http.get<string[]>(`/api/rss/${id}/categories`, signal),
+  page: (id: number, category: number, previous?: RssPage, signal?: AbortSignal) => http.post<RssPage>(`/api/rss/${id}/page`, {
     category, page: previous?.nextPage ?? 1, next: previous?.next, access: previous?.nextAccess,
-  }),
-  single: (id: number, category: number) => http.get<RssDocument>(`/api/rss/${id}/single?category=${category}`),
-  article: (id: number, url: string, access: string | null) => http.post<RssDocument>(`/api/rss/${id}/article`, { url, access }),
+  }, signal),
+  single: (id: number, category: number, signal?: AbortSignal) => http.get<RssDocument>(`/api/rss/${id}/single?category=${category}`, signal),
+  article: (id: number, url: string, access: string | null, signal?: AbortSignal) => http.post<RssDocument>(`/api/rss/${id}/article`, { url, access }, signal),
+  audio: (id: number, url: string, access: string | null, title: string, signal?: AbortSignal) =>
+    http.post<RssAudioTrack>(`/api/rss/${id}/audio`, { url, access, title }, signal),
   video: (id: number, selection: RssVideoSelection, signal?: AbortSignal) =>
     request<RssVideoStream>('POST', `/api/rss/${id}/video`, selection, { signal }),
   state: (id: number, article: RssArticle, read: boolean, starred: boolean) => http.put(`/api/rss/${id}/state`, { article, read, starred }),
-  favorites: () => http.get<RssFavorite[]>('/api/rss/favorites'),
+  favorites: (signal?: AbortSignal) => http.get<RssFavorite[]>('/api/rss/favorites', signal),
   subscriptions: () => http.get<Subscription[]>('/api/rss/subscriptions'),
   addSubscription: (name: string, url: string, autoUpdate: boolean) =>
     http.post('/api/rss/subscriptions', { name, url, autoUpdate }),
