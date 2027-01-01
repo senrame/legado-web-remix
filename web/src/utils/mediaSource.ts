@@ -12,6 +12,13 @@ export interface PlaybackError {
   readonly recoverable: boolean
 }
 
+export interface MediaQualityLevel {
+  readonly index: number
+  readonly height: number
+  readonly bitrate: number
+  readonly label: string
+}
+
 interface ChapterMediaOptions {
   readonly bookId: number
   readonly index: number
@@ -19,6 +26,7 @@ interface ChapterMediaOptions {
   readonly expectedMode?: 'video' | 'audio'
   readonly startPosition?: number
   readonly onFatalError: (error: PlaybackError) => void
+  readonly onLevelsChanged?: (levels: MediaQualityLevel[]) => void
   readonly signal: AbortSignal
 }
 
@@ -30,6 +38,7 @@ export interface ChapterPlayback {
   readonly chapterType?: ChapterMediaType
   readonly hasLyric?: boolean
   readonly hasDanmaku?: boolean
+  readonly setQualityLevel?: (levelIndex: number) => void
 }
 
 export type ChapterAttachResult =
@@ -46,6 +55,7 @@ interface DirectMediaOptions {
   readonly info: DirectVideoPlaybackInfo
   readonly startPosition?: number
   readonly onFatalError: (error: PlaybackError) => void
+  readonly onLevelsChanged?: (levels: MediaQualityLevel[]) => void
   readonly signal: AbortSignal
 }
 
@@ -55,6 +65,8 @@ interface MediaOptions {
   readonly startPosition?: number
   readonly disableManifestRetry?: boolean
   readonly onFatalError: (error: PlaybackError) => void
+  readonly onLevelsChanged?: (levels: MediaQualityLevel[]) => void
+  readonly onQualityControl?: (setLevel: (levelIndex: number) => void) => void
   readonly signal?: AbortSignal
 }
 
@@ -314,7 +326,7 @@ export function classifyLoadError(cause: unknown): string {
  */
 export async function attachChapterMedia(
   el: HTMLMediaElement,
-  { bookId, index, refresh, expectedMode, startPosition, onFatalError, signal }: ChapterMediaOptions,
+  { bookId, index, refresh, expectedMode, startPosition, onFatalError, onLevelsChanged, signal }: ChapterMediaOptions,
 ): Promise<ChapterAttachResult> {
   const info = await audioApi.playback(bookId, index, refresh, signal)
   if (
@@ -329,12 +341,15 @@ export async function attachChapterMedia(
   }
   const streamType: MediaStreamType = info.streamType ?? (info.hls ? 'hls' : 'direct')
   const expiresAt = Date.now() + info.expiresIn * 1000
+  let setQualityLevel: ((levelIndex: number) => void) | undefined
   const release = await attachMedia(el, info.src, {
     hls: streamType === 'hls',
     streamType,
     startPosition,
     disableManifestRetry: true,
     onFatalError,
+    onLevelsChanged,
+    onQualityControl: (fn) => { setQualityLevel = fn },
     signal,
   })
   return {
@@ -345,22 +360,26 @@ export async function attachChapterMedia(
     chapterType: info.chapterType,
     hasLyric: info.hasLyric,
     hasDanmaku: info.hasDanmaku,
+    setQualityLevel,
   }
 }
 
 /** 给 video 元素加载 java.openVideoPlayer 触发的站内直链视频。 */
 export async function attachDirectMedia(
   el: HTMLMediaElement,
-  { info, startPosition, onFatalError, signal }: DirectMediaOptions,
+  { info, startPosition, onFatalError, onLevelsChanged, signal }: DirectMediaOptions,
 ): Promise<DirectPlayback> {
   const streamType: MediaStreamType = info.streamType ?? (info.hls ? 'hls' : 'direct')
   const expiresAt = Date.now() + info.expiresIn * 1000
+  let setQualityLevel: ((levelIndex: number) => void) | undefined
   const release = await attachMedia(el, info.src, {
     hls: streamType === 'hls',
     streamType,
     startPosition,
     disableManifestRetry: true,
     onFatalError,
+    onLevelsChanged,
+    onQualityControl: (fn) => { setQualityLevel = fn },
     signal,
   })
   return {
@@ -371,13 +390,14 @@ export async function attachDirectMedia(
     title: info.title,
     sourceName: info.sourceName,
     progressKey: info.progressKey,
+    setQualityLevel,
   }
 }
 
 export async function attachMedia(
   el: HTMLMediaElement,
   src: string,
-  { hls: hlsStream, streamType, startPosition, disableManifestRetry, onFatalError, signal }: MediaOptions,
+  { hls: hlsStream, streamType, startPosition, disableManifestRetry, onFatalError, onLevelsChanged, onQualityControl, signal }: MediaOptions,
 ): Promise<() => void> {
   signal?.throwIfAborted()
   const resolvedType: MediaStreamType = streamType ?? (hlsStream ? 'hls' : 'direct')
@@ -402,6 +422,21 @@ export async function attachMedia(
       }
       const hls = new Hls(config)
       let reported = false
+      onQualityControl?.((levelIndex: number) => {
+        if (!signal?.aborted) hls.currentLevel = levelIndex
+      })
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (signal?.aborted || !onLevelsChanged) return
+        const levels: MediaQualityLevel[] = (hls.levels ?? [])
+          .map((lv, idx) => ({
+            index: idx,
+            height: lv.height || 0,
+            bitrate: lv.bitrate || 0,
+            label: lv.height > 0 ? `${lv.height}p` : lv.bitrate > 0 ? `${Math.round(lv.bitrate / 1000)}k` : `#${idx + 1}`,
+          }))
+          .sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate))
+        onLevelsChanged(levels)
+      })
       hls.on(Hls.Events.ERROR, (_: unknown, data: ErrorData) => {
         if (data.fatal && !reported && !signal?.aborted) {
           reported = true

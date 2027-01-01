@@ -21,6 +21,7 @@ import {
   VolumeMuteOutline,
 } from '@vicons/ionicons5'
 import { rssApi } from '@/api/rss'
+import { useAudioPlayerStore } from '@/stores/audioPlayer'
 import { t } from '@/i18n'
 import { useAuthStore } from '@/stores/auth'
 import { attachMedia, type PlaybackError } from '@/utils/mediaSource'
@@ -526,6 +527,7 @@ function onStageLeave() {
 }
 
 function onVideoPlay() {
+  useAudioPlayerStore().pauseIfPlaying()
   playing.value = true
   buffering.value = false
   hasFrame.value = true

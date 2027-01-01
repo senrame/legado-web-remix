@@ -1,6 +1,6 @@
 /**
  * 系统媒体控件（Media Session）所有权管理：
- * 多个播放页（听书、朗读等）切换时，只有当前持有者才能更新或清空句柄，
+ * 多个播放页（听书、视频、订阅音视频、朗读等）切换时，只有当前持有者才能更新或清空句柄，
  * 避免旧播放页卸载时把新播放页刚注册的锁屏 / 耳机按钮清掉。
  */
 
@@ -53,6 +53,30 @@ export function updateMediaSessionState(owner: symbol, playbackState: MediaSessi
   ms.playbackState = playbackState
 }
 
+/**
+ * 同步系统锁屏 / 通知栏播放器进度条（duration / playbackRate / position）。
+ * 浏览器不支持或时长无效（NaN / Infinity / 0）时安全跳过，避免抛异常。
+ */
+export function updateMediaSessionPosition(
+  owner: symbol,
+  state: { duration: number; playbackRate?: number; position: number },
+) {
+  const ms = getMediaSession()
+  if (!ms || activeOwner !== owner || typeof ms.setPositionState !== 'function') return
+  const dur = state.duration
+  if (!Number.isFinite(dur) || dur <= 0) return
+  const pos = Number.isFinite(state.position) ? Math.max(0, Math.min(dur, state.position)) : 0
+  const rate =
+    state.playbackRate !== undefined && Number.isFinite(state.playbackRate) && state.playbackRate > 0
+      ? state.playbackRate
+      : 1
+  try {
+    ms.setPositionState({ duration: dur, playbackRate: rate, position: pos })
+  } catch {
+    /* 部分移动端浏览器在特定状态下拒绝更新 */
+  }
+}
+
 export function releaseMediaSession(owner: symbol) {
   if (activeOwner !== owner) return
   activeOwner = null
@@ -60,6 +84,11 @@ export function releaseMediaSession(owner: symbol) {
   if (!ms) return
   ms.metadata = null
   ms.playbackState = 'none'
+  try {
+    if (typeof ms.setPositionState === 'function') ms.setPositionState()
+  } catch {
+    /* ignore */
+  }
   for (const action of ALL_MEDIA_ACTIONS) {
     setAction(ms, action, null)
   }

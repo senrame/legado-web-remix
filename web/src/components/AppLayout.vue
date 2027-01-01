@@ -9,6 +9,7 @@ import {
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { useUpdateStore, versionName } from '@/stores/update'
+import MiniAudioBar from '@/components/MiniAudioBar.vue'
 import { t } from '@/i18n'
 
 const route = useRoute()
@@ -123,6 +124,8 @@ function renderIcon(icon: Component) {
         </keep-alive>
       </router-view>
     </main>
+
+    <mini-audio-bar />
 
     <nav class="bottom-nav">
       <router-link

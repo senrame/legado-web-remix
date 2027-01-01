@@ -2,10 +2,13 @@
 import { goBack } from '@/utils/navigation'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { NDrawer, NDrawerContent, NDropdown, NIcon, NSpin, useMessage } from 'naive-ui'
+import { NButton, NDrawer, NDrawerContent, NDropdown, NIcon, NInput, NInputNumber, NModal, NSpace, NSpin, useMessage } from 'naive-ui'
 import {
-  ArrowBackOutline, Play, AlbumsOutline, SpeedometerOutline, VolumeMuteOutline, ExpandOutline, ContractOutline, PlayForward,
-  ChatbubbleEllipsesOutline, ExtensionPuzzleOutline, CopyOutline, PlaySkipBack, PlaySkipForward,
+  AlbumsOutline, ArrowBackOutline, ChatbubbleEllipsesOutline, ContractOutline, CopyOutline,
+  ExpandOutline, ExtensionPuzzleOutline, GridOutline, ListOutline, LocateOutline, OptionsOutline,
+  Pause, Play, PlayForward, PlaySkipBack, PlaySkipForward, RefreshOutline, RepeatOutline,
+  ScanOutline, SpeedometerOutline, SwapVerticalOutline, TimerOutline, TvOutline,
+  VolumeHighOutline, VolumeMuteOutline,
 } from '@vicons/ionicons5'
 import { audioApi, shelfApi } from '@/api'
 import { getToken, proxyImage } from '@/api/http'
@@ -16,10 +19,19 @@ import {
   classifyLoadError,
   classifyMediaElementError,
   type ChapterPlayback,
+  type MediaQualityLevel,
   type PlaybackError,
 } from '@/utils/mediaSource'
 import { parseDanmaku, type DanmakuItem } from '@/utils/mediaSubtitles'
+import {
+  claimMediaSession,
+  releaseMediaSession,
+  updateMediaSessionPosition,
+  updateMediaSessionState,
+} from '@/utils/mediaSession'
 import { useScriptEffects } from '@/utils/effects'
+import { useAuthStore } from '@/stores/auth'
+import { useAudioPlayerStore } from '@/stores/audioPlayer'
 import { t } from '@/i18n'
 
 defineOptions({ name: 'VideoView' })
@@ -28,6 +40,8 @@ const route = useRoute()
 const router = useRouter()
 const message = useMessage()
 const effects = useScriptEffects()
+const auth = useAuthStore()
+const audioPlayer = useAudioPlayerStore()
 const isDirect = computed(() => route.name === 'watch-direct')
 const directToken = computed(() => (isDirect.value ? String(route.params.token || '') : ''))
 const bookId = computed(() => Number(route.params.id))
@@ -45,9 +59,12 @@ const buffering = ref(false)
 const error = ref('')
 const playing = ref(false)
 const muted = ref(false)
+const volume = ref(1)
 const position = ref(0)
 const duration = ref(0)
+const bufferedEnd = ref(0)
 const video = ref<HTMLVideoElement | null>(null)
+const mediaOwner = Symbol('video-player')
 let media: ChapterPlayback | undefined
 let mediaLoad: AbortController | undefined
 let initLoad: AbortController | undefined
@@ -68,15 +85,170 @@ let hideControlsTimer: ReturnType<typeof setTimeout> | null = null
 let tapClickTimer: ReturnType<typeof setTimeout> | null = null
 let seekHintTimer: ReturnType<typeof setTimeout> | null = null
 let lastTap = { t: 0, x: 0, y: 0 }
+let lastPosSync = 0
 const controlsHidden = ref(false)
 const seekHint = ref('')
 const isPip = ref(false)
 
 const RATE_KEY = 'legado_video_rate'
 const DANMAKU_KEY = 'legado_video_danmaku'
+const AUTONEXT_KEY = 'legado_video_autonext'
+const FILL_KEY = 'legado_video_fill'
+const VOL_KEY = 'legado_video_vol'
 const DIRECT_PROGRESS_KEY = 'legado_direct_video_progress'
+
 const rate = ref(Number(localStorage.getItem(RATE_KEY)) || 1)
 const danmakuEnabled = ref(localStorage.getItem(DANMAKU_KEY) !== '0')
+const autoNext = ref(localStorage.getItem(AUTONEXT_KEY) !== '0')
+const fillCover = ref(localStorage.getItem(FILL_KEY) === 'cover')
+const storedVol = Number(localStorage.getItem(VOL_KEY))
+if (Number.isFinite(storedVol) && storedVol >= 0 && storedVol <= 1) volume.value = storedVol
+
+const qualityLevels = ref<MediaQualityLevel[]>([])
+const selectedQuality = ref<number>(-1)
+const qualityOptions = computed(() => [
+  { label: `${t('自动')}${selectedQuality.value === -1 ? '  ✓' : ''}`, key: -1 },
+  ...qualityLevels.value.map((lv) => ({
+    label: `${lv.label}${selectedQuality.value === lv.index ? '  ✓' : ''}`,
+    key: lv.index,
+  })),
+])
+const qualityLabel = computed(() => {
+  if (selectedQuality.value < 0) return t('画质')
+  return qualityLevels.value.find((lv) => lv.index === selectedQuality.value)?.label ?? t('画质')
+})
+
+function onSelectQuality(key: number) {
+  selectedQuality.value = key
+  media?.setQualityLevel?.(key)
+}
+
+watch(autoNext, (v) => {
+  try { localStorage.setItem(AUTONEXT_KEY, v ? '1' : '0') } catch {}
+})
+watch(fillCover, (v) => {
+  try { localStorage.setItem(FILL_KEY, v ? 'cover' : 'contain') } catch {}
+})
+
+// ---------------- 跳过片头 / 片尾（按书籍、按账号保存在本机） ----------------
+interface SkipEntry {
+  intro: number
+  outro: number
+  updatedAt: number
+}
+const skipIntro = ref(0)
+const skipOutro = ref(0)
+const showSkipModal = ref(false)
+const skipIntroDraft = ref(0)
+const skipOutroDraft = ref(0)
+let outroSkipped = false
+
+const skipStorageKey = () => `legado_video_skip_${auth.user?.id ?? 0}`
+const clampSkip = (v: number | null | undefined) => {
+  const n = Math.round(Number(v) || 0)
+  return Math.max(0, Math.min(300, n))
+}
+
+function loadSkipConfig(id: number) {
+  skipIntro.value = 0
+  skipOutro.value = 0
+  if (!Number.isFinite(id) || id <= 0) return
+  try {
+    const raw = localStorage.getItem(skipStorageKey())
+    if (!raw) return
+    const map = JSON.parse(raw) as Record<string, SkipEntry>
+    const item = map?.[String(id)]
+    if (!item) return
+    skipIntro.value = clampSkip(item.intro)
+    skipOutro.value = clampSkip(item.outro)
+  } catch {
+    /* ignore */
+  }
+}
+
+function saveSkipConfig(id: number, intro: number, outro: number) {
+  if (!Number.isFinite(id) || id <= 0) return
+  try {
+    const raw = localStorage.getItem(skipStorageKey())
+    const map: Record<string, SkipEntry> = raw ? JSON.parse(raw) : {}
+    if (intro === 0 && outro === 0) delete map[String(id)]
+    else map[String(id)] = { intro, outro, updatedAt: Date.now() }
+    const entries = Object.entries(map)
+      .sort((a, b) => (b[1]?.updatedAt ?? 0) - (a[1]?.updatedAt ?? 0))
+      .slice(0, 200)
+    localStorage.setItem(skipStorageKey(), JSON.stringify(Object.fromEntries(entries)))
+  } catch {
+    /* ignore */
+  }
+}
+
+function openSkipModal() {
+  skipIntroDraft.value = skipIntro.value
+  skipOutroDraft.value = skipOutro.value
+  showSkipModal.value = true
+}
+
+function applySkipModal() {
+  skipIntro.value = clampSkip(skipIntroDraft.value)
+  skipOutro.value = clampSkip(skipOutroDraft.value)
+  saveSkipConfig(activeBookId || bookId.value, skipIntro.value, skipOutro.value)
+  showSkipModal.value = false
+  message.success(t('已保存跳过设置'))
+}
+
+function clearSkipModal() {
+  skipIntroDraft.value = 0
+  skipOutroDraft.value = 0
+  skipIntro.value = 0
+  skipOutro.value = 0
+  saveSkipConfig(activeBookId || bookId.value, 0, 0)
+  showSkipModal.value = false
+  message.success(t('已清除跳过设置'))
+}
+
+// ---------------- 定时关闭 ----------------
+const sleepMode = ref<'off' | 'timer' | 'chapter'>('off')
+const sleepLeft = ref(0)
+let sleepTimer: ReturnType<typeof setInterval> | null = null
+const sleepOptions = [
+  { label: t('不开启'), key: 'off' },
+  { label: t('15 分钟'), key: 15 },
+  { label: t('30 分钟'), key: 30 },
+  { label: t('45 分钟'), key: 45 },
+  { label: t('60 分钟'), key: 60 },
+  { label: t('90 分钟'), key: 90 },
+  { label: t('播完本集'), key: 'chapter' },
+]
+const sleepText = computed(() =>
+  sleepMode.value === 'timer' ? fmt(sleepLeft.value) : sleepMode.value === 'chapter' ? t('本集结束') : t('定时'),
+)
+
+function stopSleep() {
+  if (sleepTimer) clearInterval(sleepTimer)
+  sleepTimer = null
+  sleepMode.value = 'off'
+}
+
+function onSleep(key: string | number) {
+  stopSleep()
+  if (key === 'off') return
+  if (key === 'chapter') {
+    sleepMode.value = 'chapter'
+    return
+  }
+  sleepMode.value = 'timer'
+  sleepLeft.value = Number(key) * 60
+  sleepTimer = setInterval(() => {
+    if (!playing.value) return
+    if (--sleepLeft.value <= 0) {
+      video.value?.pause()
+      stopSleep()
+      saveProgress()
+    }
+  }, 1000)
+}
+
+// ---------------- 弹幕 ----------------
 const danmakuItems = ref<DanmakuItem[]>([])
 const danmakuEpoch = ref(0)
 const danmakuDelays = new Map<number, number>()
@@ -155,8 +327,9 @@ async function runCustomButton() {
     runningCallback.value = false
   }
 }
+
 const rateOptions = computed(() =>
-  [0.75, 1, 1.25, 1.5, 2, 3].map((r) => ({ label: `${r}x${r === rate.value ? '  ✓' : ''}`, key: r })),
+  [0.5, 0.75, 1, 1.25, 1.5, 2, 3].map((r) => ({ label: `${r}x${r === rate.value ? '  ✓' : ''}`, key: r })),
 )
 
 function readDirectProgress(key: string): number {
@@ -181,7 +354,7 @@ function writeDirectProgress(key: string, sec: number) {
     const entries = Object.entries(map).sort((a, b) => (b[1]?.updatedAt ?? 0) - (a[1]?.updatedAt ?? 0)).slice(0, 50)
     localStorage.setItem(DIRECT_PROGRESS_KEY, JSON.stringify(Object.fromEntries(entries)))
   } catch {
-    // 忽略受限存储环境错误
+    /* ignore */
   }
 }
 
@@ -193,11 +366,60 @@ const cover = computed(() => {
   return b && u ? proxyImage(u, { origin: b.origin, cover: true }) : ''
 })
 
+const progressPct = computed(() => (duration.value > 0 ? Math.min(100, (position.value / duration.value) * 100) : 0))
+const bufferedPct = computed(() => (duration.value > 0 ? Math.min(100, (bufferedEnd.value / duration.value) * 100) : 0))
+
 function fmt(sec: number) {
   if (!isFinite(sec) || sec < 0) sec = 0
   const s = Math.floor(sec % 60)
-  const m = Math.floor(sec / 60)
-  return `${m}:${String(s).padStart(2, '0')}`
+  const m = Math.floor(sec / 60) % 60
+  const h = Math.floor(sec / 3600)
+  return `${h ? `${h}:` : ''}${String(m).padStart(h ? 2 : 1, '0')}:${String(s).padStart(2, '0')}`
+}
+
+function syncBuffered() {
+  const el = video.value
+  if (!el || !el.buffered.length) {
+    bufferedEnd.value = 0
+    return
+  }
+  const tNow = el.currentTime
+  let end = el.buffered.end(el.buffered.length - 1)
+  for (let i = 0; i < el.buffered.length; i++) {
+    if (el.buffered.start(i) <= tNow + 0.5 && el.buffered.end(i) >= tNow) {
+      end = el.buffered.end(i)
+      break
+    }
+  }
+  bufferedEnd.value = end
+}
+
+function updateMediaSession() {
+  if (unmounted || !('mediaSession' in navigator)) return
+  const title = isDirect.value
+    ? (directTitle.value || t('视频播放'))
+    : (episode.value?.title || book.value?.name || t('视频播放'))
+  const album = isDirect.value ? directSourceName.value : (book.value?.name || '')
+  const artist = isDirect.value ? '' : (book.value?.author || '')
+  claimMediaSession(
+    mediaOwner,
+    new MediaMetadata({
+      title,
+      artist,
+      album,
+      artwork: cover.value ? [{ src: new URL(cover.value, location.href).href }] : [],
+    }),
+    {
+      play: () => void play(),
+      pause: () => video.value?.pause(),
+      previoustrack: !isDirect.value && cur.value > 0 ? () => go(-1) : null,
+      nexttrack: !isDirect.value && cur.value < eps.value.length - 1 ? () => go(1) : null,
+      seekbackward: () => seekDelta(-10),
+      seekforward: () => seekDelta(10),
+      seekto: (d) => d.seekTime !== undefined && seekTo(d.seekTime),
+    },
+    playing.value ? 'playing' : 'paused',
+  )
 }
 
 // ---------------- 加载 ----------------
@@ -219,6 +441,7 @@ async function initChapterMode() {
     if (unmounted || controller.signal.aborted) return
     book.value = b
     eps.value = c.filter((x) => !x.isVolume)
+    loadSkipConfig(id)
     document.title = t('{0} - 短剧', [b.name])
     if (!eps.value.length) {
       error.value = t('没有剧集，请在详情页更新目录')
@@ -245,6 +468,8 @@ async function initDirectMode(token: string) {
   initLoad?.abort()
   activeMode = 'direct'
   activeBookId = 0
+  skipIntro.value = 0
+  skipOutro.value = 0
   loading.value = false
   await nextTick()
   if (unmounted) return
@@ -272,15 +497,20 @@ function resetPlayerState() {
   playing.value = false
   position.value = 0
   duration.value = 0
+  bufferedEnd.value = 0
   pendingSeek = 0
   resumeTarget = 0
   initialized = false
   mediaReady = false
   redirecting = false
   retried = false
+  outroSkipped = false
+  qualityLevels.value = []
+  selectedQuality.value = -1
   showEpisodes.value = false
   danmakuItems.value = []
   resetDanmakuTiming()
+  stopSleep()
 }
 
 onMounted(async () => {
@@ -309,6 +539,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('beforeunload', onBeforeUnload)
   cancelPress()
+  stopSleep()
   if (slideTimer) clearTimeout(slideTimer)
   if (suppressClickTimer) clearTimeout(suppressClickTimer)
   if (episodesScrollTimer) clearTimeout(episodesScrollTimer)
@@ -321,6 +552,7 @@ onBeforeUnmount(() => {
   media = undefined
   prev?.release()
   video.value?.pause()
+  releaseMediaSession(mediaOwner)
 })
 
 async function loadDirect(token: string, startMs?: number, refresh = false) {
@@ -328,10 +560,14 @@ async function loadDirect(token: string, startMs?: number, refresh = false) {
   if (unmounted || !el || !token) return
   initialized = true
   mediaReady = false
+  outroSkipped = false
   error.value = ''
   retried = refresh
   buffering.value = true
   duration.value = 0
+  bufferedEnd.value = 0
+  qualityLevels.value = []
+  selectedQuality.value = -1
   danmakuItems.value = []
   resetDanmakuTiming()
   mediaLoad?.abort()
@@ -356,10 +592,14 @@ async function loadDirect(token: string, startMs?: number, refresh = false) {
     resumeTarget = nextResumeSec
     position.value = nextResumeSec
     pendingSeek = nextResumeSec
+    updateMediaSession()
     const playback = await attachDirectMedia(el, {
       info,
       startPosition: pendingSeek,
       onFatalError: onVideoError,
+      onLevelsChanged: (levels) => {
+        if (!unmounted && !controller.signal.aborted) qualityLevels.value = levels
+      },
       signal: controller.signal,
     })
     if (unmounted || controller.signal.aborted) return playback.release()
@@ -378,10 +618,12 @@ async function load(i: number, startMs = 0, refresh = false) {
   if (switching) saveProgress()
   initialized = true
   mediaReady = false
+  outroSkipped = false
+  const effectiveStartMs = startMs === 0 && !refresh && skipIntro.value > 0 ? skipIntro.value * 1000 : startMs
   const nextResumeSec = switching
-    ? Math.max(0, startMs / 1000)
-    : startMs > 0
-      ? startMs / 1000
+    ? Math.max(0, effectiveStartMs / 1000)
+    : effectiveStartMs > 0
+      ? effectiveStartMs / 1000
       : refresh
         ? Math.max(resumeTarget, position.value)
         : 0
@@ -392,7 +634,10 @@ async function load(i: number, startMs = 0, refresh = false) {
   resumeTarget = nextResumeSec
   position.value = nextResumeSec
   duration.value = 0
+  bufferedEnd.value = 0
   pendingSeek = nextResumeSec
+  qualityLevels.value = []
+  selectedQuality.value = -1
   danmakuItems.value = []
   resetDanmakuTiming()
   mediaLoad?.abort()
@@ -402,6 +647,7 @@ async function load(i: number, startMs = 0, refresh = false) {
   media = undefined
   prev?.release()
   el.pause()
+  updateMediaSession()
   try {
     const targetBookId = activeBookId || bookId.value
     const result = await attachChapterMedia(el, {
@@ -411,6 +657,9 @@ async function load(i: number, startMs = 0, refresh = false) {
       expectedMode: 'video',
       startPosition: pendingSeek,
       onFatalError: onVideoError,
+      onLevelsChanged: (levels) => {
+        if (!unmounted && !controller.signal.aborted) qualityLevels.value = levels
+      },
       signal: controller.signal,
     })
     if (result.redirected) {
@@ -443,6 +692,12 @@ async function load(i: number, startMs = 0, refresh = false) {
   }
 }
 
+function manualRefresh() {
+  const resumeMs = Math.round(Math.max(position.value, resumeTarget) * 1000)
+  if (isDirect.value) void loadDirect(directToken.value, resumeMs, true)
+  else void load(cur.value, resumeMs, true)
+}
+
 function applyPendingSeek(el: HTMLVideoElement, allowResetAtEnd = false) {
   if (pendingSeek <= 0) return
   const dur = el.duration
@@ -463,7 +718,6 @@ function applyPendingSeek(el: HTMLVideoElement, allowResetAtEnd = false) {
     resumeTarget = 0
     position.value = 0
   } else {
-    // 重新解析或 HLS 时长尚未完全展开时，不清零已保存的恢复进度。
     el.currentTime = Math.max(0, dur - 1)
   }
 }
@@ -472,19 +726,19 @@ function onLoadedMetadata() {
   const el = video.value
   if (unmounted || !el || mediaLoad?.signal.aborted) return
   el.playbackRate = boosting.value ? boostRate() : rate.value
+  el.volume = volume.value
   updateOrientation()
   duration.value = Number.isFinite(el.duration) ? el.duration : 0
   applyPendingSeek(el, true)
+  syncBuffered()
   mediaReady = true
   buffering.value = false
+  updateMediaSession()
+  updateMediaSessionPosition(mediaOwner, { duration: duration.value, playbackRate: el.playbackRate, position: el.currentTime })
   play()
   prefetchNext()
 }
 
-/**
- * 提前获取下一集的播放地址：有的书源（如番茄短剧）要等后台解密转码才返回地址，
- * 提前请求让后台先处理，滑到下一集时不用等待（服务器会合并同一集的重复请求）
- */
 const prefetched = new Set<number>()
 function prefetchNext() {
   if (activeMode !== 'chapter') return
@@ -504,7 +758,6 @@ function onVideoError(err?: PlaybackError) {
   position.value = resumeSec
   resumeTarget = resumeSec
   const playbackErr = err ?? classifyMediaElementError(el, media)
-  // 复用单次自动恢复：票据过期仅换票据，其余可恢复错误（且服务端尚未刷新过）重新向书源解析一次并保留进度。
   if (ticketExpired || (!retried && playbackErr.recoverable && !playbackErr.refreshed)) {
     if (isDirect.value) loadDirect(directToken.value, Math.round(resumeSec * 1000), !ticketExpired)
     else load(cur.value, Math.round(resumeSec * 1000), !ticketExpired)
@@ -520,13 +773,16 @@ function onVideoError(err?: PlaybackError) {
 
 function onPause() {
   playing.value = false
+  updateMediaSessionState(mediaOwner, 'paused')
   clearHideTimer()
   controlsHidden.value = false
   if (!unmounted && mediaReady) saveProgress()
 }
 
 function onPlay() {
+  audioPlayer.pauseIfPlaying()
   playing.value = true
+  updateMediaSessionState(mediaOwner, 'playing')
   scheduleHideControls()
 }
 
@@ -537,7 +793,6 @@ async function play() {
     await el.play()
   } catch (e: any) {
     if (e?.name === 'NotAllowedError') {
-      // 浏览器不允许有声自动播放：先静音播放，点一下取消静音
       el.muted = true
       muted.value = true
       el.play().catch(() => {})
@@ -554,12 +809,35 @@ function toggle() {
     if (!el.paused) return
   }
   if (error.value) {
-    const resumeMs = Math.round(Math.max(position.value, resumeTarget) * 1000)
-    if (isDirect.value) return loadDirect(directToken.value, resumeMs, true)
-    return load(cur.value, resumeMs, true)
+    manualRefresh()
+    return
   }
   if (el.paused) play()
   else el.pause()
+}
+
+function toggleMute() {
+  const el = video.value
+  if (!el) return
+  el.muted = !el.muted
+  muted.value = el.muted
+}
+
+function onVolumeInput(e: Event) {
+  const v = Number((e.target as HTMLInputElement).value)
+  if (!Number.isFinite(v)) return
+  volume.value = Math.max(0, Math.min(1, v))
+  if (video.value) {
+    video.value.volume = volume.value
+    if (volume.value > 0 && video.value.muted) {
+      video.value.muted = false
+      muted.value = false
+    } else if (volume.value === 0) {
+      video.value.muted = true
+      muted.value = true
+    }
+  }
+  try { localStorage.setItem(VOL_KEY, String(volume.value)) } catch {}
 }
 
 function onTimeUpdate() {
@@ -578,6 +856,31 @@ function onTimeUpdate() {
     if (el.currentTime > 0) resumeTarget = el.currentTime
   }
   if (Number.isFinite(el.duration) && el.duration && el.duration !== duration.value) duration.value = el.duration
+  syncBuffered()
+  if (Date.now() - lastPosSync > 2000) {
+    lastPosSync = Date.now()
+    updateMediaSessionPosition(mediaOwner, { duration: duration.value, playbackRate: el.playbackRate, position: el.currentTime })
+  }
+  // 跳过片尾：确保总时长显著大于片头+片尾，防止短视频陷入死循环切集
+  if (
+    !isDirect.value &&
+    skipOutro.value > 0 &&
+    !outroSkipped &&
+    playing.value &&
+    !draggingBar.value &&
+    duration.value > skipIntro.value + skipOutro.value + 5 &&
+    el.currentTime >= duration.value - skipOutro.value
+  ) {
+    outroSkipped = true
+    if (sleepMode.value === 'chapter') {
+      el.pause()
+      stopSleep()
+      saveProgress()
+    } else if (autoNext.value && cur.value < eps.value.length - 1) {
+      go(1)
+    }
+    return
+  }
   if (Date.now() - lastSave > 10_000 && playing.value) saveProgress()
 }
 
@@ -600,7 +903,17 @@ function onBuffering(v: boolean) {
 
 function onEnded() {
   playing.value = false
+  updateMediaSessionState(mediaOwner, 'paused')
   if (isDirect.value) return
+  if (sleepMode.value === 'chapter') {
+    stopSleep()
+    saveProgress()
+    return
+  }
+  if (!autoNext.value) {
+    saveProgress()
+    return
+  }
   if (cur.value < eps.value.length - 1) go(1)
   else message.info(t('已经是最后一集了'))
 }
@@ -608,6 +921,7 @@ function onEnded() {
 watch(rate, (r) => {
   if (video.value && !boosting.value) video.value.playbackRate = r
   localStorage.setItem(RATE_KEY, String(r))
+  updateMediaSessionPosition(mediaOwner, { duration: duration.value, playbackRate: r, position: position.value })
 })
 
 // ---------------- 上下滑动切换剧集 ----------------
@@ -615,12 +929,9 @@ watch(rate, (r) => {
 const stage = ref<HTMLElement | null>(null)
 const dragY = ref(0)
 const animating = ref(false)
-/** 滑动动画：-1 上一集，1 下一集 */
 const sliding = ref(0)
 
 const trackStyle = computed(() => {
-  // 播放区域的高度（播放页铺满窗口）。直接按窗口尺寸计算，不读页面元素的高度：
-  // 窗口尺寸变化（转屏、iOS 浏览器工具栏伸缩）的瞬间页面还没重新排版，读到的是旧高度，画面会偏
   const h = winSize.value.h
   const offset = -h + dragY.value - sliding.value * h
   return {
@@ -675,7 +986,6 @@ function onTouchMove(e: TouchEvent) {
   if (animating.value || !tracking) return
   let dy = e.touches[0].clientY - touchY
   if (Math.abs(dy) > 8) touchMoved = true
-  // 第一集 / 最后一集时增加阻力
   if ((dy > 0 && cur.value === 0) || (dy < 0 && cur.value === eps.value.length - 1)) dy /= 3
   dragY.value = dy
 }
@@ -692,19 +1002,17 @@ function onTouchEnd() {
 }
 
 function onClickVideo(e: MouseEvent) {
-  // 滑动、长按倍速之后浏览器仍会触发一次点击
   if (touchMoved || suppressClick) {
     touchMoved = false
     suppressClick = false
     return
   }
-  // 竖屏短剧保持单击即暂停/播放；静音或报错时单击直接响应
-  if (!isWideMode.value || muted.value || error.value) {
+  if (muted.value || error.value) {
     toggle()
     return
   }
   const now = Date.now()
-  if (now - lastTap.t < 260 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 48) {
+  if (now - lastTap.t < 250 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 52) {
     if (tapClickTimer) {
       clearTimeout(tapClickTimer)
       tapClickTimer = null
@@ -716,7 +1024,7 @@ function onClickVideo(e: MouseEvent) {
     else if (ratio > 0.72) seekDelta(10)
     else {
       toggle()
-      revealControls()
+      if (isWideMode.value) revealControls()
     }
     return
   }
@@ -725,20 +1033,23 @@ function onClickVideo(e: MouseEvent) {
   tapClickTimer = setTimeout(() => {
     tapClickTimer = null
     if (unmounted) return
-    controlsHidden.value = !controlsHidden.value
-    if (!controlsHidden.value) scheduleHideControls()
-    else clearHideTimer()
-  }, 240)
+    if (!isWideMode.value) {
+      toggle()
+    } else {
+      controlsHidden.value = !controlsHidden.value
+      if (!controlsHidden.value) scheduleHideControls()
+      else clearHideTimer()
+    }
+  }, 220)
 }
 
-// ---------------- 长按倍速（与抖音相同：按住 2 倍速，松开恢复） ----------------
+// ---------------- 长按倍速 ----------------
 
 const boosting = ref(false)
 let pressTimer: ReturnType<typeof setTimeout> | null = null
 let pressX = 0
 let pressY = 0
 let suppressClick = false
-/** 长按时的倍速：平时不到 2 倍用 2 倍，已经 2 倍及以上再快一档 */
 const boostRate = () => (rate.value < 2 ? 2 : 3)
 
 function onPressStart(e: PointerEvent) {
@@ -757,7 +1068,6 @@ function onPressStart(e: PointerEvent) {
 }
 
 function onPressMove(e: PointerEvent) {
-  // 移动了就是在滑动切集，不是长按
   if (pressTimer && Math.hypot(e.clientX - pressX, e.clientY - pressY) > 10) cancelPress()
 }
 
@@ -779,14 +1089,9 @@ function cancelPress() {
   pressTimer = null
 }
 
-// ---------------- 横屏视频 ----------------
+// ---------------- 横屏视频与全屏 ----------------
 
-/** 当前视频是横屏的（宽大于高） */
 const isLandscape = ref(false)
-/**
- * 视频尺寸变化时重新判断。iOS Safari 播放 m3u8 时，读取到视频信息那一刻往往还不知道画面尺寸（为 0），
- * 要等到 resize 事件才有，只在 loadedmetadata 判断会认不出横屏视频
- */
 function updateOrientation() {
   const el = video.value
   if (el?.videoWidth && el.videoHeight) isLandscape.value = el.videoWidth > el.videoHeight * 1.05
@@ -794,12 +1099,11 @@ function updateOrientation() {
 const isFullscreen = ref(false)
 const watchEl = ref<HTMLElement | null>(null)
 
-/** iPhone / iPad（iPadOS 的 Safari 会伪装成 Mac） */
 const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
 const pipSupported = typeof document !== 'undefined' && !!document.pictureInPictureEnabled && !isIOS
 const isWideMode = computed(() => isLandscape.value || isFullscreen.value || isDirect.value)
 const overlayHidden = computed(
-  () => controlsHidden.value && isWideMode.value && playing.value && !buffering.value && !error.value && !showEpisodes.value && !draggingBar.value && !boosting.value,
+  () => controlsHidden.value && isWideMode.value && playing.value && !buffering.value && !error.value && !showEpisodes.value && !showSkipModal.value && !draggingBar.value && !boosting.value,
 )
 
 function clearHideTimer() {
@@ -811,10 +1115,10 @@ function clearHideTimer() {
 
 function scheduleHideControls() {
   clearHideTimer()
-  if (!isWideMode.value || !playing.value || showEpisodes.value || draggingBar.value) return
+  if (!isWideMode.value || !playing.value || showEpisodes.value || showSkipModal.value || draggingBar.value) return
   hideControlsTimer = setTimeout(() => {
     hideControlsTimer = null
-    if (!unmounted && isWideMode.value && playing.value && !showEpisodes.value && !draggingBar.value) {
+    if (!unmounted && isWideMode.value && playing.value && !showEpisodes.value && !showSkipModal.value && !draggingBar.value) {
       controlsHidden.value = true
     }
   }, 3500)
@@ -846,21 +1150,24 @@ function showSeekHint(text: string) {
   }, 900)
 }
 
-function seekDelta(sec: number) {
+function seekTo(sec: number) {
   const el = video.value
-  if (!el) return
-  if (mediaReady) {
+  const clamped = Math.max(0, Math.min((el?.duration || duration.value || Infinity) - 0.5, sec))
+  position.value = clamped
+  resumeTarget = clamped
+  if (mediaReady && el) {
     pendingSeek = 0
-    const next = Math.max(0, Math.min((el.duration || Infinity) - 0.5, el.currentTime + sec))
-    el.currentTime = next
-    position.value = next
-    resumeTarget = next
+    el.currentTime = clamped
     resetDanmakuTiming()
+    updateMediaSessionPosition(mediaOwner, { duration: duration.value, playbackRate: el.playbackRate, position: clamped })
   } else {
-    position.value = Math.max(0, position.value + sec)
-    pendingSeek = position.value
-    resumeTarget = position.value
+    pendingSeek = clamped
   }
+}
+
+function seekDelta(sec: number) {
+  const base = mediaReady && video.value ? video.value.currentTime : position.value
+  seekTo(base + sec)
   showSeekHint(sec > 0 ? `+${sec}s` : `${sec}s`)
   if (isWideMode.value) revealControls()
 }
@@ -868,11 +1175,8 @@ function seekDelta(sec: number) {
 function togglePip() {
   const el = video.value as (HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> }) | null
   if (!el || !pipSupported) return
-  if (document.pictureInPictureElement) {
-    document.exitPictureInPicture?.().catch(() => {})
-  } else {
-    el.requestPictureInPicture?.().catch(() => {})
-  }
+  if (document.pictureInPictureElement) document.exitPictureInPicture?.().catch(() => {})
+  else el.requestPictureInPicture?.().catch(() => {})
 }
 
 function toggleFullscreen() {
@@ -883,8 +1187,6 @@ function toggleFullscreen() {
     document.exitFullscreen().catch(() => {})
     return
   }
-  // iOS：iPhone 不支持网页元素全屏、网页也隐藏不了浏览器栏，直接用系统播放器全屏
-  // （横屏跟随手机的实际方向）。必须在点击时同步调用，中间不能有 await，否则会被拒绝
   if (isIOS && v.webkitEnterFullscreen) {
     v.webkitEnterFullscreen()
     return
@@ -892,7 +1194,6 @@ function toggleFullscreen() {
   if (el.requestFullscreen) {
     el.requestFullscreen()
       .then(() => {
-        // 横屏视频全屏时转为横屏（Android Chrome 支持；不支持时忽略）
         const orientation = screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void> }
         if (isLandscape.value) orientation.lock?.('landscape').catch(() => {})
       })
@@ -902,7 +1203,6 @@ function toggleFullscreen() {
   v.webkitEnterFullscreen?.()
 }
 
-/** 窗口尺寸（播放区域高度按它计算） */
 const winSize = ref({ w: window.innerWidth, h: window.innerHeight })
 function onWinResize() {
   winSize.value = { w: window.innerWidth, h: window.innerHeight }
@@ -923,10 +1223,11 @@ onBeforeUnmount(() => {
 let wheelAcc = 0
 let wheelLock = 0
 function onWheel(e: WheelEvent) {
-  if (isDirect.value || showEpisodes.value) return
+  // 横屏/宽屏/直链视频禁止滚轮误切集，仅竖屏短剧流保留滚轮切集
+  if (isDirect.value || showEpisodes.value || showSkipModal.value || isWideMode.value) return
   if (Date.now() < wheelLock) return
   wheelAcc += e.deltaY
-  if (Math.abs(wheelAcc) > 60) {
+  if (Math.abs(wheelAcc) > 80) {
     go(wheelAcc > 0 ? 1 : -1)
     wheelAcc = 0
     wheelLock = Date.now() + 700
@@ -934,8 +1235,8 @@ function onWheel(e: WheelEvent) {
 }
 
 function onKey(e: KeyboardEvent) {
-  const t = e.target as HTMLElement
-  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
+  const target = e.target as HTMLElement
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return
   if (!isDirect.value && (e.key === 'ArrowDown' || e.key === 'j')) go(1)
   else if (!isDirect.value && (e.key === 'ArrowUp' || e.key === 'k')) go(-1)
   else if (e.key === ' ') {
@@ -944,59 +1245,50 @@ function onKey(e: KeyboardEvent) {
   } else if (e.key === 'f' || e.key === 'F') {
     toggleFullscreen()
   } else if (e.key === 'm' || e.key === 'M') {
-    if (video.value) {
-      video.value.muted = !video.value.muted
-      muted.value = video.value.muted
-    }
+    toggleMute()
   } else if (e.key === 'ArrowRight' && video.value) {
-    seekDelta(5)
+    seekDelta(10)
   } else if (e.key === 'ArrowLeft' && video.value) {
-    seekDelta(-5)
-  }
-  else return
+    seekDelta(-10)
+  } else return
   e.preventDefault()
 }
 
-// ---------------- 进度条 ----------------
+// ---------------- 原生可访问进度条 ----------------
 
 const draggingBar = ref(false)
-const bar = ref<HTMLElement | null>(null)
-function barRatio(e: PointerEvent) {
-  const r = bar.value!.getBoundingClientRect()
-  const v = (e.clientX - r.left) / r.width
-  return Math.max(0, Math.min(1, v))
-}
-function onBarDown(e: PointerEvent) {
-  if (!duration.value) return
+function onRangeInput(e: Event) {
+  const v = Number((e.target as HTMLInputElement).value)
+  if (!Number.isFinite(v)) return
   draggingBar.value = true
-  ;(e.target as HTMLElement).setPointerCapture(e.pointerId)
-  position.value = barRatio(e) * duration.value
+  position.value = v
 }
-function onBarMove(e: PointerEvent) {
-  if (draggingBar.value) position.value = barRatio(e) * duration.value
-}
-function onBarUp() {
-  if (!draggingBar.value) return
+function onRangeChange(e: Event) {
+  const v = Number((e.target as HTMLInputElement).value)
   draggingBar.value = false
-  resumeTarget = position.value
-  if (mediaReady && video.value) {
-    pendingSeek = 0
-    video.value.currentTime = position.value
-    resetDanmakuTiming()
-  } else {
-    pendingSeek = position.value
-  }
+  if (Number.isFinite(v)) seekTo(v)
 }
 
-// ---------------- 选集 ----------------
+// ---------------- 选集（支持搜索、正/倒序、宫格/列表视图、定位当前） ----------------
 
 const showEpisodes = ref(false)
-const epGrid = ref<HTMLElement | null>(null)
-/** 打开选集时滚动到当前集（放在可视区域中间） */
+const epFilter = ref('')
+const epReverse = ref(false)
+const epListView = ref(false)
+const epContainer = ref<HTMLElement | null>(null)
+
+const displayedEps = computed(() => {
+  const q = epFilter.value.trim().toLowerCase()
+  const base = eps.value.map((chapter, idx) => ({ chapter, idx }))
+  const ordered = epReverse.value ? [...base].reverse() : base
+  if (!q) return ordered
+  return ordered.filter(({ chapter, idx }) => chapter.title.toLowerCase().includes(q) || String(idx + 1).includes(q))
+})
+
 function scrollToCurrentEpisode() {
-  epGrid.value?.querySelector<HTMLElement>('.ep-item.active')?.scrollIntoView({ block: 'center' })
+  epContainer.value?.querySelector<HTMLElement>('.ep-active')?.scrollIntoView({ block: 'center', behavior: 'smooth' })
 }
-// 内容渲染出来就滚动，不等弹出动画结束（动画事件在部分设备上不可靠）
+
 watch(showEpisodes, async (v) => {
   if (!v) return
   await nextTick()
@@ -1007,10 +1299,12 @@ watch(showEpisodes, async (v) => {
     if (!unmounted) scrollToCurrentEpisode()
   }, 50)
 })
+
 function pick(i: number) {
   showEpisodes.value = false
   if (i !== cur.value) load(i, 0)
 }
+
 function epLabel(c: Chapter, i: number) {
   const m = c.title.match(/(\d+)/)
   return m && c.title.length <= 12 ? m[1] : String(i + 1)
@@ -1068,7 +1362,6 @@ function back() {
       @touchcancel="onTouchEnd"
     >
       <div class="track" :style="trackStyle">
-        <!-- 上一集 / 下一集只显示封面，切换后加载视频 -->
         <div class="slide">
           <div v-if="eps[cur - 1]" class="poster" :style="cover ? { backgroundImage: `url(${cover})` } : {}">
             <span>{{ eps[cur - 1].title }}</span>
@@ -1078,6 +1371,7 @@ function back() {
           <video
             ref="video"
             class="video"
+            :class="{ cover: fillCover }"
             playsinline
             webkit-playsinline
             preload="auto"
@@ -1093,6 +1387,7 @@ function back() {
             @resize="updateOrientation"
             @loadeddata="updateOrientation"
             @timeupdate="onTimeUpdate"
+            @progress="syncBuffered"
             @durationchange="onDurationChange"
             @play="onPlay"
             @playing="onBuffering(false)"
@@ -1136,44 +1431,76 @@ function back() {
 
       <!-- 顶部 -->
       <div class="top" :class="{ hidden: overlayHidden }">
-        <button type="button" class="round" :title="t('返回')" :aria-label="t('返回')" @click="back"><n-icon :component="ArrowBackOutline" size="22" /></button>
+        <button type="button" class="round" :title="t('返回')" :aria-label="t('返回')" @click="back">
+          <n-icon :component="ArrowBackOutline" size="22" />
+        </button>
+        <div class="top-right">
+          <button type="button" class="round" :title="t('重新解析播放地址')" :aria-label="t('重新解析播放地址')" @click="manualRefresh">
+            <n-icon :component="RefreshOutline" size="19" />
+          </button>
+          <button
+            type="button"
+            class="round"
+            :class="{ active: fillCover }"
+            :title="fillCover ? t('画面：铺满（点击切换适应）') : t('画面：适应（点击切换铺满）')"
+            :aria-label="fillCover ? t('画面：铺满') : t('画面：适应')"
+            :aria-pressed="fillCover"
+            @click="fillCover = !fillCover"
+          >
+            <n-icon :component="ScanOutline" size="19" />
+          </button>
+        </div>
       </div>
 
       <!-- 右侧操作 -->
       <div class="actions" :class="{ hidden: overlayHidden }">
-        <button v-if="muted" type="button" class="act" :title="t('取消静音')" :aria-label="t('取消静音')" @click="toggle">
-          <n-icon :component="VolumeMuteOutline" size="28" /><span>{{ t('静音中') }}</span>
-        </button>
         <button v-if="!isDirect && eps.length > 1" type="button" class="act desktop-only" :disabled="cur <= 0" :title="t('上一集')" :aria-label="t('上一集')" @click="go(-1)">
           <n-icon :component="PlaySkipBack" size="24" /><span>{{ t('上一集') }}</span>
         </button>
         <button v-if="!isDirect && eps.length > 1" type="button" class="act desktop-only" :disabled="cur >= eps.length - 1" :title="t('下一集')" :aria-label="t('下一集')" @click="go(1)">
           <n-icon :component="PlaySkipForward" size="24" /><span>{{ t('下一集') }}</span>
         </button>
-        <button v-if="pipSupported" type="button" class="act" :title="t('画中画')" :aria-label="t('画中画')" @click="togglePip">
-          <n-icon :component="CopyOutline" size="26" /><span>{{ isPip ? t('退出画中画') : t('画中画') }}</span>
+        <button v-if="!isDirect" type="button" class="act" :class="{ on: autoNext }" :aria-pressed="autoNext" :title="autoNext ? t('自动连播：开') : t('自动连播：关')" :aria-label="autoNext ? t('自动连播：开') : t('自动连播：关')" @click="autoNext = !autoNext">
+          <n-icon :component="RepeatOutline" size="24" /><span>{{ autoNext ? t('连播开') : t('连播关') }}</span>
         </button>
-        <button v-if="isLandscape || isFullscreen || isDirect" type="button" class="act" :title="isFullscreen ? t('退出全屏') : t('全屏（横屏播放）')" :aria-label="isFullscreen ? t('退出全屏') : t('全屏（横屏播放）')" @click="toggleFullscreen">
-          <n-icon :component="isFullscreen ? ContractOutline : ExpandOutline" size="28" /><span>{{ isFullscreen ? t('退出') : t('全屏') }}</span>
+        <button v-if="!isDirect" type="button" class="act" :class="{ on: skipIntro > 0 || skipOutro > 0 }" :title="t('跳过片头 / 片尾')" :aria-label="t('跳过片头 / 片尾')" @click="openSkipModal">
+          <n-icon :component="OptionsOutline" size="24" />
+          <span>{{ skipIntro > 0 || skipOutro > 0 ? `${skipIntro}/${skipOutro}s` : t('片头尾') }}</span>
+        </button>
+        <n-dropdown :options="sleepOptions" trigger="click" placement="left" @select="onSleep">
+          <button type="button" class="act" :class="{ on: sleepMode !== 'off' }" :title="t('定时关闭')" :aria-label="t('定时关闭')">
+            <n-icon :component="TimerOutline" size="24" /><span>{{ sleepText }}</span>
+          </button>
+        </n-dropdown>
+        <n-dropdown v-if="qualityLevels.length > 1" :options="qualityOptions" trigger="click" placement="left" @select="onSelectQuality">
+          <button type="button" class="act" :class="{ on: selectedQuality >= 0 }" :title="t('清晰度')" :aria-label="t('清晰度')">
+            <n-icon :component="TvOutline" size="24" /><span>{{ qualityLabel }}</span>
+          </button>
+        </n-dropdown>
+        <button v-if="pipSupported" type="button" class="act" :title="t('画中画')" :aria-label="t('画中画')" @click="togglePip">
+          <n-icon :component="CopyOutline" size="24" /><span>{{ isPip ? t('退出') : t('画中画') }}</span>
+        </button>
+        <button type="button" class="act" :title="isFullscreen ? t('退出全屏') : t('全屏')" :aria-label="isFullscreen ? t('退出全屏') : t('全屏')" @click="toggleFullscreen">
+          <n-icon :component="isFullscreen ? ContractOutline : ExpandOutline" size="25" /><span>{{ isFullscreen ? t('退出') : t('全屏') }}</span>
         </button>
         <button v-if="!isDirect && danmakuItems.length" type="button" class="act" :title="danmakuEnabled ? t('关闭弹幕') : t('开启弹幕')" :aria-label="danmakuEnabled ? t('关闭弹幕') : t('开启弹幕')" @click="danmakuEnabled = !danmakuEnabled">
-          <n-icon :component="ChatbubbleEllipsesOutline" size="28" :style="{ opacity: danmakuEnabled ? 1 : 0.45 }" />
+          <n-icon :component="ChatbubbleEllipsesOutline" size="25" :style="{ opacity: danmakuEnabled ? 1 : 0.45 }" />
           <span>{{ danmakuEnabled ? t('弹幕开') : t('弹幕关') }}</span>
         </button>
         <button v-if="!isDirect && book?.hasCustomButton" type="button" class="act" :title="t('书源功能')" :aria-label="t('书源功能')" :disabled="runningCallback" @click="runCustomButton">
-          <n-icon :component="ExtensionPuzzleOutline" size="28" /><span>{{ t('扩展') }}</span>
+          <n-icon :component="ExtensionPuzzleOutline" size="25" /><span>{{ t('扩展') }}</span>
         </button>
         <button v-if="!isDirect" type="button" class="act" :title="t('选集')" :aria-label="t('选集')" @click="showEpisodes = true">
-          <n-icon :component="AlbumsOutline" size="28" /><span>{{ t('选集') }}</span>
+          <n-icon :component="AlbumsOutline" size="25" /><span>{{ t('选集') }}</span>
         </button>
         <n-dropdown :options="rateOptions" trigger="click" placement="left" @select="(k: number) => (rate = k)">
           <button type="button" class="act" :title="t('倍速')" :aria-label="t('倍速')">
-            <n-icon :component="SpeedometerOutline" size="28" /><span>{{ rate }}x</span>
+            <n-icon :component="SpeedometerOutline" size="25" /><span>{{ rate }}x</span>
           </button>
         </n-dropdown>
       </div>
 
-      <!-- 底部信息和进度 -->
+      <!-- 底部信息和控制栏 -->
       <div class="bottom" :class="{ hidden: overlayHidden }">
         <div class="name">{{ isDirect ? (directTitle || t('视频播放')) : book?.name }}</div>
         <div v-if="isDirect ? !!directSourceName : true" class="ep">
@@ -1181,39 +1508,100 @@ function back() {
           <template v-else>{{ episode?.title }}<span v-if="eps.length" class="count"> {{ t('· 第 {0} 集 / 共 {1} 集', [cur + 1, eps.length]) }}</span></template>
         </div>
         <div v-if="!isDirect && (book?.customIntro || book?.intro)" class="intro">{{ book?.customIntro || book?.intro }}</div>
-        <div v-if="duration > 0" class="time-row">
-          <span>{{ fmt(position) }}</span>
-          <span>{{ fmt(duration) }}</span>
+
+        <div class="seek-box" @touchstart.stop @touchmove.stop @touchend.stop>
+          <div class="seek-track">
+            <div class="seek-buf" :style="{ width: `${bufferedPct}%` }" />
+            <div class="seek-fill" :style="{ width: `${progressPct}%` }" />
+          </div>
+          <input
+            type="range"
+            class="seek-range"
+            :min="0"
+            :max="Math.max(duration, 1)"
+            :step="0.5"
+            :value="position"
+            :disabled="!duration"
+            :aria-label="t('播放进度')"
+            :aria-valuetext="`${fmt(position)} / ${fmt(duration)}`"
+            @input="onRangeInput"
+            @change="onRangeChange"
+          />
         </div>
-        <div
-          ref="bar"
-          class="bar"
-          :class="{ active: draggingBar }"
-          @pointerdown="onBarDown"
-          @pointermove="onBarMove"
-          @pointerup="onBarUp"
-          @pointercancel="onBarUp"
-          @touchstart.stop
-          @touchmove.stop
-          @touchend.stop
-        >
-          <div class="bar-fill" :style="{ width: duration ? `${(position / duration) * 100}%` : '0' }" />
+
+        <div class="ctl-row" @touchstart.stop @touchmove.stop @touchend.stop>
+          <button type="button" class="mini-btn" :title="playing ? t('暂停') : t('播放')" :aria-label="playing ? t('暂停') : t('播放')" @click="toggle">
+            <n-icon :component="playing ? Pause : Play" size="18" />
+          </button>
+          <button type="button" class="mini-btn text" :title="t('快退 10 秒')" :aria-label="t('快退 10 秒')" @click="seekDelta(-10)">-10s</button>
+          <button type="button" class="mini-btn text" :title="t('快进 10 秒')" :aria-label="t('快进 10 秒')" @click="seekDelta(10)">+10s</button>
+          <span class="time-text">{{ fmt(position) }} / {{ duration ? fmt(duration) : '--:--' }}</span>
+          <div class="vol-group">
+            <button type="button" class="mini-btn" :title="muted ? t('取消静音') : t('静音')" :aria-label="muted ? t('取消静音') : t('静音')" @click="toggleMute">
+              <n-icon :component="muted || volume === 0 ? VolumeMuteOutline : VolumeHighOutline" size="18" />
+            </button>
+            <input
+              type="range"
+              class="vol-range desktop-only"
+              min="0"
+              max="1"
+              step="0.05"
+              :value="muted ? 0 : volume"
+              :aria-label="t('音量')"
+              @input="onVolumeInput"
+            />
+          </div>
         </div>
+
         <div v-if="draggingBar" class="drag-time">{{ fmt(position) }} / {{ fmt(duration) }}</div>
       </div>
     </div>
 
-    <n-drawer v-if="!isDirect" v-model:show="showEpisodes" placement="bottom" height="60%" :auto-focus="false">
+    <n-modal v-model:show="showSkipModal" preset="card" :title="t('跳过片头 / 片尾')" style="width: 360px; max-width: calc(100vw - 24px)">
+      <p class="muted small" style="margin: 0 0 12px">{{ t('仅对当前剧集生效；切集时自动跳过片头，接近结尾时自动切到下一集。') }}</p>
+      <div class="skip-row">
+        <span>{{ t('跳过片头（秒）') }}</span>
+        <n-input-number v-model:value="skipIntroDraft" :min="0" :max="300" :step="5" size="small" style="width: 120px" />
+      </div>
+      <div class="skip-row">
+        <span>{{ t('跳过片尾（秒）') }}</span>
+        <n-input-number v-model:value="skipOutroDraft" :min="0" :max="300" :step="5" size="small" style="width: 120px" />
+      </div>
+      <template #footer>
+        <n-space justify="space-between" align="center">
+          <n-button size="small" quaternary :disabled="skipIntro === 0 && skipOutro === 0 && skipIntroDraft === 0 && skipOutroDraft === 0" @click="clearSkipModal">{{ t('清除') }}</n-button>
+          <n-space>
+            <n-button size="small" @click="showSkipModal = false">{{ t('取消') }}</n-button>
+            <n-button size="small" type="primary" @click="applySkipModal">{{ t('保存') }}</n-button>
+          </n-space>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <n-drawer v-if="!isDirect" v-model:show="showEpisodes" placement="bottom" height="65%" :auto-focus="false">
       <n-drawer-content :title="t('选集 · 共 {0} 集', [eps.length])" :native-scrollbar="false">
-        <div ref="epGrid" class="ep-grid">
+        <div class="ep-toolbar">
+          <n-input v-model:value="epFilter" size="small" :placeholder="t('搜索剧集')" clearable style="flex: 1" />
+          <n-button size="small" quaternary :title="t('定位当前集')" @click="scrollToCurrentEpisode">
+            <template #icon><n-icon :component="LocateOutline" /></template>
+          </n-button>
+          <n-button size="small" quaternary :title="epReverse ? t('切回正序') : t('切换倒序')" @click="epReverse = !epReverse">
+            <template #icon><n-icon :component="SwapVerticalOutline" /></template>
+            {{ epReverse ? t('倒序') : t('正序') }}
+          </n-button>
+          <n-button size="small" quaternary :title="epListView ? t('切换宫格视图') : t('切换列表视图')" @click="epListView = !epListView">
+            <template #icon><n-icon :component="epListView ? GridOutline : ListOutline" /></template>
+          </n-button>
+        </div>
+        <div ref="epContainer" :class="epListView ? 'ep-list' : 'ep-grid'">
           <button
-            v-for="(c, i) in eps"
-            :key="c.index"
-            class="ep-item"
-            :class="{ active: i === cur }"
-            :title="c.title"
-            @click="pick(i)"
-          >{{ epLabel(c, i) }}</button>
+            v-for="{ chapter, idx } in displayedEps"
+            :key="chapter.index"
+            type="button"
+            :class="[epListView ? 'ep-row' : 'ep-item', { active: idx === cur, 'ep-active': idx === cur }]"
+            :title="chapter.title"
+            @click="pick(idx)"
+          >{{ epListView ? chapter.title : epLabel(chapter, idx) }}</button>
         </div>
       </n-drawer-content>
     </n-drawer>
@@ -1231,7 +1619,6 @@ function back() {
   -webkit-user-select: none;
 }
 
-/* 竖屏短剧：宽屏上按 9:16 居中 */
 .stage {
   position: relative;
   height: 100%;
@@ -1241,7 +1628,6 @@ function back() {
   touch-action: none;
 }
 
-/* 横屏视频：宽屏上铺满宽度 */
 .stage.wide {
   width: 100% !important;
 }
@@ -1282,7 +1668,6 @@ function back() {
 .slide {
   position: relative;
   flex: 1;
-  /* 横屏视频在宽的播放区域里按比例的高度可能超过一屏：不让视频撑高滑块 */
   min-height: 0;
   overflow: hidden;
   display: flex;
@@ -1295,9 +1680,12 @@ function back() {
   height: 100%;
   object-fit: contain;
   background: #000;
-  /* 长按时不弹出系统的“保存视频”菜单 */
   -webkit-touch-callout: none;
   user-select: none;
+}
+
+.video.cover {
+  object-fit: cover;
 }
 
 .danmaku-layer {
@@ -1338,12 +1726,8 @@ function back() {
 }
 
 @keyframes dm-scroll {
-  from {
-    transform: translate3d(0, 0, 0);
-  }
-  to {
-    transform: translate3d(calc(-100cqw - 100%), 0, 0);
-  }
+  from { transform: translate3d(0, 0, 0); }
+  to { transform: translate3d(calc(-100cqw - 100%), 0, 0); }
 }
 
 .poster {
@@ -1420,16 +1804,27 @@ function back() {
   position: absolute;
   top: calc(10px + env(safe-area-inset-top));
   left: calc(10px + env(safe-area-inset-left));
+  right: calc(10px + env(safe-area-inset-right));
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
   z-index: 2;
+  pointer-events: none;
   transition: opacity 0.22s ease;
 }
 
+.top-right {
+  display: flex;
+  gap: 8px;
+}
+
 .round {
+  pointer-events: auto;
   width: 38px;
   height: 38px;
   border-radius: 50%;
   border: none;
-  background: rgba(0, 0, 0, 0.35);
+  background: rgba(0, 0, 0, 0.42);
   color: #fff;
   display: flex;
   align-items: center;
@@ -1437,15 +1832,26 @@ function back() {
   cursor: pointer;
 }
 
+.round.active {
+  background: var(--app-accent, #18a058);
+}
+
 .actions {
   position: absolute;
   right: calc(8px + env(safe-area-inset-right));
-  bottom: 150px;
+  bottom: 132px;
+  max-height: calc(100dvh - 200px);
+  overflow-y: auto;
+  scrollbar-width: none;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
   z-index: 2;
   transition: opacity 0.22s ease;
+}
+
+.actions::-webkit-scrollbar {
+  display: none;
 }
 
 .act {
@@ -1456,10 +1862,14 @@ function back() {
   flex-direction: column;
   align-items: center;
   gap: 2px;
-  font-size: 12px;
+  font-size: 11px;
   cursor: pointer;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
   filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5));
+}
+
+.act.on {
+  color: #7ee2b8;
 }
 
 .act:disabled {
@@ -1472,11 +1882,17 @@ function back() {
   left: 0;
   right: 0;
   bottom: 0;
-  padding: 40px calc(72px + env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));
-  background: linear-gradient(transparent, rgba(0, 0, 0, 0.55));
+  padding: 36px calc(14px + env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.72));
   z-index: 2;
   pointer-events: none;
   transition: opacity 0.22s ease;
+}
+
+.name,
+.ep,
+.intro {
+  padding-right: 58px;
 }
 
 .top.hidden,
@@ -1486,24 +1902,152 @@ function back() {
   pointer-events: none;
 }
 
-.bottom.hidden .bar {
+.bottom.hidden .seek-box,
+.bottom.hidden .ctl-row {
   pointer-events: none;
 }
 
-.time-row {
+.name {
+  font-size: 16px;
+  font-weight: 700;
+  margin-bottom: 3px;
+}
+
+.ep {
+  font-size: 13.5px;
+}
+
+.count {
+  opacity: 0.75;
+}
+
+.intro {
+  margin-top: 3px;
+  font-size: 12px;
+  opacity: 0.72;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.seek-box {
+  position: relative;
+  height: 26px;
+  margin-top: 8px;
   display: flex;
-  justify-content: space-between;
-  margin: 8px -58px -6px 0;
-  font-size: 11.5px;
-  opacity: 0.82;
+  align-items: center;
+  pointer-events: auto;
+}
+
+.seek-track {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.26);
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.seek-buf {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: rgba(255, 255, 255, 0.45);
+}
+
+.seek-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: #fff;
+}
+
+.seek-range {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.seek-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+}
+
+.seek-range::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border: 0;
+  border-radius: 50%;
+  background: #fff;
+}
+
+.ctl-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  pointer-events: auto;
+}
+
+.mini-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: #fff;
+  cursor: pointer;
+}
+
+.mini-btn.text {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.mini-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.time-text {
+  font-size: 12px;
+  opacity: 0.88;
   font-variant-numeric: tabular-nums;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7);
+  margin-left: 4px;
+}
+
+.vol-group {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vol-range {
+  width: 72px;
+  accent-color: #fff;
+  cursor: pointer;
 }
 
 .round:focus-visible,
 .act:focus-visible,
 .retry:focus-visible,
-.ep-item:focus-visible {
+.mini-btn:focus-visible,
+.seek-range:focus-visible,
+.ep-item:focus-visible,
+.ep-row:focus-visible {
   outline: 2px solid #fff;
   outline-offset: 2px;
 }
@@ -1522,71 +2066,32 @@ function back() {
   }
 }
 
-.name {
-  font-size: 16px;
-  font-weight: 700;
-  margin-bottom: 4px;
-}
-
-.ep {
-  font-size: 14px;
-}
-
-.count {
-  opacity: 0.75;
-}
-
-.intro {
-  margin-top: 4px;
-  font-size: 12.5px;
-  opacity: 0.75;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.bar {
-  margin: 12px -58px 0 0;
-  height: 16px;
-  display: flex;
-  align-items: center;
-  cursor: pointer;
-  pointer-events: auto;
-  touch-action: none;
-  position: relative;
-}
-
-.bar::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: rgba(255, 255, 255, 0.25);
-  border-radius: 2px;
-}
-
-.bar-fill {
-  position: relative;
-  height: 2px;
-  background: #fff;
-  border-radius: 2px;
-}
-
-.bar.active::before,
-.bar.active .bar-fill {
-  height: 4px;
-}
-
 .drag-time {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: 60px;
+  bottom: 72px;
   text-align: center;
   font-size: 20px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.8);
+}
+
+.skip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  font-size: 13.5px;
+}
+
+.ep-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
 }
 
 .ep-grid {
@@ -1605,7 +2110,27 @@ function back() {
   font-size: 14px;
 }
 
-.ep-item.active {
+.ep-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ep-row {
+  width: 100%;
+  min-height: 42px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--app-border);
+  background: var(--app-surface);
+  color: var(--app-text);
+  cursor: pointer;
+  font-size: 13.5px;
+  text-align: left;
+}
+
+.ep-item.active,
+.ep-row.active {
   border-color: var(--app-accent);
   color: var(--app-accent);
   font-weight: 700;

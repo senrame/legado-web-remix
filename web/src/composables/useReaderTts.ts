@@ -11,6 +11,7 @@ import type { Segment } from '@/components/reader/types'
 import { t } from '@/i18n'
 import { ContinuousSpeaker, type SpeechPart, type SpeechCue } from '@/utils/continuousSpeech'
 import { claimMediaSession, releaseMediaSession, updateMediaSessionState } from '@/utils/mediaSession'
+import { useAudioPlayerStore } from '@/stores/audioPlayer'
 
 /** 朗读需要用到的阅读页状态和操作 */
 export interface ReaderTtsDeps {
@@ -47,6 +48,7 @@ export interface ReaderTtsDeps {
  */
 export function useReaderTts(d: ReaderTtsDeps) {
   const message = useMessage()
+  const audioPlayer = useAudioPlayerStore()
   const tts = reactive({
     active: false,
     state: "loading" as "playing" | "paused" | "loading",
@@ -416,6 +418,7 @@ export function useReaderTts(d: ReaderTtsDeps) {
   }
 
   async function ttsStart() {
+    audioPlayer.pauseIfPlaying()
     tts.chapter = d.curIndex.value
     tts.para = firstVisiblePara(tts.chapter)
     tts.chunk = firstVisibleChunk(tts.chapter, tts.para)
@@ -434,6 +437,7 @@ export function useReaderTts(d: ReaderTtsDeps) {
    * 定位到选区所在的那一句，并从选区起点开始读（正在朗读时直接跳过去）
    */
   async function ttsStartAt(chapter: number, para: number, prefix: string) {
+    audioPlayer.pauseIfPlaying()
     ttsRun++
     speaker?.stop()
     tts.chapter = chapter
@@ -470,6 +474,7 @@ export function useReaderTts(d: ReaderTtsDeps) {
 
   async function ttsResume() {
     if (unmounted || !tts.active) return
+    audioPlayer.pauseIfPlaying()
     if (chapterMode && speaker && tts.state === 'paused' && !tts.error) { speaker.resume(); tts.state = 'playing'; return }
     tts.error = ""
     const run = ++ttsRun
