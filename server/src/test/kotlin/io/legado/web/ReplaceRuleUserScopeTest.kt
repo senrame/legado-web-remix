@@ -35,4 +35,20 @@ class ReplaceRuleUserScopeTest {
             Engine.store = oldStore
         }
     }
+
+    @Test
+    fun unicodeCharacterClassMatchesAndroidBehaviorForChineseProse() = runBlocking {
+        val file = Files.createTempFile("replace-unicode-", ".db").toFile().apply { deleteOnExit() }
+        DatabaseFactory.init(DbSettings("sqlite", "jdbc:sqlite:${file.absolutePath}", "", "", 1))
+        val service = ReplaceRuleService()
+        val user = UserPrincipal(1, "a", "admin")
+        val book = Book(bookUrl = "https://example.com/unicode", name = "book")
+        // Android Legado 净化规则常见写法：(?<=\n)\W+$ 只应清除纯符号尾行，不应误伤纯中文段落；^\s+ 应同时识别全角空格
+        service.save(1L, ReplaceRuleDto(name = "trim-punct-tail", pattern = """(?<=\n)\W+$""", replacement = "", isRegex = true, order = 1))
+        service.save(1L, ReplaceRuleDto(name = "trim-leading-space", pattern = """(?m)^\s+""", replacement = "", isRegex = true, order = 2))
+
+        val input = "\u3000\u3000秋风拂过长街，灯火映照在青石板路上。\n\u3000\u3000少年站在桥头回望城门。\n……***"
+        val out = service.apply(user, book, "第一章", input)
+        assertEquals("秋风拂过长街，灯火映照在青石板路上。\n少年站在桥头回望城门。\n", out)
+    }
 }

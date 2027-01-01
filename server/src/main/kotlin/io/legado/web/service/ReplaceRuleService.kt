@@ -58,6 +58,10 @@ class ReplaceRuleService {
         const val IMG_MARK_END = "\uE001"
         val imgMarkRegex = Regex("$IMG_MARK(\\d+)$IMG_MARK_END")
         const val JS_PREFIX = "@js:"
+
+        /** 与 Android ART/ICU 正则引擎对齐：启用 UNICODE_CHARACTER_CLASS，避免 \W/\w/\s 把中文或全角空白误判 */
+        internal fun compileRulePattern(pattern: String): Pattern =
+            Pattern.compile(pattern, Pattern.UNICODE_CHARACTER_CLASS)
     }
 
     private val cache = ConcurrentHashMap<Long, List<ReplaceRuleDto>>()
@@ -86,7 +90,7 @@ class ReplaceRuleService {
     suspend fun save(userId: Long, dto: ReplaceRuleDto): ReplaceRuleDto {
         if (dto.pattern.isEmpty()) throw BadRequestException("替换规则不能为空")
         if (dto.isRegex) {
-            runCatching { Regex(dto.pattern) }.onFailure { throw BadRequestException("正则错误: ${it.message}") }
+            runCatching { compileRulePattern(dto.pattern) }.onFailure { throw BadRequestException("正则错误: ${it.message}") }
         }
         val id = dbQuery {
             if (dto.id == 0L) {
@@ -200,7 +204,7 @@ class ReplaceRuleService {
                     // 脚本里的缓存、变量按用户隔离，必须在该用户的引擎上下文里执行，否则会读写到别的用户的数据
                     runEngine(user.id, 3000) { jsReplace(rule, book, title, text) }
                 } else if (rule.isRegex) {
-                    Regex(rule.pattern).replace(TimeoutCharSequence(text, 3000), rule.replacement)
+                    compileRulePattern(rule.pattern).matcher(TimeoutCharSequence(text, 3000)).replaceAll(rule.replacement)
                 } else {
                     text.replace(rule.pattern, rule.replacement)
                 }
@@ -221,7 +225,7 @@ class ReplaceRuleService {
         withTimeout(3000) {
             val script = rule.replacement.substring(JS_PREFIX.length)
             val java = ReplaceRuleJs(rule.name)
-            val matcher = Pattern.compile(rule.pattern).matcher(TimeoutCharSequence(text, 3000))
+            val matcher = compileRulePattern(rule.pattern).matcher(TimeoutCharSequence(text, 3000))
             val out = StringBuffer()
             while (matcher.find()) {
                 val bindings = buildScriptBindings {
