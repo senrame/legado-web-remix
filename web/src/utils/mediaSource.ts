@@ -67,6 +67,7 @@ interface MediaOptions {
   readonly onFatalError: (error: PlaybackError) => void
   readonly onLevelsChanged?: (levels: MediaQualityLevel[]) => void
   readonly onQualityControl?: (setLevel: (levelIndex: number) => void) => void
+  readonly onReady?: () => void
   readonly signal?: AbortSignal
 }
 
@@ -397,7 +398,7 @@ export async function attachDirectMedia(
 export async function attachMedia(
   el: HTMLMediaElement,
   src: string,
-  { hls: hlsStream, streamType, startPosition, disableManifestRetry, onFatalError, onLevelsChanged, onQualityControl, signal }: MediaOptions,
+  { hls: hlsStream, streamType, startPosition, disableManifestRetry, onFatalError, onLevelsChanged, onQualityControl, onReady, signal }: MediaOptions,
 ): Promise<() => void> {
   signal?.throwIfAborted()
   const resolvedType: MediaStreamType = streamType ?? (hlsStream ? 'hls' : 'direct')
@@ -422,26 +423,48 @@ export async function attachMedia(
       }
       const hls = new Hls(config)
       let reported = false
+      let mediaRecoveries = 0
+      let lastMediaRecoveryAt = 0
       onQualityControl?.((levelIndex: number) => {
         if (!signal?.aborted) hls.currentLevel = levelIndex
       })
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        if (signal?.aborted || !onLevelsChanged) return
-        const levels: MediaQualityLevel[] = (hls.levels ?? [])
-          .map((lv, idx) => ({
-            index: idx,
-            height: lv.height || 0,
-            bitrate: lv.bitrate || 0,
-            label: lv.height > 0 ? `${lv.height}p` : lv.bitrate > 0 ? `${Math.round(lv.bitrate / 1000)}k` : `#${idx + 1}`,
-          }))
-          .sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate))
-        onLevelsChanged(levels)
+        if (signal?.aborted) return
+        if (onLevelsChanged) {
+          const levels: MediaQualityLevel[] = (hls.levels ?? [])
+            .map((lv, idx) => ({
+              index: idx,
+              height: lv.height || 0,
+              bitrate: lv.bitrate || 0,
+              label: lv.height > 0 ? `${lv.height}p` : lv.bitrate > 0 ? `${Math.round(lv.bitrate / 1000)}k` : `#${idx + 1}`,
+            }))
+            .sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate))
+          onLevelsChanged(levels)
+        }
+        onReady?.()
       })
       hls.on(Hls.Events.ERROR, (_: unknown, data: ErrorData) => {
-        if (data.fatal && !reported && !signal?.aborted) {
-          reported = true
-          onFatalError(classifyHlsFatalError(data))
+        if (!data.fatal || reported || signal?.aborted) return
+        // Android Chrome MSE 对不规范切片/广告拼接/音轨编码跳变更敏感：先按 hls.js 官方策略恢复媒体错误，
+        // 首次 recoverMediaError，二次 swapAudioCodec + recoverMediaError，仍失败再上报致命错误。
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !NON_RECOVERABLE_FORMAT_DETAILS.has(String(data.details || ''))) {
+          const now = Date.now()
+          if (mediaRecoveries === 0 && now - lastMediaRecoveryAt > 1500) {
+            mediaRecoveries = 1
+            lastMediaRecoveryAt = now
+            hls.recoverMediaError()
+            return
+          }
+          if (mediaRecoveries === 1 && now - lastMediaRecoveryAt > 1500) {
+            mediaRecoveries = 2
+            lastMediaRecoveryAt = now
+            hls.swapAudioCodec()
+            hls.recoverMediaError()
+            return
+          }
         }
+        reported = true
+        onFatalError(classifyHlsFatalError(data))
       })
       hls.loadSource(src)
       hls.attachMedia(el)
@@ -470,6 +493,7 @@ export async function attachMedia(
     })
     const startSec = startPosition && startPosition > 0 ? startPosition : undefined
     player.initialize(el, src, false, startSec)
+    onReady?.()
     return () => {
       try { player.reset() } catch {}
     }
@@ -502,6 +526,7 @@ export async function attachMedia(
     })
     player.attachMediaElement(el)
     player.load()
+    onReady?.()
     return () => {
       try { player.pause() } catch {}
       try { player.unload() } catch {}
@@ -511,6 +536,7 @@ export async function attachMedia(
   }
   el.src = src
   el.load()
+  onReady?.()
   return () => {
     el.removeAttribute('src')
     el.load()

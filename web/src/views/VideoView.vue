@@ -59,6 +59,7 @@ const buffering = ref(false)
 const error = ref('')
 const playing = ref(false)
 const muted = ref(false)
+const autoMuted = ref(false)
 const volume = ref(1)
 const position = ref(0)
 const duration = ref(0)
@@ -101,8 +102,15 @@ const rate = ref(Number(localStorage.getItem(RATE_KEY)) || 1)
 const danmakuEnabled = ref(localStorage.getItem(DANMAKU_KEY) !== '0')
 const autoNext = ref(localStorage.getItem(AUTONEXT_KEY) !== '0')
 const fillCover = ref(localStorage.getItem(FILL_KEY) === 'cover')
-const storedVol = Number(localStorage.getItem(VOL_KEY))
-if (Number.isFinite(storedVol) && storedVol >= 0 && storedVol <= 1) volume.value = storedVol
+const rawVol = localStorage.getItem(VOL_KEY)
+if (rawVol !== null && rawVol !== '') {
+  const storedVol = Number(rawVol)
+  if (Number.isFinite(storedVol) && storedVol > 0 && storedVol <= 1) {
+    volume.value = storedVol
+  } else if (storedVol === 0) {
+    try { localStorage.removeItem(VOL_KEY) } catch {}
+  }
+}
 
 const qualityLevels = ref<MediaQualityLevel[]>([])
 const selectedQuality = ref<number>(-1)
@@ -495,6 +503,11 @@ function resetPlayerState() {
   error.value = ''
   buffering.value = false
   playing.value = false
+  if (autoMuted.value) {
+    autoMuted.value = false
+    muted.value = false
+    if (video.value) video.value.muted = false
+  }
   position.value = 0
   duration.value = 0
   bufferedEnd.value = 0
@@ -726,7 +739,9 @@ function onLoadedMetadata() {
   const el = video.value
   if (unmounted || !el || mediaLoad?.signal.aborted) return
   el.playbackRate = boosting.value ? boostRate() : rate.value
+  if (volume.value <= 0) volume.value = 1
   el.volume = volume.value
+  el.muted = muted.value
   updateOrientation()
   duration.value = Number.isFinite(el.duration) ? el.duration : 0
   applyPendingSeek(el, true)
@@ -786,6 +801,14 @@ function onPlay() {
   scheduleHideControls()
 }
 
+function restoreAudibleVolume(el: HTMLVideoElement) {
+  if (volume.value <= 0) volume.value = 1
+  el.volume = volume.value
+  el.muted = false
+  muted.value = false
+  autoMuted.value = false
+}
+
 async function play() {
   const el = video.value
   if (!el) return
@@ -795,6 +818,7 @@ async function play() {
     if (e?.name === 'NotAllowedError') {
       el.muted = true
       muted.value = true
+      autoMuted.value = true
       el.play().catch(() => {})
     }
   }
@@ -803,9 +827,8 @@ async function play() {
 function toggle() {
   const el = video.value
   if (!el) return
-  if (muted.value) {
-    el.muted = false
-    muted.value = false
+  if (muted.value || el.muted || el.volume <= 0) {
+    restoreAudibleVolume(el)
     if (!el.paused) return
   }
   if (error.value) {
@@ -819,8 +842,13 @@ function toggle() {
 function toggleMute() {
   const el = video.value
   if (!el) return
-  el.muted = !el.muted
-  muted.value = el.muted
+  if (muted.value || el.muted || volume.value <= 0 || el.volume <= 0) {
+    restoreAudibleVolume(el)
+  } else {
+    el.muted = true
+    muted.value = true
+    autoMuted.value = false
+  }
 }
 
 function onVolumeInput(e: Event) {
@@ -832,12 +860,16 @@ function onVolumeInput(e: Event) {
     if (volume.value > 0 && video.value.muted) {
       video.value.muted = false
       muted.value = false
+      autoMuted.value = false
     } else if (volume.value === 0) {
       video.value.muted = true
       muted.value = true
+      autoMuted.value = false
     }
   }
-  try { localStorage.setItem(VOL_KEY, String(volume.value)) } catch {}
+  try {
+    if (volume.value > 0) localStorage.setItem(VOL_KEY, String(volume.value))
+  } catch {}
 }
 
 function onTimeUpdate() {
@@ -1007,7 +1039,7 @@ function onClickVideo(e: MouseEvent) {
     suppressClick = false
     return
   }
-  if (muted.value || error.value) {
+  if (muted.value || volume.value <= 0 || error.value) {
     toggle()
     return
   }
@@ -1414,6 +1446,15 @@ function back() {
           <div v-if="buffering && !error" class="center-spin"><n-spin size="large" /></div>
           <div v-if="boosting" class="boost-tip"><n-icon :component="PlayForward" size="16" /> {{ t('{0}x 快速播放中', [boostRate()]) }}</div>
           <div v-else-if="seekHint" class="boost-tip" role="status">{{ seekHint }}</div>
+          <button
+            v-else-if="autoMuted && playing && !error"
+            type="button"
+            class="unmute-pill"
+            @click.stop="toggle"
+          >
+            <n-icon :component="VolumeMuteOutline" size="16" aria-hidden="true" />
+            <span>{{ t('已静音，点击开启声音') }}</span>
+          </button>
           <div v-if="error" class="center-error" role="alert">
             <div>{{ error }}</div>
             <div class="err-actions">
@@ -1646,6 +1687,31 @@ function back() {
   gap: 4px;
   pointer-events: none;
   white-space: nowrap;
+}
+
+.unmute-pill {
+  position: absolute;
+  top: calc(64px + env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  min-height: 36px;
+  padding: 6px 16px;
+  border-radius: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  z-index: 3;
+}
+
+.unmute-pill:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
 }
 
 @media (min-width: 768px) {

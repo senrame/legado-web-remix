@@ -599,6 +599,7 @@
   "服务端转发": "Server relay",
   "缓冲中…": "Buffering…",
   "取消静音": "Unmute",
+  "已静音，点击开启声音": "Muted — tap to unmute",
   "静音": "Mute",
   "倍速": "Speed",
   "直连": "Direct",
