@@ -10,11 +10,13 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.assertFailsWith
 import com.sun.net.httpserver.HttpServer
+import io.legado.app.help.CacheManager
 import io.legado.app.help.engine.Engine
 import io.legado.app.help.engine.EngineContext
 import io.legado.app.help.engine.WebViewProvider
 import io.legado.app.help.http.CookieStore
 import io.legado.app.model.analyzeRule.AnalyzeUrl
+import io.legado.app.utils.NetworkUtils
 import io.legado.web.security.NetworkGuard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -140,6 +142,52 @@ class ChallengeSolverTest {
                 val resp2 = AnalyzeUrl(url, coroutineContext = coroutineContext).getStrResponseAwait()
                 assertTrue(resp2.body.orEmpty().contains("Real Detail"))
                 assertEquals(3, hits.get())
+            }
+        } finally {
+            Engine.webViewProvider = prevProvider
+            NetworkGuard.resetForTests()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun staleSessionCookieDoesNotShadowFreshJsGateCookieAndTwoStepGateSucceeds() = runBlocking {
+        val hits = AtomicInteger(0)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/video/two-step") { ex ->
+            hits.incrementAndGet()
+            val cookie = ex.requestHeaders.getFirst("Cookie").orEmpty()
+            val body = when {
+                cookie.contains("_gate=step2") ->
+                    "<html><body><h1>Unlocked Video</h1></body></html>"
+                cookie.contains("_gate=step1") ->
+                    """<!doctype html><html><head><title>加载中</title></head><body><p>加载中…</p><script>(function(){var d=document;d.cookie="_gate=step2; Path=/";location.replace(location.href)})();</script></body></html>"""
+                else ->
+                    """<!doctype html><html><head><title>加载中</title></head><body><p>加载中…</p><script>(function(){var d=document;d.cookie="_gate=step1; Path=/";location.replace(location.href)})();</script></body></html>"""
+            }
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        val prevProvider = Engine.webViewProvider
+        Engine.webViewProvider = null
+        NetworkGuard.configure { "127.0.0.1" }
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/video/two-step"
+            val domain = NetworkUtils.getSubDomain(url)
+            EngineContext.with(EngineContext(9902L)) {
+                // 预置旧的内存 sessionCookie（此前会覆盖持久化 Cookie）与无关会话 Cookie
+                CacheManager.putMemory("${domain}_session_cookie", "_gate=expired_sess; sid=keep123")
+                val resp = AnalyzeUrl(url, coroutineContext = coroutineContext).getStrResponseAwait()
+                assertEquals(200, resp.code())
+                assertTrue(resp.body.orEmpty().contains("Unlocked Video"), "Expected unlocked content after 2-step gate, got: ${resp.body}")
+                assertEquals(3, hits.get())
+                // 无关的 sid 会话 Cookie 应保留，而 _gate 必须更新为 step2
+                val merged = CookieStore.getCookie(url)
+                assertTrue(merged.contains("_gate=step2"), "Expected updated _gate=step2 in $merged")
+                assertTrue(merged.contains("sid=keep123"), "Unrelated session cookie should remain in $merged")
             }
         } finally {
             Engine.webViewProvider = prevProvider

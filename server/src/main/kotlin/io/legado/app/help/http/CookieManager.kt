@@ -110,17 +110,31 @@ object CookieManager {
     }
 
     /**
+     * 清理内存会话 Cookie 中的指定键（避免持久化 Cookie 更新后被旧的同名会话 Cookie 遮蔽）
+     */
+    internal fun removeSessionCookieKeys(domain: String, keys: Collection<String>) {
+        if (keys.isEmpty()) return
+        val sessionMap = getSessionCookieMap(domain) ?: return
+        var changed = false
+        for (key in keys) {
+            if (sessionMap.remove(key) != null) changed = true
+        }
+        if (!changed) return
+        val updated = CookieStore.mapToCookie(sessionMap)
+        if (updated == null) {
+            CacheManager.deleteMemory("${domain}_session_cookie")
+        } else {
+            CacheManager.putMemory("${domain}_session_cookie", updated)
+        }
+    }
+
+    /**
      * 删除单个Cookie
      */
     fun removeCookie(url: String, key: String) {
         val domain = NetworkUtils.getSubDomain(url)
 
-        getSessionCookieMap(domain)?.let {
-            it.remove(key)
-            CookieStore.mapToCookie(it)?.let { cookie ->
-                CacheManager.putMemory("${domain}_session_cookie", cookie)
-            }
-        }
+        removeSessionCookieKeys(domain, listOf(key))
 
         val cookie = getCookieNoSession(url)
         if (cookie.isNotEmpty()) {

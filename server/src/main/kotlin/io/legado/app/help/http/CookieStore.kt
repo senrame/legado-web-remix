@@ -38,6 +38,9 @@ object CookieStore {
         val cookieValue = cookie ?: ""
         Engine.store.putCookie(uid, domain, cookieValue)
         CacheManager.putMemory("${domain}_cookie", cookieValue)
+        if (cookieValue.isNotEmpty()) {
+            CookieManager.removeSessionCookieKeys(domain, cookieToMap(cookieValue).keys)
+        }
     }
 
 

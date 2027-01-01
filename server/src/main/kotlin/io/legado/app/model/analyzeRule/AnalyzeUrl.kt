@@ -513,10 +513,12 @@ class AnalyzeUrl(
                     ).getStrResponse()
                 }
             } else {
+                var usedCloak = false
                 val first = try {
                     httpStrRequest()
                 } catch (e: java.io.IOException) {
                     if ((e is javax.net.ssl.SSLException || e is java.net.SocketException) && canUseCloakFetch()) {
+                        usedCloak = true
                         activity?.invoke(RequestActivity.browser, null)
                         cloakHttpStrRequest()
                     } else {
@@ -524,43 +526,32 @@ class AnalyzeUrl(
                     }
                 }
                 strResponse = if (io.legado.web.webview.ChallengeSolver.isChallenge(first.raw, first.body)) {
-                    val staticCookies = io.legado.web.webview.ChallengeSolver.extractStaticJsChallengeCookies(first.raw, first.body)
-                    val fastRetried = if (staticCookies != null) {
-                        val targetUrl = first.url.ifBlank { url }
-                        CookieStore.replaceCookie(targetUrl, staticCookies)
-                        refreshChallengeCookies(staticCookies)
-                        activity?.invoke(RequestActivity.http, null)
-                        httpStrRequest()
-                    } else {
-                        null
-                    }
-                    if (fastRetried != null &&
-                        !io.legado.web.webview.ChallengeSolver.isChallenge(fastRetried.raw, fastRetried.body) &&
+                    val fastRetried = solveStaticJsCookieGate(first, viaCloak = usedCloak)
+                    if (!io.legado.web.webview.ChallengeSolver.isChallenge(fastRetried.raw, fastRetried.body) &&
                         !isAntiBotStatus(fastRetried.code())
                     ) {
                         fastRetried
                     } else {
-                        val challengeBase = fastRetried ?: first
-                        activity?.invoke(RequestActivity.verification, challengeBase.code())
+                        activity?.invoke(RequestActivity.verification, fastRetried.code())
                         val solved = io.legado.web.webview.ChallengeSolver.solve(source, url, proxy) ||
                             manualChallenge()
                         val retried = if (solved) {
                             refreshChallengeCookies()
-                            activity?.invoke(RequestActivity.http, null)
-                            httpStrRequest()
+                            activity?.invoke(if (usedCloak) RequestActivity.browser else RequestActivity.http, null)
+                            if (usedCloak) cloakHttpStrRequest() else httpStrRequest()
                         } else {
-                            challengeBase
+                            fastRetried
                         }
                         if (isAntiBotStatus(retried.code()) && canUseCloakFetch()) {
                             activity?.invoke(RequestActivity.browser, null)
-                            cloakHttpStrRequest()
+                            solveStaticJsCookieGate(cloakHttpStrRequest(), viaCloak = true)
                         } else {
                             retried
                         }
                     }
                 } else if (isAntiBotStatus(first.code()) && canUseCloakFetch()) {
                     activity?.invoke(RequestActivity.browser, null)
-                    cloakHttpStrRequest()
+                    solveStaticJsCookieGate(cloakHttpStrRequest(), viaCloak = true)
                 } else {
                     first
                 }
@@ -964,6 +955,28 @@ class AnalyzeUrl(
         io.legado.web.webview.ChallengeSolver.userAgentFor(url)?.let { ua ->
             putHeaderCaseInsensitive(UA_NAME, ua)
         }
+    }
+
+    /** 针对 HTTP 200/202 静态字面量 JS Cookie 拦截页做最多两轮零浏览器快通重试（兼容两段跳转与 Cloak 回退） */
+    private suspend fun solveStaticJsCookieGate(initial: StrResponse, viaCloak: Boolean): StrResponse {
+        var current = initial
+        val attempted = hashSetOf<Pair<String, String>>()
+        val activity = EngineContext.current?.onRequestActivity
+        for (attempt in 0 until 2) {
+            val staticCookies = io.legado.web.webview.ChallengeSolver.extractStaticJsChallengeCookies(current.raw, current.body)
+                ?: break
+            val targetUrl = current.url.ifBlank { url }
+            val key = NetworkUtils.getSubDomain(targetUrl) to staticCookies
+            if (!attempted.add(key)) break
+            CookieStore.replaceCookie(targetUrl, staticCookies)
+            refreshChallengeCookies(staticCookies)
+            activity?.invoke(if (viaCloak) RequestActivity.browser else RequestActivity.http, null)
+            current = if (viaCloak) cloakHttpStrRequest() else httpStrRequest()
+            if (!io.legado.web.webview.ChallengeSolver.isChallenge(current.raw, current.body)) {
+                break
+            }
+        }
+        return current
     }
 
     /** 质询/拦截页通过后用新 Cookie 覆盖请求头中旧的同名 Cookie，避免重试继续带上过期值 */
