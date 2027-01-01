@@ -27,6 +27,8 @@ class VideoDetectTest {
     fun mediaUrlsWithSpacesInsideHeaderOptionsAreDetected() {
         val spacedVideo = "https://a.com/play.m3u8?x=1,{\"headers\":{\"User-Agent\":\"Mozilla/5.0 (Linux; Android 14)\"}}"
         assertEquals(spacedVideo, detectVideoUrl(spacedVideo))
+        val extensionlessHls = "https://a.com/media/m3u8?id=42,{\"headers\":{\"User-Agent\":\"Mozilla/5.0\"}}"
+        assertEquals(extensionlessHls, detectVideoUrl(extensionlessHls))
         val spacedAudio = "https://a.com/ep1.mp3,{\"headers\":{\"User-Agent\":\"Mozilla/5.0 (Linux; Android 14)\"}}"
         assertEquals(spacedAudio, detectAudioUrl(spacedAudio))
         assertNull(detectVideoUrl("https://a.com/play.m3u8,{not valid json"))

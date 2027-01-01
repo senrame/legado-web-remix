@@ -190,6 +190,7 @@ fun detectVideoUrl(content: String): String? {
     val cleanUrl = stripUrlOptions(url)
     val path = cleanUrl.substringBefore('#').substringBefore('?').lowercase()
     val isVideoFile = Regex("""\.(m3u8|mpd|mp4|flv|webm|mov|mkv|m4v|ts)$""").containsMatchIn(path) ||
+        Regex("""/(m3u8|hls|mpd)(?:/|$)""").containsMatchIn(path) ||
         cleanUrl.contains(".m3u8", true) ||
         cleanUrl.contains(".mpd", true)
     val hinted = Regex("播放直链|视频直链|开启播放|播放地址").containsMatchIn(content)
@@ -651,9 +652,10 @@ class ShelfService(
             if (cached != null && cached[ChapterContents.chapterUrl] == chapter.url) {
                 val text = cached[ChapterContents.content]
                 val mode = detectChapterMediaMode(row[Books.type], text)
+                val body = if (mode == "video" || mode == "audio") text else replaceService.apply(user, book, chapter.title, text)
                 return ContentDto(
                     index, chapter.getDisplayTitle(),
-                    replaceService.apply(user, book, chapter.title, text),
+                    body,
                     chapter.isVolume, true,
                     video = mode == "video",
                     audio = mode == "audio",
@@ -663,8 +665,9 @@ class ShelfService(
         }
         val raw = fetchContent(user, bookId, book, chapter)
         val mode = detectChapterMediaMode(row[Books.type], raw)
+        val body = if (mode == "video" || mode == "audio") raw else replaceService.apply(user, book, chapter.title, raw)
         return ContentDto(
-            index, chapter.getDisplayTitle(), replaceService.apply(user, book, chapter.title, raw),
+            index, chapter.getDisplayTitle(), body,
             chapter.isVolume, false,
             video = mode == "video",
             incomplete = BookContent.isIncomplete(raw),
