@@ -147,11 +147,25 @@ export interface ReaderConfig {
   /** 标题上、下间距（em） */
   titleTop?: number
   titleBottom?: number
+  /** 漫画阅读模式：scroll 条漫；ltr 单页左开；rtl 单页右开（日漫）；double-ltr 双页左开；double-rtl 双页右开 */
+  comicMode?: ComicMode
+  /** 漫画条漫宽度（px，0 表示 100% 铺满） */
+  comicWidth?: number
+  /** 漫画翻页适应方式：contain 适应屏幕；width 适应宽度；height 适应高度；original 原始比例 */
+  comicFit?: ComicFit
+  /** 漫画条漫页间距（px） */
+  comicGap?: number
+  /** 漫画双页模式：首页单独显示作为封面，避免跨页错位 */
+  comicCoverOffset?: boolean
+  /** 漫画提前预加载张数 */
+  comicPreload?: number
   /** 设置版本，用于迁移旧的默认值 */
   version?: number
 }
 
 export type PageAnim = 'slide' | 'cover' | 'curl' | 'fade' | 'none'
+export type ComicMode = 'scroll' | 'ltr' | 'rtl' | 'double-ltr' | 'double-rtl'
+export type ComicFit = 'contain' | 'width' | 'height' | 'original'
 
 const defaults: ReaderConfig = {
   theme: 'paper',
@@ -180,6 +194,12 @@ const defaults: ReaderConfig = {
   titleSize: 1.4,
   titleTop: 0.4,
   titleBottom: 1.2,
+  comicMode: 'scroll',
+  comicWidth: 860,
+  comicFit: 'contain',
+  comicGap: 0,
+  comicCoverOffset: true,
+  comicPreload: 4,
   version: 2,
 }
 

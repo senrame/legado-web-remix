@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { NButton, NDrawer, NDrawerContent, NRadioButton, NRadioGroup, NSelect, NSlider, NSwitch, useDialog, useMessage } from 'naive-ui'
-import { customFontId, customThemeKey, readerFonts, readerThemes, useReaderStore, type CustomTheme, type PageAnim } from '@/stores/reader'
+import { customFontId, customThemeKey, readerFonts, readerThemes, useReaderStore, type ComicFit, type ComicMode, type CustomTheme, type PageAnim } from '@/stores/reader'
 import { fontApi, type UserFont } from '@/api'
 import { wakeLockSupported } from '@/composables/useWakeLock'
 import { isEn, t } from '@/i18n'
@@ -145,14 +145,77 @@ function confirmReset() {
           />
         </div>
         <div class="set-row">
-          <label>{{ t('翻页方式') }}</label>
-          <span v-if="isComic" class="muted-r small">{{ t('漫画和 PDF 固定为上下滚动') }}</span>
+          <label>{{ isComic ? t('阅读模式') : t('翻页方式') }}</label>
+          <n-radio-group
+            v-if="isComic"
+            :value="cfg.comicMode ?? 'scroll'"
+            size="small"
+            class="wrap-group"
+            @update:value="(v: ComicMode) => (cfg.comicMode = v)"
+          >
+            <n-radio-button value="scroll">{{ t('条漫滚动') }}</n-radio-button>
+            <n-radio-button value="ltr">{{ t('单页左开') }}</n-radio-button>
+            <n-radio-button value="rtl">{{ t('单页右开') }}</n-radio-button>
+            <n-radio-button value="double-ltr">{{ t('双页左开') }}</n-radio-button>
+            <n-radio-button value="double-rtl">{{ t('双页右开') }}</n-radio-button>
+          </n-radio-group>
           <n-radio-group v-else v-model:value="cfg.mode" size="small">
             <n-radio-button value="scroll">{{ t('上下滚动') }}</n-radio-button>
             <n-radio-button value="page">{{ t('左右翻页') }}</n-radio-button>
             <n-radio-button value="vpage">{{ t('上下翻页') }}</n-radio-button>
           </n-radio-group>
         </div>
+        <template v-if="isComic">
+          <div v-if="(cfg.comicMode ?? 'scroll') === 'scroll'" class="set-row">
+            <label>{{ t('漫画宽度') }}</label>
+            <n-slider
+              :value="cfg.comicWidth === 0 ? 1600 : (cfg.comicWidth ?? 860)"
+              :min="480"
+              :max="1600"
+              :step="20"
+              :tooltip="false"
+              style="flex: 1"
+              @update:value="(v: number) => (cfg.comicWidth = v)"
+            />
+            <n-button
+              size="tiny"
+              :type="cfg.comicWidth === 0 ? 'primary' : 'default'"
+              @click="cfg.comicWidth = cfg.comicWidth === 0 ? 860 : 0"
+            >{{ cfg.comicWidth === 0 ? t('已铺满') : t('铺满') }}</n-button>
+          </div>
+          <div v-if="(cfg.comicMode ?? 'scroll') === 'scroll'" class="set-row">
+            <label>{{ t('图片间距') }}</label>
+            <n-radio-group :value="cfg.comicGap ?? 0" size="small" @update:value="(v: number) => (cfg.comicGap = v)">
+              <n-radio-button :value="0">{{ t('无缝') }}</n-radio-button>
+              <n-radio-button :value="4">4px</n-radio-button>
+              <n-radio-button :value="8">8px</n-radio-button>
+              <n-radio-button :value="12">12px</n-radio-button>
+            </n-radio-group>
+          </div>
+          <div v-else class="set-row">
+            <label>{{ t('缩放适应') }}</label>
+            <n-radio-group :value="cfg.comicFit ?? 'contain'" size="small" class="wrap-group" @update:value="(v: ComicFit) => (cfg.comicFit = v)">
+              <n-radio-button value="contain">{{ t('适应屏幕') }}</n-radio-button>
+              <n-radio-button value="width">{{ t('适应宽度') }}</n-radio-button>
+              <n-radio-button value="height">{{ t('适应高度') }}</n-radio-button>
+              <n-radio-button value="original">{{ t('原图') }}</n-radio-button>
+            </n-radio-group>
+          </div>
+          <div v-if="cfg.comicMode === 'double-ltr' || cfg.comicMode === 'double-rtl'" class="set-row">
+            <label>{{ t('首页单页') }}</label>
+            <n-switch :value="cfg.comicCoverOffset !== false" @update:value="(v: boolean) => (cfg.comicCoverOffset = v)" />
+            <span class="muted-r small">{{ t('封面单页显示，避免双页跨页错位') }}</span>
+          </div>
+          <div class="set-row">
+            <label>{{ t('预加载 {0} 张', [cfg.comicPreload ?? 4]) }}</label>
+            <n-slider :value="cfg.comicPreload ?? 4" :min="2" :max="8" :step="1" :tooltip="false" style="flex: 1" @update:value="(v: number) => (cfg.comicPreload = v)" />
+          </div>
+          <div class="set-row">
+            <label>{{ t('单手翻页') }}</label>
+            <n-switch v-model:value="cfg.tapNextOnLeft" />
+            <span class="muted-r small">{{ t('点击任意侧均向后翻页') }}</span>
+          </div>
+        </template>
         <div v-if="cfg.mode === 'page' && !isComic" class="set-row">
           <label>{{ t('双页显示') }}</label>
           <n-radio-group :value="cfg.doublePage ?? 'auto'" size="small" @update:value="(v: 'auto' | 'off') => (cfg.doublePage = v)">
@@ -170,6 +233,7 @@ function confirmReset() {
             <n-radio-button value="none">{{ t('无') }}</n-radio-button>
           </n-radio-group>
         </div>
+        <template v-if="!isComic">
         <div class="set-row">
           <label>{{ t('字体') }}</label>
           <n-select v-model:value="cfg.fontFamily" :options="fontOptions" size="small" style="width: 160px" />
@@ -177,7 +241,7 @@ function confirmReset() {
           <n-button v-if="currentFont" size="small" type="error" ghost @click="removeFont(currentFont)">{{ t('删除') }}</n-button>
           <input ref="fontInput" type="file" accept=".ttf,.otf,.woff,.woff2,.ttc,font/*" hidden @change="onFontFile" />
         </div>
-        <div v-if="!isComic" class="set-row">
+        <div class="set-row">
           <label>{{ t('自动阅读') }}</label>
           <n-button size="small" :type="autoRunning ? 'warning' : 'primary'" @click="autoRunning ? $emit('stopAuto') : $emit('startAuto')">
             {{ autoRunning ? t('停止') : t('开始') }}
@@ -262,6 +326,7 @@ function confirmReset() {
           <label style="margin-left: 24px">{{ t('点击任意位置都向后翻') }}</label>
           <n-switch v-model:value="cfg.tapNextOnLeft" />
         </div>
+        </template>
         <template v-if="!isComic">
           <div class="set-row">
             <label>{{ t('标题') }}</label>
@@ -346,6 +411,11 @@ function confirmReset() {
 .themes {
   display: flex;
   gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wrap-group {
+  display: flex;
   flex-wrap: wrap;
 }
 

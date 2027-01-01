@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { NButton, NSpin } from 'naive-ui'
 import type { ContentImage } from '@/utils/content'
 import { pdfPageOf } from '@/utils/pdf'
+import ComicImage from './ComicImage.vue'
 import PdfPage from './PdfPage.vue'
 import type { Segment } from './types'
 import { t } from '@/i18n'
@@ -12,13 +14,15 @@ import { t } from '@/i18n'
  * 多个根节点（不包一层元素）：上下翻页按正文容器的直接子元素逐行计算分页，
  * 朗读、书签按 data-para="章-段" 查找段落。
  */
-defineProps<{
+const props = defineProps<{
   seg: Segment
   reviewCount: (index: number, pn: number) => number
   fmtReview: (n: number) => string
-  imgSrc: (src: string) => string
+  imgSrc: (src: string, chapterIndex?: number) => string
   /** 滚动模式：图片懒加载、加载失败时显示“换源” */
   scrollMode?: boolean
+  /** 漫画条漫模式：启用并发排队、骨架占位、单图重试与放大按钮 */
+  comicMode?: boolean
   /** PDF 本地书：正文里的 pdfpage:N 由浏览器渲染 */
   pdfBookId?: number
 }>()
@@ -27,11 +31,24 @@ defineEmits<{
   /** 打开段评（pn 为 -1 时是本章说） */
   review: [pn: number, text?: string]
   imgTap: [e: MouseEvent, img: ContentImage]
+  imgZoom: [chapterIndex: number, imageIndex: number]
   /** 段落图片加载完成（翻页模式重新分页） */
   imgLoad: []
   reload: []
   changeSource: []
 }>()
+
+/** 计算每个段落对应的漫画图片序号（0-based），用于展示页码与图集定位 */
+const comicImageIndexMap = computed(() => {
+  const map = new Map<number, number>()
+  let count = 0
+  props.seg.paras.forEach((p, idx) => {
+    if (p.type === 'img' && !(props.pdfBookId && pdfPageOf(p.img.display) !== null)) {
+      map.set(idx, count++)
+    }
+  })
+  return { map, total: count }
+})
 </script>
 
 <template>
@@ -43,18 +60,32 @@ defineEmits<{
     <n-button v-if="scrollMode" size="small" @click.stop="$emit('changeSource')">{{ t('换源') }}</n-button>
   </div>
   <template v-for="(p, i) in seg.paras" :key="i">
-    <p v-if="p.type === 'text'" class="para" :data-para="`${seg.index}-${i}`"><template v-if="p.parts"><template v-for="(part, j) in p.parts" :key="j"><template v-if="'text' in part">{{ part.text }}</template><img v-else class="inline-img" :class="{ clickable: part.img.clickable }" :src="imgSrc(part.img.display)" alt="" @click="$emit('imgTap', $event, part.img)" /></template></template><template v-else>{{ p.text }}</template><span v-if="p.last && reviewCount(seg.index, p.pn)" class="review-badge" @click.stop="$emit('review', p.pn, p.text)">{{ fmtReview(reviewCount(seg.index, p.pn)) }}</span></p>
+    <p v-if="p.type === 'text'" class="para" :data-para="`${seg.index}-${i}`"><template v-if="p.parts"><template v-for="(part, j) in p.parts" :key="j"><template v-if="'text' in part">{{ part.text }}</template><img v-else class="inline-img" :class="{ clickable: part.img.clickable }" :src="imgSrc(part.img.display, seg.index)" alt="" @click="$emit('imgTap', $event, part.img)" /></template></template><template v-else>{{ p.text }}</template><span v-if="p.last && reviewCount(seg.index, p.pn)" class="review-badge" @click.stop="$emit('review', p.pn, p.text)">{{ fmtReview(reviewCount(seg.index, p.pn)) }}</span></p>
     <pdf-page
       v-else-if="pdfBookId && pdfPageOf(p.img.display) !== null"
       :book-id="pdfBookId"
       :page="pdfPageOf(p.img.display)!"
       @load="$emit('imgLoad')"
     />
+    <comic-image
+      v-else-if="comicMode"
+      class="comic-para-img"
+      :src="imgSrc(p.img.display, seg.index)"
+      :page-index="comicImageIndexMap.map.get(i) ?? 0"
+      :total-pages="comicImageIndexMap.total"
+      :eager="(comicImageIndexMap.map.get(i) ?? 99) < 2"
+      :priority="(comicImageIndexMap.map.get(i) ?? 99) < 2 ? 'high' : 'normal'"
+      fit="scroll"
+      :clickable="p.img.clickable"
+      @load="$emit('imgLoad')"
+      @tap="(e) => $emit('imgTap', e, p.img)"
+      @zoom="$emit('imgZoom', seg.index, comicImageIndexMap.map.get(i) ?? 0)"
+    />
     <img
       v-else
       class="para-img"
       :class="{ full: p.img.style === 'full', clickable: p.img.clickable }"
-      :src="imgSrc(p.img.display)"
+      :src="imgSrc(p.img.display, seg.index)"
       :loading="scrollMode ? 'lazy' : undefined"
       alt=""
       @load="$emit('imgLoad')"
@@ -178,6 +209,10 @@ defineEmits<{
 
 .para-img.full {
   width: 100%;
+}
+
+.comic-para-img {
+  margin-bottom: var(--r-comic-gap, 0px);
 }
 
 .error {

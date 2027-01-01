@@ -20,6 +20,9 @@ const props = defineProps<{
   progressPercent: string
   reloading: boolean
   isComic: boolean
+  /** 漫画章内当前页（1-based）与总页数 */
+  comicPage?: number
+  comicTotal?: number
   isFullscreen: boolean
   isNight: boolean
   /** 主题色块（夜间 / 日间按钮） */
@@ -36,6 +39,8 @@ const emit = defineEmits<{
   goChapter: [index: number]
   /** 跳到本章内的位置（0-10000） */
   seek: [pos: number]
+  /** 漫画模式下直接跳到本章指定页（1-based） */
+  seekComicPage: [page: number]
   toc: []
   settings: []
   readAloud: []
@@ -90,8 +95,22 @@ function onDragEnd() {
 
   <transition name="slide-up">
     <footer v-if="visible" class="bottombar">
-      <!-- 章内进度：拖动时直接跳到本章对应位置（不用重新加载正文） -->
-      <div class="progress-row pos-row">
+      <!-- 漫画按页跳转 / 文字按百分比跳转 -->
+      <div v-if="isComic && (comicTotal ?? 0) > 1" class="progress-row pos-row">
+        <span class="row-label">{{ t('本话') }}</span>
+        <n-slider
+          class="pos-slider"
+          :value="Math.min(comicTotal ?? 1, Math.max(1, comicPage ?? 1))"
+          :min="1"
+          :max="comicTotal ?? 1"
+          :step="1"
+          :format-tooltip="(v: number) => t('第 {0} / {1} 页', [v, comicTotal ?? 1])"
+          style="flex: 1"
+          @update:value="(v: number) => $emit('seekComicPage', v)"
+        />
+        <span class="row-label">{{ comicPage ?? 1 }}/{{ comicTotal }}</span>
+      </div>
+      <div v-else class="progress-row pos-row">
         <span class="row-label">{{ t('本章') }}</span>
         <n-slider
           class="pos-slider"

@@ -16,7 +16,9 @@ import CustomThemeModal from '@/components/CustomThemeModal.vue'
 import ChangeSourceModal from '@/components/ChangeSourceModal.vue'
 import KeyBindingsModal from '@/components/KeyBindingsModal.vue'
 import ChapterBody from '@/components/reader/ChapterBody.vue'
+import ComicPager from '@/components/reader/ComicPager.vue'
 import { isPdfBook, pdfPageOf, primePages } from '@/utils/pdf'
+import { preloadImageUrls } from '@/utils/imageQueue'
 import ReaderMenu from '@/components/reader/ReaderMenu.vue'
 import ReaderTocDrawer from '@/components/reader/ReaderTocDrawer.vue'
 import ReaderSettingsDrawer from '@/components/reader/ReaderSettingsDrawer.vue'
@@ -27,7 +29,7 @@ import type { BookmarkDraft, Segment } from '@/components/reader/types'
 import { isNetworkError, proxyImage } from '@/api/http'
 import { useOfflineStore } from '@/stores/offline'
 import type { Book, Bookmark, BookSearchHit, Chapter } from '@/api/types'
-import { customFontId, customThemeKey, customToTheme, fontFamily, readerThemes, useReaderStore, type CustomTheme, type PageAnim } from '@/stores/reader'
+import { customFontId, customThemeKey, customToTheme, fontFamily, readerThemes, useReaderStore, type ComicMode, type CustomTheme, type PageAnim } from '@/stores/reader'
 import { parseContent, type ContentImage } from '@/utils/content'
 import { useScriptEffects } from '@/utils/effects'
 import { eventToKey, findAction } from '@/utils/keys'
@@ -140,6 +142,8 @@ const cssVars = computed(() => ({
   '--r-title-display': cfg.value.titleAlign === 'hidden' ? 'none' : 'block',
   '--r-title-top': `${cfg.value.titleTop ?? 0.4}em`,
   '--r-title-bottom': `${cfg.value.titleBottom ?? 1.2}em`,
+  '--r-comic-width': cfg.value.comicWidth === 0 ? '100%' : `${cfg.value.comicWidth ?? 860}px`,
+  '--r-comic-gap': `${cfg.value.comicGap ?? 0}px`,
 }))
 
 // ---------------- 正文加载、段评 ----------------
@@ -217,15 +221,114 @@ watch(curIndex, (idx) => {
 
 // ---------------- 翻页方式 ----------------
 
-/** 漫画（图片书源或混合型书源的漫画章）：固定上下滚动，图片铺满、无间隔 */
+/** 漫画（图片书源或混合型书源的漫画章）：支持条漫滚动、单页左/右开与宽屏双页 */
 /** PDF 本地书的正文是一页页的图片，也按漫画的方式排版 */
 const isPdf = computed(() => isPdfBook(book.value))
 const isComic = computed(() => !!book.value?.isImage || isPdf.value || !!chapterImageFlags[curIndex.value])
-/** 实际使用的翻页方式（漫画固定为上下滚动） */
-const mode = computed(() => (isComic.value ? "scroll" : cfg.value.mode))
-/** 分页模式：左右翻页 / 上下翻页 */
-const isPaged = computed(() => mode.value === "page" || mode.value === "vpage")
-const isVertical = computed(() => mode.value === "vpage")
+const comicMode = computed<ComicMode>(() => cfg.value.comicMode ?? 'scroll')
+const isComicPaged = computed(() => isComic.value && comicMode.value !== 'scroll')
+/** 实际使用的翻页方式 */
+const mode = computed(() => (isComic.value ? (isComicPaged.value ? 'comic-page' : 'scroll') : cfg.value.mode))
+/** 分页模式（文字书籍左右/上下翻页） */
+const isPaged = computed(() => mode.value === 'page' || mode.value === 'vpage')
+const isVertical = computed(() => mode.value === 'vpage')
+
+// ---------------- 漫画翻页状态与章内页码追踪 ----------------
+const comicPagerRef = ref<InstanceType<typeof ComicPager> | null>(null)
+const comicPageSeg = ref<Segment | null>(null)
+const comicPageLoading = ref(false)
+const comicInitImageIndex = ref(0)
+const comicPageNum = ref(1)
+const comicTotalNum = ref(0)
+let comicOpenSeq = 0
+let comicNextPreloadAbort: AbortController | null = null
+
+const comicPageImages = computed<ContentImage[]>(() =>
+  (comicPageSeg.value?.paras ?? []).flatMap((p) => (p.type === 'img' ? [p.img] : [])),
+)
+
+function warmNextComicChapter(nextIdx: number) {
+  if (!isComic.value || nextIdx < 0 || nextIdx >= chapters.value.length) return
+  comicNextPreloadAbort?.abort()
+  const controller = new AbortController()
+  comicNextPreloadAbort = controller
+  void fetchContent(nextIdx)
+    .then((c) => {
+      if (controller.signal.aborted || !c || c.video || c.audio) return
+      const imgs = parseContent(c.content)
+        .flatMap((p) => (p.type === 'img' ? [p.img.display] : []))
+        .filter((u) => !(isPdf.value && pdfPageOf(u) !== null))
+        .slice(0, 3)
+        .map((u) => imgSrc(u, nextIdx))
+      if (imgs.length) preloadImageUrls(imgs, controller.signal)
+    })
+    .catch(() => {})
+}
+
+async function openComicPage(index: number, pos = 0) {
+  const seq = ++comicOpenSeq
+  curIndex.value = index
+  comicPageLoading.value = true
+  const seg = await loadSegment(index)
+  if (seq !== comicOpenSeq) return
+  comicPageSeg.value = seg
+  const imgs = seg.paras.flatMap((p) => (p.type === 'img' ? [p.img] : []))
+  comicTotalNum.value = imgs.length
+  const targetIdx =
+    imgs.length === 0
+      ? 0
+      : pos < 0
+        ? imgs.length - 1
+        : Math.min(imgs.length - 1, Math.max(0, Math.round((pos / 10000) * Math.max(0, imgs.length - 1))))
+  comicInitImageIndex.value = targetIdx
+  comicPageNum.value = imgs.length ? targetIdx + 1 : 0
+  curPos.value = imgs.length > 1 ? Math.round((targetIdx / (imgs.length - 1)) * 10000) : 0
+  comicPageLoading.value = false
+  prefetch(index + 1)
+}
+
+function onComicPageChange(payload: { imageIndex: number; total: number }) {
+  comicPageNum.value = payload.total ? payload.imageIndex + 1 : 0
+  comicTotalNum.value = payload.total
+  curPos.value = payload.total > 1 ? Math.round((payload.imageIndex / (payload.total - 1)) * 10000) : 0
+  scheduleSave()
+}
+
+function syncComicScrollPage() {
+  if (!isComic.value || isComicPaged.value) return
+  const seg = segments.value.find((s) => s.index === curIndex.value)
+  if (!seg) return
+  const imgs = seg.paras.filter((p) => p.type === 'img')
+  comicTotalNum.value = imgs.length
+  if (!imgs.length) {
+    comicPageNum.value = 0
+    return
+  }
+  const s = scroller.value
+  const el = segRefs.get(curIndex.value)
+  if (!s || !el) {
+    comicPageNum.value = 1
+    return
+  }
+  const frames = el.querySelectorAll<HTMLElement>('[data-comic-page]')
+  if (!frames.length) {
+    comicPageNum.value = 1
+    return
+  }
+  const pivot = s.getBoundingClientRect().top + s.clientHeight * 0.35
+  let found = 0
+  for (let i = 0; i < frames.length; i++) {
+    const r = frames[i].getBoundingClientRect()
+    if (r.top <= pivot) found = Number(frames[i].dataset.comicPage ?? i)
+    else break
+  }
+  comicPageNum.value = Math.min(imgs.length, found + 1)
+  if (found >= imgs.length - 3) warmNextComicChapter(curIndex.value + 1)
+}
+
+onBeforeUnmount(() => {
+  comicNextPreloadAbort?.abort()
+})
 
 /** 窗口尺寸（判断是否双页） */
 const winSize = reactive({ w: window.innerWidth, h: window.innerHeight })
@@ -247,8 +350,21 @@ const {
   active: () => mode.value === 'scroll',
   isCached: (i) => contentCache.has(i),
   preload: (i) => fetchContent(i).catch(() => {}),
-  onScrolled: () => selection.show && textSel.update(),
+  onScrolled: () => {
+    if (selection.show) textSel.update()
+    if (isComic.value && !isComicPaged.value) syncComicScrollPage()
+  },
 })
+
+watch(
+  () => [isComic.value, isComicPaged.value, curIndex.value, segments.value.length] as const,
+  async () => {
+    if (isComic.value && !isComicPaged.value) {
+      await nextTick()
+      syncComicScrollPage()
+    }
+  },
+)
 
 // 左右翻页、上下翻页
 const {
@@ -285,11 +401,38 @@ async function goChapter(index: number, pos = 0, save = true) {
   if (index < 0 || index >= chapters.value.length) return
   showToc.value = false
   menuVisible.value = false
-  if (isPaged.value) await openPage(index, pos)
+  if (isComicPaged.value) await openComicPage(index, pos)
+  else if (isPaged.value) await openPage(index, pos)
   else await openScroll(index, pos)
   if (switchedPlayer) return
+  if (isComic.value && !isComicPaged.value) {
+    await nextTick()
+    syncComicScrollPage()
+    warmNextComicChapter(index + 1)
+  }
   progressState.ready = true
   if (save) saveProgress()
+}
+
+/** 漫画章内按页跳转（1-based） */
+function seekComicPage(pageOneBased: number) {
+  const targetIdx = Math.max(0, pageOneBased - 1)
+  if (isComicPaged.value) {
+    comicPagerRef.value?.goToImage(targetIdx)
+    return
+  }
+  const s = scroller.value
+  const el = segRefs.get(curIndex.value)
+  if (!s || !el) return
+  const target = el.querySelector<HTMLElement>(`[data-comic-page="${targetIdx}"]`)
+  if (!target) return
+  const sr = s.getBoundingClientRect()
+  const tr = target.getBoundingClientRect()
+  s.scrollTop += tr.top - sr.top
+  rememberScrollTop()
+  comicPageNum.value = pageOneBased
+  if (comicTotalNum.value > 1) curPos.value = Math.round((targetIdx / (comicTotalNum.value - 1)) * 10000)
+  scheduleSave()
 }
 
 /** 章内进度条：在当前章节内跳到 pos（0-10000），不重新加载正文 */
@@ -338,7 +481,11 @@ async function reloadChapter(targetIndex = curIndex.value) {
       return null
     })
     if (!res) return
-    if (isPaged.value) {
+    if (isComicPaged.value) {
+      if (idx === curIndex.value || comicPageSeg.value?.index === idx) {
+        await goChapter(idx, idx === curIndex.value ? curPos.value : 0)
+      }
+    } else if (isPaged.value) {
       if (idx === curIndex.value || pageSeg.value?.index === idx) {
         await goChapter(idx, idx === curIndex.value ? curPos.value : 0)
       }
@@ -605,20 +752,33 @@ function onKey(e: KeyboardEvent) {
     menuVisible.value = false
     return
   }
+  if (isComicPaged.value) {
+    const pager = comicPagerRef.value
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault()
+      pager?.isRtl ? pager.next() : pager?.prev()
+      return
+    }
+    if (e.key === 'ArrowRight') {
+      e.preventDefault()
+      pager?.isRtl ? pager.prev() : pager?.next()
+      return
+    }
+  }
   const key = eventToKey(e)
   if (!key) return
   const action = findAction(cfg.value.keys, key)
   if (!action) return
   if (showToc.value && action !== "toc") return
   // 上下滚动模式：↑↓ 保持浏览器原本的逐行滚动
-  if (!isPaged.value && (key === "ArrowUp" || key === "ArrowDown") && (action === "nextPage" || action === "prevPage")) return
+  if (!isPaged.value && !isComicPaged.value && (key === "ArrowUp" || key === "ArrowDown") && (action === "nextPage" || action === "prevPage")) return
   e.preventDefault()
   switch (action) {
     case "nextPage":
-      isPaged.value ? nextPage() : scrollBy(1)
+      isComicPaged.value ? comicPagerRef.value?.next() : isPaged.value ? nextPage() : scrollBy(1)
       break
     case "prevPage":
-      isPaged.value ? prevPage() : scrollBy(-1)
+      isComicPaged.value ? comicPagerRef.value?.prev() : isPaged.value ? prevPage() : scrollBy(-1)
       break
     case "nextChapter":
       nextChapter()
@@ -660,7 +820,7 @@ watch(
   },
 )
 
-watch(mode, async () => {
+watch([mode, comicMode], async () => {
   if (!loadingInit.value && chapters.value.length) {
     await nextTick()
     if (!switchedPlayer) await goChapter(curIndex.value, curPos.value, false)
@@ -740,6 +900,8 @@ const clickingImg = ref(false)
  * 漫画、行内小图（表情等）交给翻页 / 菜单
  */
 const viewerSrc = ref('')
+const viewerImages = ref<string[]>([])
+const viewerIndex = ref(0)
 const showViewer = ref(false)
 function onImgTap(e: MouseEvent, index: number, img: ContentImage) {
   if (img.clickable) {
@@ -749,7 +911,22 @@ function onImgTap(e: MouseEvent, index: number, img: ContentImage) {
   }
   if (isComic.value || img.style === 'text' || selection.show) return
   e.stopPropagation()
-  viewerSrc.value = imgSrc(img.display)
+  viewerImages.value = []
+  viewerIndex.value = 0
+  viewerSrc.value = imgSrc(img.display, index)
+  showViewer.value = true
+}
+
+function openComicViewer(chapterIndex: number, imageIndex: number) {
+  const seg = isComicPaged.value
+    ? comicPageSeg.value
+    : segments.value.find((s) => s.index === chapterIndex)
+  const urls = (seg?.paras ?? [])
+    .flatMap((p) => (p.type === 'img' && !(isPdf.value && pdfPageOf(p.img.display) !== null) ? [imgSrc(p.img.display, chapterIndex)] : []))
+  if (!urls.length) return
+  viewerImages.value = urls
+  viewerIndex.value = Math.min(urls.length - 1, Math.max(0, imageIndex))
+  viewerSrc.value = urls[viewerIndex.value] ?? ''
   showViewer.value = true
 }
 
@@ -786,8 +963,8 @@ async function triggerSourceCallback(event: string, notifyError = true) {
   }
 }
 
-function imgSrc(src: string) {
-  return proxyImage(src, { bookId: bookId.value, sourceId: book.value?.sourceId })
+function imgSrc(src: string, chapterIndex?: number) {
+  return proxyImage(src, { bookId: bookId.value, sourceId: book.value?.sourceId, chapterIndex })
 }
 
 // ---------------- 自动阅读 ----------------
@@ -876,6 +1053,33 @@ watch(curIndex, (n, o) => {
     <!-- 网页不能改屏幕亮度，只能盖一层半透明黑色；不拦截点击 -->
     <div v-if="(cfg.brightness ?? 100) < 100" class="dim-layer" :style="{ opacity: (100 - (cfg.brightness ?? 100)) / 100 }" />
 
+    <!-- 漫画翻页模式（单页左/右开、宽屏双页） -->
+    <comic-pager
+      v-if="mode === 'comic-page' && !loadingInit"
+      ref="comicPagerRef"
+      :title="curTitle"
+      :loading="comicPageLoading"
+      :error="comicPageSeg?.error"
+      :images="comicPageImages"
+      :img-src="(src: string) => imgSrc(src, curIndex)"
+      :comic-mode="comicMode === 'scroll' ? 'ltr' : comicMode"
+      :fit="cfg.comicFit ?? 'contain'"
+      :cover-offset="cfg.comicCoverOffset !== false"
+      :preload-count="cfg.comicPreload ?? 4"
+      :tap-next-on-left="cfg.tapNextOnLeft"
+      :initial-image-index="comicInitImageIndex"
+      :pdf-book-id="isPdf ? bookId : undefined"
+      @toggle-menu="menuVisible = !menuVisible"
+      @next-chapter="curIndex < chapters.length - 1 ? goChapter(curIndex + 1, 0) : message.info(t('已经是最后一章了'))"
+      @prev-chapter="curIndex > 0 ? goChapter(curIndex - 1, -1) : message.info(t('已经是第一章了'))"
+      @reload="reloadChapter(curIndex)"
+      @change-source="showChange = true"
+      @page-change="onComicPageChange"
+      @near-end="warmNextComicChapter(curIndex + 1)"
+      @img-click="(img: ContentImage) => onImgClick(curIndex, img)"
+      @open-viewer="(idx: number) => openComicViewer(curIndex, idx)"
+    />
+
     <!-- 滚动模式 -->
     <div v-if="mode === 'scroll' && !loadingInit" ref="scroller" class="scroller" @scroll.passive="onScroll" @touchstart.passive="onScrollerTouchStart" @touchend.passive="onScrollerTouchEnd" @touchcancel.passive="onScrollerTouchEnd" @click="onTap">
       <div class="paper">
@@ -885,10 +1089,12 @@ watch(curIndex, (n, o) => {
             :review-count="reviewCount"
             :fmt-review="fmtReview"
             :img-src="imgSrc"
+            :comic-mode="isComic"
             :pdf-book-id="isPdf ? bookId : undefined"
             scroll-mode
             @review="(pn: number, text?: string) => openReview(seg.index, pn, text)"
             @img-tap="(e: MouseEvent, img: ContentImage) => onImgTap(e, seg.index, img)"
+            @img-zoom="openComicViewer"
             @reload="reloadChapter(seg.index)"
             @change-source="showChange = true"
           />
@@ -897,6 +1103,9 @@ watch(curIndex, (n, o) => {
           <n-spin v-if="loadingMore" size="small" />
           <span v-else-if="segments.length && segments[segments.length - 1].index >= chapters.length - 1">{{ t('— 全书完 —') }}</span>
         </div>
+      </div>
+      <div v-if="isComic && comicTotalNum > 0 && !menuVisible" class="comic-page-pill" aria-live="off">
+        {{ t('{0} / {1}', [comicPageNum, comicTotalNum]) }}
       </div>
     </div>
 
@@ -944,6 +1153,8 @@ watch(curIndex, (n, o) => {
       :progress-percent="progressPercent"
       :reloading="reloading"
       :is-comic="isComic"
+      :comic-page="comicPageNum"
+      :comic-total="comicTotalNum"
       :is-fullscreen="isFullscreen"
       :is-night="cfg.theme === 'night'"
       :theme-bg="theme.bg"
@@ -955,6 +1166,7 @@ watch(curIndex, (n, o) => {
       @next-chapter="nextChapter"
       @go-chapter="goChapter"
       @seek="seekInChapter"
+      @seek-comic-page="seekComicPage"
       @toc="showToc = true"
       @settings="showSettings = true"
       @read-aloud="tts.active ? (menuVisible = false) : ttsStart()"
@@ -998,7 +1210,7 @@ watch(curIndex, (n, o) => {
     </div>
 
     <change-source-modal v-model:show="showChange" :book="book" @changed="onChanged" />
-    <image-viewer v-model:show="showViewer" :src="viewerSrc" />
+    <image-viewer v-model:show="showViewer" :src="viewerSrc" :images="viewerImages" v-model:index="viewerIndex" />
     <read-aloud-panel
       v-if="tts.active"
       :state="tts.state"
@@ -1137,10 +1349,28 @@ watch(curIndex, (n, o) => {
   font-weight: var(--r-weight);
 }
 
-/* 漫画：图片铺满纸张宽度，上下无间隔，章节名只占一行 */
+/* 漫画：按设置宽度铺排，支持自定义页间距，滚动锚定减少长图撑开抖动 */
+.reader.comic .scroller {
+  overflow-anchor: auto;
+}
+
 .reader.comic .paper {
   padding: 0;
-  max-width: min(100%, 860px);
+  max-width: min(100%, var(--r-comic-width, 860px));
+}
+
+.comic-page-pill {
+  position: fixed;
+  right: calc(12px + env(safe-area-inset-right));
+  bottom: calc(12px + env(safe-area-inset-bottom));
+  z-index: 8;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.58);
+  color: #fff;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
 }
 
 .reader.comic .chapter {

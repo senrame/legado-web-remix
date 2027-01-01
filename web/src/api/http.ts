@@ -186,7 +186,7 @@ export async function requestArrayBuffer(method: string, url: string, init: Requ
 
 export const http = {
   get: <T = any>(url: string, signal?: AbortSignal) => request<T>('GET', url, undefined, { signal }),
-  post: <T = any>(url: string, body?: unknown) => request<T>('POST', url, body ?? {}),
+  post: <T = any>(url: string, body?: unknown, signal?: AbortSignal) => request<T>('POST', url, body ?? {}, { signal }),
   postRaw: <T = any>(url: string, body: string) => request<T>('POST', url, body, { raw: true }),
   postBlob: <T = any>(url: string, body: Blob) => request<T>('POST', url, body),
   put: <T = any>(url: string, body?: unknown) => request<T>('PUT', url, body ?? {}),
@@ -252,10 +252,18 @@ export async function streamNdjson<T = unknown>(
   }
 }
 
-/** 通过后端代理加载图片（带书源请求头、cookie，支持封面解密） */
+/** 通过后端代理加载图片（带书源请求头、cookie、章节 Referer，支持封面与正文图片解密） */
 export function proxyImage(
   url: string | null | undefined,
-  opts: { sourceId?: number | null; origin?: string; bookId?: number; cover?: boolean } = {},
+  opts: {
+    sourceId?: number | null
+    rssSourceId?: number | null
+    origin?: string
+    bookId?: number
+    cover?: boolean
+    chapterIndex?: number
+    refresh?: boolean
+  } = {},
 ): string {
   if (!url) return ''
   if (url.startsWith('data:image')) return url
@@ -263,8 +271,13 @@ export function proxyImage(
   if (url.startsWith('/api/')) return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(getToken())
   const p = new URLSearchParams({ url, token: getToken() })
   if (opts.sourceId) p.set('sourceId', String(opts.sourceId))
+  if (opts.rssSourceId) p.set('rssSourceId', String(opts.rssSourceId))
   if (opts.origin) p.set('origin', opts.origin)
   if (opts.bookId) p.set('bookId', String(opts.bookId))
   if (opts.cover) p.set('cover', 'true')
+  if (opts.chapterIndex !== undefined && Number.isInteger(opts.chapterIndex) && opts.chapterIndex >= 0) {
+    p.set('chapterIndex', String(opts.chapterIndex))
+  }
+  if (opts.refresh) p.set('refresh', '1')
   return `/api/proxy/image?${p.toString()}`
 }
