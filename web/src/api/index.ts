@@ -110,6 +110,8 @@ export type SourceCheckEvent =
   | { type: 'progress'; progress: { id: number; name: string; stage: string; elapsed: number } }
   | { type: 'end' }
 
+export type AiApiFormat = 'chat_completions' | 'responses'
+
 export interface AiModel {
   readonly id: number
   readonly name: string
@@ -118,6 +120,9 @@ export interface AiModel {
   readonly hasApiKey: boolean
   readonly temperature: number | null
   readonly maxTokens: number | null
+  readonly apiFormat?: AiApiFormat
+  readonly stream?: boolean
+  readonly reasoningEffort?: string | null
 }
 export interface AiModelInput {
   name: string
@@ -126,6 +131,9 @@ export interface AiModelInput {
   apiKey: string
   temperature: number | null
   maxTokens: number | null
+  apiFormat?: AiApiFormat
+  stream?: boolean
+  reasoningEffort?: string | null
 }
 export interface AiRepairDiff {
   readonly field: string
@@ -139,7 +147,8 @@ export type AiRepairEvent =
    | { readonly type: 'activity'; readonly stage: AiRepairStage; readonly activity: 'http' | 'browser' | 'verification' | 'response'; readonly status?: number }
    | { readonly type: 'progress'; readonly phase: 'check'; readonly stage: AiRepairStage }
    | { readonly type: 'progress'; readonly phase: 'model'; readonly stage: AiRepairStage; readonly round: number }
-  | { readonly type: 'evidence'; readonly evidence: { readonly stage: string | null; readonly error: string; readonly errorType: string | null; readonly requests: readonly { readonly stage: string; readonly method: string; readonly url: string; readonly status: number; readonly body: string }[]; readonly hits: Readonly<Record<string, number>> } }
+   | { readonly type: 'model-progress'; readonly stage: AiRepairStage; readonly round: number; readonly phase: 'reasoning' | 'output'; readonly outputChars: number; readonly reasoningChars: number; readonly preview?: string }
+  | { readonly type: 'evidence'; readonly evidence: { readonly stage: string | null; readonly error: string; readonly errorType: string | null; readonly requests: readonly { readonly stage: string; readonly method: string; readonly url: string; readonly status: number; readonly body: string }[]; readonly hits: Readonly<Record<string, number>>; readonly samples?: Readonly<Record<string, unknown>>; readonly diagnostics?: readonly string[] } }
   | { readonly type: 'log'; readonly message: string; readonly stage?: string; readonly round?: number }
    | { readonly type: 'result'; readonly source: string; readonly diff: AiRepairDiff[]; readonly autoApplicable: boolean }
    | { readonly type: 'awaiting-confirmation'; readonly source: string; readonly diff: AiRepairDiff[]; readonly confirmationToken: string; readonly risks: string[] }

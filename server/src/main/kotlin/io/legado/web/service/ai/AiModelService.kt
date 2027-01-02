@@ -22,6 +22,19 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
+enum class AiApiFormat(val wire: String) {
+    CHAT_COMPLETIONS("chat_completions"),
+    RESPONSES("responses");
+
+    companion object {
+        fun parse(value: String?): AiApiFormat = when (value?.trim()?.lowercase()) {
+            null, "", "chat_completions", "chat", "completions" -> CHAT_COMPLETIONS
+            "responses", "response" -> RESPONSES
+            else -> throw BadRequestException("不支持的 AI 接口协议")
+        }
+    }
+}
+
 data class AiModelInput(
     val name: String = "",
     val baseUrl: String = "",
@@ -29,7 +42,14 @@ data class AiModelInput(
     val apiKey: String = "",
     val temperature: Double? = null,
     val maxTokens: Int? = null,
-)
+    val apiFormat: String? = null,
+    val stream: Boolean? = null,
+    val reasoningEffort: String? = null,
+) {
+    val resolvedApiFormat: AiApiFormat get() = AiApiFormat.parse(apiFormat)
+    val resolvedStream: Boolean get() = stream ?: true
+    val resolvedReasoningEffort: String? get() = reasoningEffort?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+}
 
 data class AiModelDto(
     val id: Long,
@@ -39,6 +59,9 @@ data class AiModelDto(
     val hasApiKey: Boolean,
     val temperature: Double?,
     val maxTokens: Int?,
+    val apiFormat: String = AiApiFormat.CHAT_COMPLETIONS.wire,
+    val stream: Boolean = true,
+    val reasoningEffort: String? = null,
 )
 
 class AiModelService {
@@ -89,8 +112,18 @@ class AiModelService {
             }
         }
     }
-    private fun dto(id: Long, c: AiModelInput) =
-        AiModelDto(id, c.name, c.baseUrl, c.model, c.apiKey.isNotEmpty(), c.temperature, c.maxTokens)
+    private fun dto(id: Long, c: AiModelInput) = AiModelDto(
+        id = id,
+        name = c.name,
+        baseUrl = c.baseUrl,
+        model = c.model,
+        hasApiKey = c.apiKey.isNotEmpty(),
+        temperature = c.temperature,
+        maxTokens = c.maxTokens,
+        apiFormat = c.resolvedApiFormat.wire,
+        stream = c.resolvedStream,
+        reasoningEffort = c.resolvedReasoningEffort,
+    )
 
     suspend fun list(user: UserPrincipal): List<AiModelDto> = dbQuery {
         AiModels.selectAll().where { AiModels.userId eq user.id }.map {
@@ -133,9 +166,26 @@ class AiModelService {
         }
         if (input.temperature?.let { !it.isFinite() || it !in 0.0..2.0 } == true ||
             input.maxTokens?.let { it !in 1..131072 } == true) throw BadRequestException("AI 模型参数无效")
+        val apiFormat = AiApiFormat.parse(input.apiFormat).wire
+        val effort = input.resolvedReasoningEffort
+        if (effort != null && effort !in VALID_REASONING_EFFORTS) {
+            throw BadRequestException("不支持的推理强度设置")
+        }
         val key = input.apiKey.takeIf { it.isNotBlank() }?.let { crypt(it, true) } ?: old?.apiKey
             ?: throw BadRequestException("请填写 API Key")
-        return input.copy(name = input.name.trim(), model = input.model.trim(), baseUrl = baseUrl, apiKey = key)
+        return input.copy(
+            name = input.name.trim(),
+            model = input.model.trim(),
+            baseUrl = baseUrl,
+            apiKey = key,
+            apiFormat = apiFormat,
+            stream = input.resolvedStream,
+            reasoningEffort = effort,
+        )
+    }
+
+    companion object {
+        private val VALID_REASONING_EFFORTS = setOf("none", "minimal", "low", "medium", "high", "xhigh")
     }
 
     suspend fun delete(user: UserPrincipal, id: Long) {

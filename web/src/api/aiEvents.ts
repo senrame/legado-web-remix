@@ -29,6 +29,20 @@ export function parseAiRepairEvent(value: unknown): AiRepairEvent | null {
       if (phase === 'model' && isRound(value.round)) return { type: 'progress', phase, stage, round: value.round }
       return null
     }
+    case 'model-progress': {
+      const { stage, round, phase, outputChars, reasoningChars, preview } = value
+      if (!isStage(stage) || !isRound(round) || (phase !== 'reasoning' && phase !== 'output')) return null
+      if (typeof outputChars !== 'number' || !Number.isFinite(outputChars) || typeof reasoningChars !== 'number' || !Number.isFinite(reasoningChars)) return null
+      return {
+        type: 'model-progress',
+        stage,
+        round,
+        phase,
+        outputChars,
+        reasoningChars,
+        ...(typeof preview === 'string' && preview ? { preview } : {}),
+      }
+    }
     case 'log': {
       const { message, stage, round } = value
       if (typeof message !== 'string' || (stage !== undefined && !isStage(stage)) || (round !== undefined && !isRound(round))) return null

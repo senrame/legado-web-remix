@@ -56,13 +56,27 @@ const now = ref(Date.now())
 const failed = ref(false)
 const startedAt = ref<number | null>(null)
 const activity = ref('')
+const activityKey = ref('')
 /** 当前动作开始的时间：长时间没有新事件时，让用户看到正在等哪一步、等了多久 */
 const activityAt = ref<number | null>(null)
 const waitingModel = ref(false)
+const modelStreamPhase = ref<'reasoning' | 'output' | ''>('')
+const modelOutputChars = ref(0)
+const modelReasoningChars = ref(0)
+const modelPreview = ref('')
 const elapsed = computed(() => startedAt.value === null ? 0 : Math.max(0, Math.floor((now.value - startedAt.value) / 1000)))
 const activityElapsed = computed(() => activityAt.value === null ? 0 : Math.max(0, Math.floor((now.value - activityAt.value) / 1000)))
-function setActivity(text: string, model = false) {
-  if (text !== activity.value) activityAt.value = Date.now()
+function resetModelStream() {
+  modelStreamPhase.value = ''
+  modelOutputChars.value = 0
+  modelReasoningChars.value = 0
+  modelPreview.value = ''
+}
+function setActivity(text: string, model = false, key = text) {
+  if (key !== activityKey.value) {
+    activityKey.value = key
+    activityAt.value = Date.now()
+  }
   activity.value = text
   waitingModel.value = model
 }
@@ -71,6 +85,7 @@ const options = computed(() => models.value.map((m) => ({ label: m.name, value: 
 const stages: Record<string, string> = { search: t('搜索'), bookInfo: t('详情'), toc: t('目录'), content: t('正文'), explore: t('发现') }
 const logMessages: Record<string, string> = {
   '补丁没有新改动，跳过重复校验': t('补丁没有新改动，跳过重复校验'),
+  '规则预检未通过，准备重试': t('规则预检未通过，准备重试'),
   '检查当前书源': t('检查当前书源'), '请求修复规则': t('请求修复规则'), '重新校验规则': t('重新校验规则'),
   '当前阶段仍未通过': t('当前阶段仍未通过'), '当前阶段已通过': t('当前阶段已通过'), '补丁无效，准备重试': t('补丁无效，准备重试'),
 }
@@ -86,8 +101,10 @@ function resetStages() {
   stageStates.value = blankStages()
   startedAt.value = null
   activity.value = ''
+  activityKey.value = ''
   activityAt.value = null
   waitingModel.value = false
+  resetModelStream()
   now.value = Date.now()
   stopTimer()
 }
@@ -105,7 +122,7 @@ function passPriorStages(stage: AiRepairStage) {
     stageStates.value[key] = { ...state, status: 'passed', activity: '', startedAt: state.startedAt ?? at, endedAt: state.endedAt ?? at }
   }
 }
-function startStage(stage: AiRepairStage, activity: string) {
+function startStage(stage: AiRepairStage, activityText: string) {
   passPriorStages(stage)
   const at = Date.now()
   for (const key of stageOrder.value) {
@@ -115,7 +132,7 @@ function startStage(stage: AiRepairStage, activity: string) {
   const state = stageStates.value[stage]
   stageStates.value[stage] = {
     status: 'running',
-    activity,
+    activity: activityText,
     elapsedMs: state.elapsedMs + (state.startedAt !== null && state.endedAt !== null ? Math.max(0, state.endedAt - state.startedAt) : 0),
     startedAt: state.endedAt === null && state.startedAt !== null ? state.startedAt : at,
     endedAt: null,
@@ -278,12 +295,27 @@ async function start(confirmed: boolean | MouseEvent = false) {
           break
         }
         case 'progress':
+          resetModelStream()
           if (event.phase === 'model') modelCalled.value = true
           if (event.phase === 'check') setActivity(t('正在检测：{0}', [stages[event.stage]]))
-          else setActivity(t('等待模型回复：{0} 第 {1} 轮', [stages[event.stage], event.round]), true)
+          else setActivity(t('等待模型回复：{0} 第 {1} 轮', [stages[event.stage], event.round]), true, `model:${event.stage}:${event.round}`)
           startStage(event.stage, event.phase === 'check' ? t('正在检查') : t('正在修复（第 {0} 轮）', [event.round]))
           break
+        case 'model-progress': {
+          modelCalled.value = true
+          modelStreamPhase.value = event.phase
+          modelOutputChars.value = event.outputChars
+          modelReasoningChars.value = event.reasoningChars
+          if (event.preview) modelPreview.value = event.preview
+          const detail = event.phase === 'reasoning'
+            ? (event.reasoningChars > 0 ? t('模型思考中（{0} 字）', [event.reasoningChars]) : t('模型思考中'))
+            : t('模型正在生成规则（{0} 字）', [event.outputChars])
+          stageStates.value[event.stage].activity = detail
+          setActivity(`${stages[event.stage]} · ${detail}`, true, `model-stream:${event.stage}:${event.round}:${event.phase}`)
+          break
+        }
         case 'evidence': {
+          resetModelStream()
           evidence.value.push(JSON.stringify(event.evidence, null, 2))
           const stage = event.evidence.stage
           if (stage === null) passAllStages()
@@ -291,9 +323,10 @@ async function start(confirmed: boolean | MouseEvent = false) {
           break
         }
         case 'log': if (event.message === '请求修复规则') modelCalled.value = true; logs.value.push([event.stage ? stages[event.stage] : '', event.round ? t('第 {0} 轮', [event.round]) : '', logMessages[event.message] ?? event.message].filter(Boolean).join(' · ')); break
-        case 'result': result.value = event.source; diff.value = event.diff; autoApplicable.value = event.autoApplicable; passAllStages(); break
-        case 'awaiting-confirmation': result.value = event.source; diff.value = event.diff; confirmationToken.value = event.confirmationToken; risks.value = event.risks; break
+        case 'result': resetModelStream(); result.value = event.source; diff.value = event.diff; autoApplicable.value = event.autoApplicable; passAllStages(); break
+        case 'awaiting-confirmation': resetModelStream(); result.value = event.source; diff.value = event.diff; confirmationToken.value = event.confirmationToken; risks.value = event.risks; break
         case 'detect-failed': {
+          resetModelStream()
           const stageName = stages[event.stage] ?? event.stage
           switch (event.code) {
             case 'search-landing': error.value = event.stage === 'explore'
@@ -320,8 +353,8 @@ async function start(confirmed: boolean | MouseEvent = false) {
           else failRunningStages()
           break
         }
-        case 'error': error.value = event.code === 'challenge' ? t('网站需要验证，已停止 AI 修复，请完成验证后重试') : event.message.trim() ? t(event.message) : t('AI 修复失败，请检查模型设置或重试'); failed.value = true; failRunningStages(); break
-        case 'end': break
+        case 'error': resetModelStream(); error.value = event.code === 'challenge' ? t('网站需要验证，已停止 AI 修复，请完成验证后重试') : event.message.trim() ? t(event.message) : t('AI 修复失败，请检查模型设置或重试'); failed.value = true; failRunningStages(); break
+        case 'end': resetModelStream(); break
       }
     }
     if (props.sourceId !== undefined) await aiApi.repair({ sourceId: props.sourceId, modelId: chosen ?? 0,
@@ -334,7 +367,7 @@ async function start(confirmed: boolean | MouseEvent = false) {
     failed.value = true
     if (e instanceof Error) error.value = e.name === 'AbortError' ? t('已停止修复') : e.message
     else throw e
-   } finally { if (session === sessionId) { running.value = false; controller = null; activity.value = ''; activityAt.value = null; waitingModel.value = false; now.value = Date.now(); stopTimer() } }
+   } finally { if (session === sessionId) { running.value = false; controller = null; activity.value = ''; activityKey.value = ''; activityAt.value = null; waitingModel.value = false; resetModelStream(); now.value = Date.now(); stopTimer() } }
    if (session !== sessionId || abort.signal.aborted || !props.queue || props.queue.cancelled || !autoApply.value || confirmationToken.value) return
    if (failed.value) { await leave(props.queue.next ? 'next' : 'end'); return }
    if (error.value || !result.value) return
@@ -388,7 +421,18 @@ async function save() {
       <p v-if="startedAt !== null" aria-live="polite">
         <template v-if="running && activity">{{ t('{0}（{1} 秒）', [activity, activityElapsed]) }} · </template>{{ t('已用时 {0} 秒', [elapsed]) }}
       </p>
-      <p v-if="running && waitingModel && activityElapsed >= 20" class="muted small">{{ t('模型生成规则通常需要几十秒到几分钟，仍在等待回复。可以随时停止。') }}</p>
+      <div v-if="running && (modelStreamPhase || modelPreview)" class="stream-box" aria-live="off">
+        <div class="stream-head">
+          <span>{{ t('模型实时输出') }}</span>
+          <span class="muted small">
+            <template v-if="modelReasoningChars > 0">{{ t('思考 {0} 字', [modelReasoningChars]) }}</template>
+            <template v-if="modelReasoningChars > 0 && modelOutputChars > 0"> · </template>
+            <template v-if="modelOutputChars > 0">{{ t('输出 {0} 字', [modelOutputChars]) }}</template>
+          </span>
+        </div>
+        <pre v-if="modelPreview" class="stream-preview">{{ modelPreview }}</pre>
+      </div>
+      <p v-if="running && waitingModel && !modelStreamPhase && activityElapsed >= 20" class="muted small">{{ t('模型生成规则通常需要几十秒到几分钟，仍在等待回复。可以随时停止。') }}</p>
       <ol v-if="logs.length" class="repair-log" aria-live="polite"><li v-for="(log, i) in logs" :key="i">{{ log }}</li></ol>
       <details v-for="(item, index) in evidence" :key="index"><summary>{{ t('第 {0} 轮', [index + 1]) }} · {{ t('详情') }}</summary><pre>{{ item }}</pre></details>
       <n-alert v-if="error" type="error" style="margin-top: 16px">{{ error }}</n-alert>
@@ -431,6 +475,9 @@ async function save() {
 .stage-name { min-width: 48px; font-weight: 600; }
 .stage-text { flex: 1; }
 .stage-elapsed { color: var(--app-accent); font-variant-numeric: tabular-nums; }
+.stream-box { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--app-border); border-radius: 8px; background: color-mix(in srgb, var(--app-surface) 85%, transparent); }
+.stream-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; font-weight: 500; }
+.stream-preview { margin: 8px 0 0; max-height: 120px; overflow-y: auto; font-size: 12px; line-height: 1.5; color: var(--app-muted); }
 .repair-log { padding-left: 24px; line-height: 1.8; }
 .repair-queue { display: grid; gap: 4px; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--app-border); }
 .queue-actions { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--app-border); }
