@@ -3,11 +3,15 @@ package io.legado.web.webview
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
+import io.ktor.server.request.receiveText
+import io.ktor.server.response.header
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
+import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.server.websocket.WebSockets
@@ -19,8 +23,12 @@ import io.legado.app.help.engine.Engine
 import io.legado.app.help.engine.EngineContext
 import io.legado.app.help.engine.MemoryEngineStore
 import io.legado.app.help.engine.WebViewProvider
+import io.legado.app.help.http.CookieStore
+import io.legado.app.help.source.SourceVerificationHelp
+import io.legado.app.model.analyzeRule.AnalyzeUrl
 import io.legado.web.config.DbSettings
 import io.legado.web.db.DatabaseFactory
+import io.legado.web.security.NetworkGuard
 import io.legado.web.service.BrowserBridge
 import io.legado.web.service.SettingService
 import kotlinx.coroutines.Dispatchers
@@ -153,20 +161,20 @@ class CloakRemoteBrowserStealthTest {
                 assertFalse("Runtime.evaluate" in methods, "Cloak must not run detectDesktop Runtime.evaluate during load")
                 assertFalse("Page.reload" in methods, "Cloak must not auto-reload during challenge load")
 
-                val setBounds = commands.firstOrNull { it.first == "Browser.setWindowBounds" }?.second
-                assertEquals(7, setBounds?.get("windowId")?.asInt)
-                assertEquals("maximized", setBounds?.getAsJsonObject("bounds")?.get("windowState")?.asString)
+                val setBounds = commands.filter { it.first == "Browser.setWindowBounds" }.map { it.second }
+                assertEquals(1, setBounds.size)
+                assertEquals(7, setBounds[0].get("windowId")?.asInt)
+                assertEquals(1280, setBounds[0].getAsJsonObject("bounds")?.get("width")?.asInt)
+                assertEquals(800, setBounds[0].getAsJsonObject("bounds")?.get("height")?.asInt)
                 val nav = commands.first { it.first == "Page.navigate" }.second
                 assertEquals("https://protected.example/list", nav.get("referrer")?.asString)
 
-                // Manual mobile switch applies viewport override; switching back to desktop clears override cleanly.
+                // Cloak refuses mobile viewport emulation to protect desktop browser fingerprint consistency.
                 session.input(RemoteSession.Input(type = "viewMode", action = "mobile"))
-                assertFalse(session.desktop)
-                assertTrue(commands.any { it.first == "Emulation.setDeviceMetricsOverride" && it.second.get("mobile")?.asBoolean == true })
-                session.input(RemoteSession.Input(type = "viewMode", action = "desktop"))
-                assertTrue(session.desktop)
-                assertTrue(commands.any { it.first == "Emulation.clearDeviceMetricsOverride" })
-                assertTrue(commands.any { it.first == "Emulation.setTouchEmulationEnabled" && it.second.get("enabled")?.asBoolean == false })
+                assertTrue(session.desktop, "Cloak remote session must stay locked to desktop mode")
+                assertFalse(commands.any { it.first == "Emulation.setDeviceMetricsOverride" })
+                assertFalse(commands.any { it.first == "Emulation.setTouchEmulationEnabled" })
+                assertFalse(commands.any { it.first == "Page.reload" })
 
                 session.close()
             }
@@ -730,6 +738,203 @@ class CloakRemoteBrowserStealthTest {
             Engine.store = prevStore
             server.stop(0, 1000)
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cloakRestoresMaximizedWindowBeforeApplyingComfortableDesktopBounds() = runBlocking {
+        val commands = Collections.synchronizedList(mutableListOf<Pair<String, JsonObject>>())
+        val server = startFakeCdp { method, request ->
+            val params = request.getAsJsonObject("params") ?: JsonObject()
+            commands.add(method to params)
+            if (method == "Browser.getWindowForTarget") {
+                reply(request, JsonObject().apply {
+                    addProperty("windowId", 11)
+                    add("bounds", JsonObject().apply {
+                        addProperty("width", 1920)
+                        addProperty("height", 1080)
+                        addProperty("windowState", "maximized")
+                    })
+                })
+                true
+            } else {
+                false
+            }
+        }
+        val dir = Files.createTempDirectory("cloak-remote-bounds-").toFile()
+        val port = server.engine.resolvedConnectors().single().port
+        val manager = RemoteBrowserManager(
+            cdp = { "http://127.0.0.1:$port" },
+            contexts = BrowserContexts(dir.resolve("contexts")),
+            usingCloak = true,
+        )
+        try {
+            withTimeout(8_000) {
+                val session = manager.open(
+                    RemoteBrowserManager.OpenRequest(
+                        method = "GET",
+                        url = "https://protected.example/",
+                    )
+                )
+                val setBounds = commands.filter { it.first == "Browser.setWindowBounds" }.map { it.second }
+                assertEquals(2, setBounds.size)
+                assertEquals("normal", setBounds[0].getAsJsonObject("bounds")?.get("windowState")?.asString)
+                assertEquals(1280, setBounds[1].getAsJsonObject("bounds")?.get("width")?.asInt)
+                assertEquals(800, setBounds[1].getAsJsonObject("bounds")?.get("height")?.asInt)
+                session.close()
+            }
+        } finally {
+            manager.close()
+            server.stop(0, 1000)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun postChallengeOpensCleanGetHomepageBeforeReplayingOriginalPost() = runBlocking {
+        val postBodies = Collections.synchronizedList(mutableListOf<String>())
+        val verifyUrls = Collections.synchronizedList(mutableListOf<String>())
+        val site = embeddedServer(Netty, host = "127.0.0.1", port = 0) {
+            routing {
+                post("/search/") {
+                    val body = call.receiveText()
+                    postBodies.add(body)
+                    val cookie = call.request.headers["Cookie"].orEmpty()
+                    if (!cookie.contains("cf_clearance=verified_ok")) {
+                        call.response.header("cf-mitigated", "challenge")
+                        call.respondText(
+                            "<title>Just a moment...</title>",
+                            status = HttpStatusCode.Forbidden,
+                        )
+                    } else {
+                        call.respondText("ok:$body")
+                    }
+                }
+            }
+        }.start(false)
+        val port = site.engine.resolvedConnectors().single().port
+        val prevStore = Engine.store
+        val prevProvider = Engine.webViewProvider
+        val prevHandler = SourceVerificationHelp.handler
+        NetworkGuard.configure { "127.0.0.1" }
+        Engine.store = MemoryEngineStore()
+        Engine.webViewProvider = null
+        try {
+            assertEquals(
+                "https://search.example/",
+                AnalyzeUrl("""https://search.example/search/,{"method":"POST","body":"q=test"}""").challengeEntryUrl(),
+            )
+            assertEquals(
+                "https://search.example:8443/",
+                AnalyzeUrl("""https://search.example:8443/api/search,{"method":"POST","body":"q=test"}""").challengeEntryUrl(),
+            )
+            assertEquals(
+                "https://search.example/book/123?page=2",
+                AnalyzeUrl("https://search.example/book/123?page=2").challengeEntryUrl(),
+            )
+
+            val source = BookSource(
+                bookSourceUrl = "http://127.0.0.1:$port",
+                bookSourceName = "PostChallengeTest",
+            )
+            SourceVerificationHelp.handler = object : SourceVerificationHelp.Handler {
+                override fun getVerificationResult(
+                    source: io.legado.app.data.entities.BaseSource,
+                    url: String,
+                    title: String,
+                    useBrowser: Boolean,
+                    html: String?,
+                ): Pair<String, String> {
+                    verifyUrls.add(url)
+                    CookieStore.replaceCookie(url, "cf_clearance=verified_ok")
+                    return url to "<html>home</html>"
+                }
+            }
+
+            val res = kotlinx.coroutines.withContext(EngineContext(42L)) {
+                AnalyzeUrl(
+                    mUrl = """http://127.0.0.1:$port/search/,{"method":"POST","body":"searchkey=alpha"}""",
+                    source = source,
+                ).getStrResponseAwait(useWebView = false, skipRateLimit = true)
+            }
+            assertEquals(listOf("http://127.0.0.1:$port/"), verifyUrls)
+            assertEquals(200, res.code())
+            assertEquals("ok:searchkey=alpha", res.body)
+            assertEquals(listOf("searchkey=alpha", "searchkey=alpha"), postBodies)
+        } finally {
+            SourceVerificationHelp.handler = prevHandler
+            Engine.webViewProvider = prevProvider
+            Engine.store = prevStore
+            NetworkGuard.resetForTests()
+            site.stop(0, 1000)
+        }
+    }
+
+    @Test
+    fun postChallengeFallsBackToExactPathIfAutoHomeSolveDidNotClearPathChallenge() = runBlocking {
+        val autoUrls = Collections.synchronizedList(mutableListOf<String>())
+        val manualUrls = Collections.synchronizedList(mutableListOf<String>())
+        val site = embeddedServer(Netty, host = "127.0.0.1", port = 0) {
+            routing {
+                post("/search/") {
+                    val body = call.receiveText()
+                    val cookie = call.request.headers["Cookie"].orEmpty()
+                    if (!cookie.contains("cf_clearance=path_ok")) {
+                        call.response.header("cf-mitigated", "challenge")
+                        call.respondText("<title>Just a moment...</title>", status = HttpStatusCode.Forbidden)
+                    } else {
+                        call.respondText("path-ok:$body")
+                    }
+                }
+            }
+        }.start(false)
+        val port = site.engine.resolvedConnectors().single().port
+        val prevStore = Engine.store
+        val prevProvider = Engine.webViewProvider
+        val prevHandler = SourceVerificationHelp.handler
+        NetworkGuard.configure { "127.0.0.1" }
+        Engine.store = MemoryEngineStore()
+        Engine.webViewProvider = object : WebViewProvider {
+            override suspend fun load(request: WebViewProvider.Request): WebViewProvider.Result {
+                autoUrls.add(request.url.orEmpty())
+                // Simulate homepage returning 200 without earning a path-specific cf_clearance.
+                return WebViewProvider.Result(request.url.orEmpty(), "<html>home</html>", "session=1", "TestBrowser/1.0")
+            }
+        }
+        SourceVerificationHelp.handler = object : SourceVerificationHelp.Handler {
+            override fun getVerificationResult(
+                source: io.legado.app.data.entities.BaseSource,
+                url: String,
+                title: String,
+                useBrowser: Boolean,
+                html: String?,
+            ): Pair<String, String> {
+                manualUrls.add(url)
+                CookieStore.replaceCookie(url, "cf_clearance=path_ok")
+                return url to "<html>verified</html>"
+            }
+        }
+        try {
+            val source = BookSource(
+                bookSourceUrl = "http://127.0.0.1:$port",
+                bookSourceName = "PathScopedChallengeTest",
+            )
+            val res = kotlinx.coroutines.withContext(EngineContext(43L)) {
+                AnalyzeUrl(
+                    mUrl = """http://127.0.0.1:$port/search/,{"method":"POST","body":"searchkey=beta"}""",
+                    source = source,
+                ).getStrResponseAwait(useWebView = false, skipRateLimit = true)
+            }
+            assertEquals(listOf("http://127.0.0.1:$port/"), autoUrls)
+            assertEquals(listOf("http://127.0.0.1:$port/search/"), manualUrls)
+            assertEquals(200, res.code())
+            assertEquals("path-ok:searchkey=beta", res.body)
+        } finally {
+            SourceVerificationHelp.handler = prevHandler
+            Engine.webViewProvider = prevProvider
+            Engine.store = prevStore
+            NetworkGuard.resetForTests()
+            site.stop(0, 1000)
         }
     }
 }

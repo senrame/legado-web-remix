@@ -259,6 +259,7 @@ class RemoteSession internal constructor(
 
     private companion object {
         const val DESKTOP_WIDTH = 1280
+        const val CLOAK_DESKTOP_HEIGHT = 800
         private val SKIPPED_EXTRA_HEADERS = setOf(
             "user-agent", "cookie", "content-type", "content-length", "host",
             "accept-encoding", "connection", "referer", "origin", "accept",
@@ -354,7 +355,11 @@ class RemoteSession internal constructor(
         }
     }
 
-    /** Cloak 桌面模式下仅调整真实的操作系统窗口（最大化），不触发 DevTools 视口模拟，保持 outerWidth >= innerWidth */
+    /**
+     * Cloak 桌面模式下仅调整真实的操作系统窗口（不触发 DevTools 视口模拟，保持 outerWidth >= innerWidth）。
+     * 将窗口定为适中的桌面尺寸（1280×800，且不超过当前屏幕可用宽高），
+     * 既确保 innerHeight >= 600 与主流桌面分辨率一致，也避免超宽屏在手机上缩得过小。
+     */
     private suspend fun ensureDesktopWindowBounds() {
         runCatching {
             val info = conn.send("Browser.getWindowForTarget", JsonObject().apply {
@@ -365,12 +370,22 @@ class RemoteSession internal constructor(
             val state = bounds?.get("windowState")?.asString.orEmpty()
             val width = bounds?.get("width")?.asInt ?: 0
             val height = bounds?.get("height")?.asInt ?: 0
-            if (state != "maximized" && (width < 1024 || height < 700)) {
+            val targetW = if (width in 1024 until DESKTOP_WIDTH) width else DESKTOP_WIDTH
+            val targetH = if (height in 640 until CLOAK_DESKTOP_HEIGHT) height else CLOAK_DESKTOP_HEIGHT
+            if (state == "normal" && width == targetW && height == targetH) return
+            if (state != "normal" && state.isNotEmpty()) {
                 conn.send("Browser.setWindowBounds", JsonObject().apply {
                     addProperty("windowId", windowId)
-                    add("bounds", JsonObject().apply { addProperty("windowState", "maximized") })
+                    add("bounds", JsonObject().apply { addProperty("windowState", "normal") })
                 })
             }
+            conn.send("Browser.setWindowBounds", JsonObject().apply {
+                addProperty("windowId", windowId)
+                add("bounds", JsonObject().apply {
+                    addProperty("width", targetW)
+                    addProperty("height", targetH)
+                })
+            })
         }
     }
 
@@ -394,6 +409,12 @@ class RemoteSession internal constructor(
 
     /** 切换手机版 / 电脑版：重新排版并重新加载网页（很多网站按加载时的屏幕决定版式） */
     private suspend fun setDesktop(on: Boolean, auto: Boolean = false) {
+        if (usingCloak && !on) {
+            // Cloak 绑定桌面浏览器指纹，禁止切换手机模拟（会改写 mobile/touch 导致反爬验证死循环）
+            desktop = true
+            events.tryEmit("mode" to "desktop")
+            return
+        }
         if (desktop == on) return
         desktop = on
         if (usingCloak && on) {

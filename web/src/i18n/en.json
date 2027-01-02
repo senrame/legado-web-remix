@@ -582,6 +582,7 @@
   "验证似乎已通过，确认页面正常后点击“完成”继续": "Verification appears complete. Confirm the page looks normal, then click Done to continue.",
   "重新连接": "Reconnect",
   "服务器上的浏览器正在被使用，排队中：前面还有 {0} 个网页": "The browser on the server is busy. Waiting in line: {0} page(s) ahead",
+  "Cloak 已锁定桌面指纹以提高验证通过率；手机上可双指缩放或点右上角倍率放大后点击，完成后点“完成”。": "Cloak keeps a real desktop fingerprint to improve verification success. On mobile, pinch to zoom or use the zoom button before tapping, then tap \"Done\".",
   "网页在服务器上的浏览器中打开，可以直接点击、滚动和输入；完成验证或登录后点“完成”。": "The page runs in a browser on the server. You can click, scroll and type here; tap \"Done\" after finishing the verification or login.",
   "本章说": "Chapter comments",
   "段评": "Paragraph comments",

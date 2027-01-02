@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { NButton, NIcon, NSpin, useMessage } from 'naive-ui'
 import { ArrowBackOutline, ArrowForwardOutline, RefreshOutline, KeypadOutline, DesktopOutline, PhonePortraitOutline } from '@vicons/ionicons5'
 import { getToken } from '@/api/http'
@@ -20,6 +20,10 @@ interface Frame {
   height: number
 }
 
+const ZOOM_PRESETS = [1, 1.5, 2, 3] as const
+const MIN_ZOOM = 1
+const MAX_ZOOM = 3.5
+
 const stageWrap = ref<HTMLElement | null>(null)
 const stage = ref<HTMLElement | null>(null)
 const kb = ref<HTMLTextAreaElement | null>(null)
@@ -28,12 +32,36 @@ const url = ref('')
 const error = ref('')
 const engine = ref<'cloak' | 'chromium' | ''>('')
 const verified = ref(false)
-const zoom = ref<1 | 1.5 | 2>(1)
+const zoom = ref(1)
+const stageSize = ref({ w: 0, h: 0 })
 /** 排队中：排在第几位（同一时间只打开一个网页），0 表示没有排队 */
 const queue = ref(0)
 /** 电脑版：网页按电脑屏幕排版（识别到电脑版网页时服务器自动切换，也可以手动切换） */
 const desktop = ref(false)
 const touch = typeof window !== 'undefined' && matchMedia('(pointer: coarse)').matches
+
+const zoomLabel = computed(() => {
+  const rounded = Math.round(zoom.value * 10) / 10
+  return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1)}×`
+})
+
+const fittedBase = computed(() => {
+  const f = frame.value
+  const { w: sw, h: sh } = stageSize.value
+  if (!f || !f.width || !f.height || !sw || !sh) return null
+  const s = Math.min(sw / f.width, sh / f.height)
+  return { w: f.width * s, h: f.height * s }
+})
+
+const stageInnerStyle = computed(() => {
+  if (zoom.value <= 1) return undefined
+  const base = fittedBase.value
+  if (!base) return { width: `${zoom.value * 100}%`, height: `${zoom.value * 100}%` }
+  return {
+    width: `${Math.max(stageSize.value.w, Math.round(base.w * zoom.value))}px`,
+    height: `${Math.max(Math.round(base.h * zoom.value), 1)}px`,
+  }
+})
 
 let ws: WebSocket | null = null
 let unmounted = false
@@ -107,8 +135,16 @@ function connect() {
 /** 画面区域大小变化（调整窗口、旋转屏幕）时，网页视口跟着变 */
 let resizeTimer: ReturnType<typeof setTimeout> | null = null
 let lastSize = ''
+
+function syncStageSize() {
+  const el = stageWrap.value || stage.value
+  if (!el || !el.clientWidth || !el.clientHeight) return
+  stageSize.value = { w: el.clientWidth, h: el.clientHeight }
+}
+
 const ro = typeof ResizeObserver !== 'undefined'
   ? new ResizeObserver(() => {
+      syncStageSize()
       if (resizeTimer) clearTimeout(resizeTimer)
       resizeTimer = setTimeout(() => {
         const el = stageWrap.value || stage.value
@@ -124,6 +160,7 @@ const ro = typeof ResizeObserver !== 'undefined'
 onMounted(() =>
   nextTick(() => {
     if (unmounted) return
+    syncStageSize()
     connect()
     const target = stageWrap.value || stage.value
     if (target) {
@@ -149,35 +186,135 @@ function send(input: Record<string, unknown>) {
 }
 
 /** 屏幕坐标换算成网页视口的坐标 */
-function pos(e: { clientX: number; clientY: number }) {
+function pos(e: { clientX: number; clientY: number }, clamp = false) {
   const img = stage.value?.querySelector('img')
   const f = frame.value
-  if (!img || !f) return null
+  if (!img || !f || !f.width || !f.height) return null
   // 画面按比例缩放、水平居中靠上显示（object-fit: contain），减去左右留白后按缩放比例换算
   const r = img.getBoundingClientRect()
   const s = viewScale()
   const offsetX = (r.width - f.width * s) / 2
-  return { x: (e.clientX - r.left - offsetX) / s, y: (e.clientY - r.top) / s }
+  const rawX = (e.clientX - r.left - offsetX) / s
+  const rawY = (e.clientY - r.top) / s
+  if (!clamp && (rawX < 0 || rawY < 0 || rawX > f.width || rawY > f.height)) return null
+  return {
+    x: Math.min(Math.max(rawX, 0), f.width),
+    y: Math.min(Math.max(rawY, 0), f.height),
+  }
 }
 
 /** 屏幕像素 / 网页 CSS 像素 */
 function viewScale() {
   const img = stage.value?.querySelector('img')
   const f = frame.value
-  if (!img || !f) return 1
+  if (!img || !f || !f.width || !f.height) return 1
   const r = img.getBoundingClientRect()
   return Math.min(r.width / f.width, r.height / f.height) || 1
+}
+
+interface PinchState {
+  startDist: number
+  startZoom: number
+  focalFrame: { x: number; y: number } | null
 }
 
 let lastMove = 0
 let tapTimer: ReturnType<typeof setTimeout> | null = null
 /** 触摸：没有移动就是点击，移动了就是滚动 */
 let touchStart: { x: number; y: number; cx: number; cy: number; moved: boolean } | null = null
+let pinchState: PinchState | null = null
+let pinchCooldownUntil = 0
+
+function alignFocalPoint(focalFrame: { x: number; y: number } | null, stageX: number, stageY: number) {
+  const el = stage.value
+  const f = frame.value
+  if (!el) return
+  if (zoom.value <= 1) {
+    el.scrollLeft = 0
+    el.scrollTop = 0
+    return
+  }
+  if (!focalFrame || !f || !f.width || !f.height) return
+  const img = el.querySelector('img')
+  if (!img) return
+  const r = img.getBoundingClientRect()
+  const s = Math.min(r.width / f.width, r.height / f.height) || 1
+  const offsetX = (r.width - f.width * s) / 2
+  el.scrollLeft = Math.max(0, offsetX + focalFrame.x * s - stageX)
+  el.scrollTop = Math.max(0, focalFrame.y * s - stageY)
+}
+
+function setZoom(next: number, focalFrame?: { x: number; y: number } | null, stageAnchor?: { x: number; y: number }) {
+  const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(next * 20) / 20))
+  const finalZoom = clamped < 1.06 ? 1 : clamped
+  const stageEl = stage.value
+  let resolvedFocal = focalFrame ?? null
+  let resolvedAnchor = stageAnchor ?? null
+  if (stageEl && finalZoom > 1 && (!resolvedFocal || !resolvedAnchor)) {
+    const sr = stageEl.getBoundingClientRect()
+    const cx = sr.left + sr.width / 2
+    const cy = sr.top + sr.height / 2
+    resolvedFocal = resolvedFocal ?? pos({ clientX: cx, clientY: cy }, true)
+    resolvedAnchor = resolvedAnchor ?? { x: sr.width / 2, y: sr.height / 2 }
+  }
+  zoom.value = finalZoom
+  nextTick(() => {
+    if (finalZoom <= 1) {
+      if (stage.value) {
+        stage.value.scrollLeft = 0
+        stage.value.scrollTop = 0
+      }
+      return
+    }
+    if (resolvedAnchor) alignFocalPoint(resolvedFocal, resolvedAnchor.x, resolvedAnchor.y)
+  })
+}
+
+function onTouchStart(e: TouchEvent) {
+  if (e.touches.length < 2 || !frame.value) return
+  touchStart = null
+  const t0 = e.touches[0]
+  const t1 = e.touches[1]
+  const startDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY)
+  if (startDist < 10) return
+  const midX = (t0.clientX + t1.clientX) / 2
+  const midY = (t0.clientY + t1.clientY) / 2
+  pinchState = {
+    startDist,
+    startZoom: zoom.value,
+    focalFrame: pos({ clientX: midX, clientY: midY }, true),
+  }
+}
+
+function onTouchMove(e: TouchEvent) {
+  if (!pinchState || e.touches.length < 2) return
+  e.preventDefault()
+  touchStart = null
+  const t0 = e.touches[0]
+  const t1 = e.touches[1]
+  const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY)
+  if (dist < 10) return
+  const midX = (t0.clientX + t1.clientX) / 2
+  const midY = (t0.clientY + t1.clientY) / 2
+  const sr = stage.value?.getBoundingClientRect()
+  const anchor = sr ? { x: midX - sr.left, y: midY - sr.top } : undefined
+  setZoom(pinchState.startZoom * (dist / pinchState.startDist), pinchState.focalFrame, anchor)
+}
+
+function onTouchEnd(e: TouchEvent) {
+  if (pinchState && e.touches.length < 2) {
+    pinchState = null
+    touchStart = null
+    pinchCooldownUntil = Date.now() + 260
+    if (zoom.value < 1.06) setZoom(1)
+  }
+}
 
 function onPointerDown(e: PointerEvent) {
-  const p = pos(e)
-  if (!p) return
   if (e.pointerType === 'touch') {
+    if (pinchState || Date.now() < pinchCooldownUntil) return
+    const p = pos(e)
+    if (!p) return
     if (zoom.value === 1) {
       e.preventDefault()
       ;(e.target as HTMLElement).setPointerCapture?.(e.pointerId)
@@ -185,6 +322,8 @@ function onPointerDown(e: PointerEvent) {
     touchStart = { ...p, cx: e.clientX, cy: e.clientY, moved: false }
     return
   }
+  const p = pos(e)
+  if (!p) return
   e.preventDefault()
   ;(e.target as HTMLElement).setPointerCapture?.(e.pointerId)
   send({ type: 'mouse', action: 'down', ...p })
@@ -195,6 +334,10 @@ function onPointerDown(e: PointerEvent) {
 function onPointerMove(e: PointerEvent) {
   const now = Date.now()
   if (e.pointerType === 'touch') {
+    if (pinchState) {
+      touchStart = null
+      return
+    }
     const s = touchStart
     if (!s) return
     const dx = e.clientX - s.cx
@@ -214,12 +357,16 @@ function onPointerMove(e: PointerEvent) {
   // 鼠标移动（悬停效果、拖动）：限制频率
   if (now - lastMove < 50) return
   lastMove = now
-  const p = pos(e)
+  const p = pos(e, true)
   if (p) send({ type: 'mouse', action: 'move', ...p })
 }
 
 function onPointerUp(e: PointerEvent) {
   if (e.pointerType === 'touch') {
+    if (pinchState || Date.now() < pinchCooldownUntil) {
+      touchStart = null
+      return
+    }
     const s = touchStart
     touchStart = null
     if (s && !s.moved) {
@@ -233,7 +380,7 @@ function onPointerUp(e: PointerEvent) {
     }
     return
   }
-  const p = pos(e)
+  const p = pos(e, true)
   if (p) send({ type: 'mouse', action: 'up', ...p })
 }
 
@@ -282,20 +429,14 @@ function onPaste(e: ClipboardEvent) {
 }
 
 function toggleDesktop() {
-  zoom.value = 1
-  if (stage.value) {
-    stage.value.scrollLeft = 0
-    stage.value.scrollTop = 0
-  }
+  if (engine.value === 'cloak') return
+  setZoom(1)
   send({ type: 'viewMode', action: desktop.value ? 'mobile' : 'desktop' })
 }
 
 function cycleZoom() {
-  zoom.value = zoom.value === 1 ? 1.5 : zoom.value === 1.5 ? 2 : 1
-  if (zoom.value === 1 && stage.value) {
-    stage.value.scrollLeft = 0
-    stage.value.scrollTop = 0
-  }
+  const next = ZOOM_PRESETS.find((z) => z > zoom.value + 0.05) ?? 1
+  setZoom(next)
 }
 
 function reconnect() {
@@ -336,8 +477,9 @@ function showKeyboard() {
         :title="t('切换画面缩放')"
         :aria-label="t('切换画面缩放')"
         @click="cycleZoom"
-      >{{ zoom }}×</n-button>
+      >{{ zoomLabel }}</n-button>
       <n-button
+        v-if="engine === 'chromium'"
         size="tiny"
         quaternary
         :title="desktop ? t('切换到手机版') : t('切换到电脑版')"
@@ -358,6 +500,10 @@ function showKeyboard() {
         ref="stage"
         class="stage"
         :class="{ zoomed: zoom > 1 }"
+        @touchstart.passive="onTouchStart"
+        @touchmove="onTouchMove"
+        @touchend="onTouchEnd"
+        @touchcancel="onTouchEnd"
         @pointerdown="onPointerDown"
         @pointermove="onPointerMove"
         @pointerup="onPointerUp"
@@ -367,7 +513,7 @@ function showKeyboard() {
       >
         <div
           class="stage-inner"
-          :style="zoom > 1 ? { width: `${zoom * 100}%`, height: `${zoom * 100}%` } : undefined"
+          :style="stageInnerStyle"
         >
           <img v-if="frame" :src="`data:image/jpeg;base64,${frame.data}`" alt="" draggable="false" />
         </div>
@@ -398,7 +544,13 @@ function showKeyboard() {
         @paste="onPaste"
       />
     </div>
-    <p class="muted small tip">{{ t('网页在服务器上的浏览器中打开，可以直接点击、滚动和输入；完成验证或登录后点“完成”。') }}</p>
+    <p class="muted small tip">
+      {{
+        engine === 'cloak'
+          ? t('Cloak 已锁定桌面指纹以提高验证通过率；手机上可双指缩放或点右上角倍率放大后点击，完成后点“完成”。')
+          : t('网页在服务器上的浏览器中打开，可以直接点击、滚动和输入；完成验证或登录后点“完成”。')
+      }}
+    </p>
   </div>
 </template>
 

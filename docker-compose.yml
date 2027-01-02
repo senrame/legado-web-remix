@@ -36,7 +36,7 @@ services:
   cloak:
     image: cloakhq/cloakbrowser
     container_name: cloak
-    command: ["cloakserve", "--start-maximized"]
+    command: ["cloakserve", "--start-maximized", "--fingerprint-allow-3p-cookies"]
     restart: unless-stopped
     shm_size: 2gb
     environment:

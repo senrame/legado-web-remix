@@ -533,8 +533,10 @@ class AnalyzeUrl(
                         fastRetried
                     } else {
                         activity?.invoke(RequestActivity.verification, fastRetried.code())
-                        val solved = io.legado.web.webview.ChallengeSolver.solve(source, url, proxy) ||
-                            manualChallenge()
+                        val challengeUrl = challengeEntryUrl()
+                        val autoSolved = io.legado.web.webview.ChallengeSolver.solve(source, challengeUrl, proxy)
+                        val manualSolved = !autoSolved && manualChallenge(challengeUrl)
+                        val solved = autoSolved || manualSolved
                         val retried = if (solved) {
                             refreshChallengeCookies()
                             activity?.invoke(if (usedCloak) RequestActivity.browser else RequestActivity.http, null)
@@ -542,11 +544,27 @@ class AnalyzeUrl(
                         } else {
                             fastRetried
                         }
-                        if (isAntiBotStatus(retried.code()) && canUseCloakFetch()) {
+                        val afterCloak = if (isAntiBotStatus(retried.code()) && canUseCloakFetch()) {
                             activity?.invoke(RequestActivity.browser, null)
                             solveStaticJsCookieGate(cloakHttpStrRequest(), viaCloak = true)
                         } else {
                             retried
+                        }
+                        if (autoSolved && challengeUrl != url &&
+                            io.legado.web.webview.ChallengeSolver.isChallenge(afterCloak.raw, afterCloak.body) &&
+                            manualChallenge(url)
+                        ) {
+                            refreshChallengeCookies()
+                            activity?.invoke(if (usedCloak) RequestActivity.browser else RequestActivity.http, null)
+                            val fallback = if (usedCloak) cloakHttpStrRequest() else httpStrRequest()
+                            if (isAntiBotStatus(fallback.code()) && canUseCloakFetch()) {
+                                activity?.invoke(RequestActivity.browser, null)
+                                solveStaticJsCookieGate(cloakHttpStrRequest(), viaCloak = true)
+                            } else {
+                                fallback
+                            }
+                        } else {
+                            afterCloak
                         }
                     }
                 } else if (isAntiBotStatus(first.code()) && canUseCloakFetch()) {
@@ -585,14 +603,28 @@ class AnalyzeUrl(
     }
 
     /**
+     * 非 GET 请求（如 POST 搜索端点）触发人机验证时，优先打开同源 GET 首页而非直接请求 POST 端点，
+     * 避免搜索端点返回 405/空页或触发更严格的搜索路径风控循环；拿到同域 cf_clearance 后再重放原请求。
+     */
+    internal fun challengeEntryUrl(): String {
+        if (method == RequestMethod.GET) return url
+        val parsed = url.substringBefore(",{").trim().toHttpUrlOrNull() ?: return url
+        val defaultPort = (parsed.scheme == "http" && parsed.port == 80) ||
+            (parsed.scheme == "https" && parsed.port == 443)
+        val origin = "${parsed.scheme.lowercase()}://${parsed.host}" +
+            if (defaultPort) "" else ":${parsed.port}"
+        return "$origin/"
+    }
+
+    /**
      * 自动通过网站验证失败时：交给用户在远程浏览器中手动通过（关闭窗口时 Cookie 写回书源请求），
      * 只在用户主动发起的操作中打开；没有可交互的页面时不处理
      */
-    private fun manualChallenge(): Boolean {
+    private fun manualChallenge(targetUrl: String = url): Boolean {
         val ctx = io.legado.app.help.engine.EngineContext.current ?: return false
         if (ctx.suppressUi || source == null) return false
         val handler = io.legado.app.help.source.SourceVerificationHelp.handler ?: return false
-        val res = handler.getVerificationResult(source, url, "网站验证", true, null) ?: return false
+        val res = handler.getVerificationResult(source, targetUrl, "网站验证", true, null) ?: return false
         return res.second.isNotEmpty()
     }
 
