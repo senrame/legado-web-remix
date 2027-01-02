@@ -6,6 +6,7 @@ import com.sun.net.httpserver.HttpServer
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.rule.BookInfoRule
 import io.legado.app.data.entities.rule.ContentRule
+import io.legado.app.data.entities.rule.ExploreRule
 import io.legado.app.data.entities.rule.SearchRule
 import io.legado.app.data.entities.rule.TocRule
 import io.legado.app.help.engine.Engine
@@ -14,6 +15,7 @@ import io.legado.web.auth.UserPrincipal
 import io.legado.web.config.DbSettings
 import io.legado.web.db.DatabaseFactory
 import io.legado.web.service.SettingService
+import io.legado.web.service.SourceCheckService
 import io.legado.web.service.SourceService
 import io.legado.web.service.UserService
 import io.legado.web.service.ai.*
@@ -305,6 +307,259 @@ class AiRuleLinterAndExtractorTest {
             assertEquals("@css:a.toc@href", created.ruleBookInfo?.tocUrl)
             assertEquals("@css:ul.toc li", created.ruleToc?.chapterList)
             assertEquals("@css:#body@html", created.ruleContent?.content)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun largeTocRuleAndDenseHtmlPageStayWithinPromptLimitViaDynamicBudgeting() {
+        val hugeJsRule = "@js:\n" + (1..600).joinToString("\n") { "var line$it = \"helper_value_$it\";" }
+        assertTrue(hugeJsRule.length > 20_000)
+        val denseTocHtml = "<html><body><ul class=\"chapters\">" +
+            (1..1500).joinToString("\n") { "<li class=\"row\"><a href=\"/book/100/ch-$it.html\" title=\"Chapter $it\">第${it}章 标题内容</a></li>" } +
+            "</ul></body></html>"
+        assertTrue(denseTocHtml.length > 100_000)
+        val source = BookSource(bookSourceUrl = "https://novel.example", bookSourceName = "BigToc").apply {
+            ruleToc = TocRule(chapterList = hugeJsRule, chapterName = "@css:a@text", chapterUrl = "@css:a@href")
+        }
+        val pair = AiRepairPayload.promptPair(
+            RepairStage.toc,
+            source,
+            RepairEvidence(RepairStage.toc, "Parameter must not be empty (<script>#1) " + "x".repeat(4000), denseTocHtml),
+        )
+        assertTrue((pair.system?.length ?: 0) + pair.user.length + 1 <= AiRepairPayload.PROMPT_LIMIT)
+        val payload = JsonParser.parseString(pair.user.substring(pair.user.indexOf("\n{") + 1)).asJsonObject
+        val extractedPage = payload["page"].asString
+        assertTrue(extractedPage.contains("/book/100/ch-1.html"))
+        assertTrue(payload["error"].asString.length <= 2000)
+    }
+
+    @Test
+    fun searchLandingWithHomepageFormAllowsFixingSearchUrlAndRejectsRecommendationCheating() = runBlocking {
+        val db = Files.createTempFile("ai-search-landing-", ".db").toFile().apply { deleteOnExit() }
+        DatabaseFactory.init(DbSettings("sqlite", "jdbc:sqlite:${db.absolutePath}", "", "", 1))
+        Engine.secret = "ai-search-landing-test"
+        val rounds = AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val base = "http://127.0.0.1:${server.address.port}"
+        server.createContext("/") { exchange ->
+            exchange.use { ex ->
+                when (ex.requestURI.path) {
+                    "/old-search" -> {
+                        ex.responseHeaders.add("Location", "/")
+                        ex.sendResponseHeaders(302, -1)
+                    }
+                    "/v1/chat/completions" -> {
+                        val r = rounds.incrementAndGet()
+                        val patch = if (r == 1) {
+                            // Attempt to cheat by matching homepage recommendations without fixing searchUrl.
+                            """{"bookList":"@css:aside.recs a"}"""
+                        } else {
+                            """{"searchUrl":"/find.php?kw={{key}}","bookList":"@css:.hit"}"""
+                        }
+                        val bytes = GSON.toJson(mapOf("choices" to listOf(mapOf("message" to mapOf("content" to patch))))).toByteArray()
+                        ex.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
+                        ex.sendResponseHeaders(200, bytes.size.toLong())
+                        ex.responseBody.write(bytes)
+                    }
+                    "/find.php" -> {
+                        val bytes = "<div class='hit'><a href='/book/9'>Found Book</a></div>".toByteArray()
+                        ex.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+                        ex.sendResponseHeaders(200, bytes.size.toLong())
+                        ex.responseBody.write(bytes)
+                    }
+                    "/book/9" -> {
+                        val bytes = "<h1>Found Book</h1><a class='toc' href='/toc/9'>TOC</a>".toByteArray()
+                        ex.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+                        ex.sendResponseHeaders(200, bytes.size.toLong())
+                        ex.responseBody.write(bytes)
+                    }
+                    "/toc/9" -> {
+                        val bytes = "<ul class='toc'><li><a href='/ch/9'>Chapter 1</a></li></ul>".toByteArray()
+                        ex.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+                        ex.sendResponseHeaders(200, bytes.size.toLong())
+                        ex.responseBody.write(bytes)
+                    }
+                    "/ch/9" -> {
+                        val bytes = "<div id='c'>Real chapter body content for landing recovery test.</div>".toByteArray()
+                        ex.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+                        ex.sendResponseHeaders(200, bytes.size.toLong())
+                        ex.responseBody.write(bytes)
+                    }
+                    else -> {
+                        val bytes = """<html><body><form action="/find.php" method="get"><input type="text" name="kw"><button>搜索</button></form><aside class="recs"><a href="/book/9">Rec</a></aside></body></html>""".toByteArray()
+                        ex.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+                        ex.sendResponseHeaders(200, bytes.size.toLong())
+                        ex.responseBody.write(bytes)
+                    }
+                }
+            }
+        }
+        server.start()
+        try {
+            val settings = SettingService()
+            val sources = SourceService(settings, UserService(settings))
+            val models = AiModelService()
+            val user = UserPrincipal(1, "admin", "admin")
+            val source = BookSource(bookSourceUrl = base, bookSourceName = "LandingSite", searchUrl = "/old-search?q={{key}}").apply {
+                ruleSearch = SearchRule(bookList = "@css:.old", name = "@css:a@text", bookUrl = "@css:a@href")
+                ruleBookInfo = BookInfoRule(name = "@css:h1@text", tocUrl = "@css:a.toc@href")
+                ruleToc = TocRule(chapterList = "@css:ul.toc li", chapterName = "@css:a@text", chapterUrl = "@css:a@href")
+                ruleContent = ContentRule(content = "@css:#c@html")
+            }
+            val id = sources.save(user, null, source, false)
+            val model = models.save(user, null, AiModelInput("mock", "$base/v1", "mock", "secret", stream = false))
+            val events = mutableListOf<JsonObject>()
+            AiRepairService(sources, models, settings).repair(user, RepairRequest(id, model.id, "Found")) {
+                events += GSON.toJsonTree(it).asJsonObject
+            }
+            assertEquals(2, rounds.get())
+            assertTrue(events.any { it["type"].asString == "log" && it["message"].asString == "未修正搜索入口，准备重试" })
+            val result = events.single { it["type"].asString == "result" }
+            val patched = GSON.fromJson(result["source"].asString, BookSource::class.java)
+            assertEquals("/find.php?kw={{key}}", patched.searchUrl)
+            assertEquals("@css:.hit", patched.ruleSearch?.bookList)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun exploreOnlySourceChecksAndRepairsFullChainAndDefaultKeywordFallsBack() = runBlocking {
+        val db = Files.createTempFile("ai-explore-full-", ".db").toFile().apply { deleteOnExit() }
+        DatabaseFactory.init(DbSettings("sqlite", "jdbc:sqlite:${db.absolutePath}", "", "", 1))
+        Engine.secret = "ai-explore-full-test"
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val base = "http://127.0.0.1:${server.address.port}"
+        server.createContext("/") { exchange ->
+            exchange.use { ex ->
+                val path = ex.requestURI.path
+                val query = ex.requestURI.rawQuery.orEmpty()
+                val body = when (path) {
+                    "/v1/chat/completions" -> {
+                        val req = JsonParser.parseString(ex.requestBody.bufferedReader().readText()).asJsonObject
+                        val user = req.getAsJsonArray("messages").last().asJsonObject["content"].asString
+                        val payload = JsonParser.parseString(user.substring(user.indexOf("\n{") + 1)).asJsonObject
+                        val patch = when (payload["stage"].asString) {
+                            "toc" -> """{"chapterList":"@css:ul.real-toc li"}"""
+                            else -> """{"content":"@css:.real-body@html"}"""
+                        }
+                        GSON.toJson(mapOf("choices" to listOf(mapOf("message" to mapOf("content" to patch)))))
+                    }
+                    "/explore/hot" -> "<div class='card'><a href='/book/1'>Explore Book</a></div>"
+                    "/search-fallback" -> {
+                        val decoded = URLDecoder.decode(query.substringAfter("q=", ""), "UTF-8")
+                        if (decoded == SourceCheckService.FALLBACK_KEYWORD) "<div class='card'><a href='/book/1'>Fallback Book</a></div>"
+                        else "<div class='empty'>No result</div>"
+                    }
+                    "/search-cooldown" -> {
+                        val decoded = URLDecoder.decode(query.substringAfter("q=", ""), "UTF-8")
+                        if (decoded == SourceCheckService.FALLBACK_KEYWORD) "<div class='cooldown'>请30秒后再试</div>"
+                        else "<div class='real-results'><a href='/book/1'>牧神记</a></div>"
+                    }
+                    "/search-dead" -> "<div class='empty'>Search disabled</div>"
+                    "/book/1" -> "<h1>Explore Book</h1><a class='toc' href='/toc/1'>Catalog</a>"
+                    "/toc/1" -> "<ul class='real-toc'><li><a href='/ch/1'>Ch 1</a></li><li><a href='/ch/2'>Ch 2</a></li></ul>"
+                    else -> "<div class='real-body'><p>Full chain explore chapter content.</p></div>"
+                }.toByteArray()
+                ex.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.write(body)
+            }
+        }
+        server.start()
+        try {
+            val settings = SettingService()
+            val sources = SourceService(settings, UserService(settings))
+            val models = AiModelService()
+            val user = UserPrincipal(1, "admin", "admin")
+            val checker = SourceCheckService(sources, settings)
+
+            // 1. Explore-only source with broken ruleToc: check detects 目录失效 instead of skipping; AI repairs full chain!
+            val exploreOnlyBroken = BookSource(
+                bookSourceUrl = "$base/only",
+                bookSourceName = "ExploreOnly",
+                searchUrl = null,
+                exploreUrl = "热门::$base/explore/hot",
+            ).apply {
+                ruleExplore = ExploreRule(bookList = "@css:.card", name = "@css:a@text", bookUrl = "@css:a@href")
+                ruleBookInfo = BookInfoRule(name = "@css:h1@text", tocUrl = "@css:a.toc@href")
+                ruleToc = TocRule(chapterList = "@css:.broken-toc", chapterName = "@css:a@text", chapterUrl = "@css:a@href")
+                ruleContent = ContentRule(content = "@css:.real-body@html")
+            }
+            val onlyId = sources.save(user, null, exploreOnlyBroken, false)
+            val checkResults = mutableListOf<SourceCheckService.CheckResult>()
+            checker.check(user, listOf(onlyId), null) { _, _, r -> checkResults += r }
+            assertEquals(1, checkResults.size)
+            assertFalse(checkResults[0].ok)
+            assertTrue(checkResults[0].exploreOnly)
+            assertEquals("目录失效", checkResults[0].stage)
+
+            val model = models.save(user, null, AiModelInput("mock", "$base/v1", "mock", "secret", stream = false))
+            val events = mutableListOf<JsonObject>()
+            AiRepairService(sources, models, settings).repair(user, RepairRequest(onlyId, model.id)) {
+                events += GSON.toJsonTree(it).asJsonObject
+            }
+            val repaired = GSON.fromJson(events.single { it["type"].asString == "result" }["source"].asString, BookSource::class.java)
+            assertEquals("@css:ul.real-toc li", repaired.ruleToc?.chapterList)
+
+            // 2. Source whose search fails but explore works: check reports exploreAvailable=true; exploreFullChain repairs content!
+            val searchDeadExploreOk = BookSource(
+                bookSourceUrl = "$base/dead-search",
+                bookSourceName = "SearchDeadExploreOk",
+                searchUrl = "$base/search-dead?q={{key}}",
+                exploreUrl = "热门::$base/explore/hot",
+            ).apply {
+                ruleSearch = SearchRule(bookList = "@css:.card", name = "@css:a@text", bookUrl = "@css:a@href")
+                ruleExplore = ExploreRule(bookList = "@css:.card", name = "@css:a@text", bookUrl = "@css:a@href")
+                ruleBookInfo = BookInfoRule(name = "@css:h1@text", tocUrl = "@css:a.toc@href")
+                ruleToc = TocRule(chapterList = "@css:ul.real-toc li", chapterName = "@css:a@text", chapterUrl = "@css:a@href")
+                ruleContent = ContentRule(content = "@css:.broken-body@html")
+            }
+            val deadId = sources.save(user, null, searchDeadExploreOk, false)
+            checkResults.clear()
+            checker.check(user, listOf(deadId), null) { _, _, r -> checkResults += r }
+            assertFalse(checkResults[0].ok)
+            assertTrue(checkResults[0].exploreAvailable)
+
+            events.clear()
+            AiRepairService(sources, models, settings).repair(
+                user,
+                RepairRequest(deadId, model.id, exploreUrl = "$base/explore/hot", exploreFullChain = true),
+            ) { events += GSON.toJsonTree(it).asJsonObject }
+            val repairedContent = GSON.fromJson(events.single { it["type"].asString == "result" }["source"].asString, BookSource::class.java)
+            assertEquals("@css:.real-body@html", repairedContent.ruleContent?.content)
+
+            // 3. Default keyword "牧神记" returns 0 results, fallback keyword "我" succeeds automatically!
+            val fallbackSource = BookSource(
+                bookSourceUrl = "$base/fallback",
+                bookSourceName = "FallbackKeyword",
+                searchUrl = "$base/search-fallback?q={{key}}",
+            ).apply {
+                ruleSearch = SearchRule(bookList = "@css:.card", name = "@css:a@text", bookUrl = "@css:a@href")
+                ruleBookInfo = BookInfoRule(name = "@css:h1@text", tocUrl = "@css:a.toc@href")
+                ruleToc = TocRule(chapterList = "@css:ul.real-toc li", chapterName = "@css:a@text", chapterUrl = "@css:a@href")
+                ruleContent = ContentRule(content = "@css:.real-body@html")
+            }
+            val fbId = sources.save(user, null, fallbackSource, false)
+            checkResults.clear()
+            checker.check(user, listOf(fbId), null) { _, _, r -> checkResults += r }
+            assertTrue(checkResults[0].ok, "Default keyword fallback should pass check: ${checkResults[0]}")
+
+            // 4. When default keyword hits a real page (broken selector) and fallback hits search cooldown,
+            //    SourceStepTester must restore the original search HTML so AI never sees the cooldown page!
+            val cooldownSource = BookSource(
+                bookSourceUrl = "$base/cooldown",
+                bookSourceName = "CooldownSearch",
+                searchUrl = "$base/search-cooldown?q={{key}}",
+            ).apply {
+                ruleSearch = SearchRule(bookList = "@css:.broken-selector", name = "@css:a@text", bookUrl = "@css:a@href")
+            }
+            val cooldownEvidence = SourceStepTester().check(user, cooldownSource, null)
+            assertEquals(RepairStage.search, cooldownEvidence.stage)
+            assertTrue(cooldownEvidence.page.contains("real-results"), "Original search HTML must be preserved when fallback fails")
+            assertFalse(cooldownEvidence.page.contains("请30秒后再试"), "Cooldown fallback page must not overwrite evidence.page")
         } finally {
             server.stop(0)
         }

@@ -40,6 +40,7 @@ class SourceStepTester {
         activity: suspend (RepairStage, EngineContext.RequestActivity, Int?) -> Unit,
         onStage: suspend (RepairStage) -> Unit,
         exploreUrl: String? = null,
+        exploreFullChain: Boolean = false,
     ): Check {
         var stage = when {
             exploreUrl != null -> RepairStage.explore
@@ -99,19 +100,6 @@ class SourceStepTester {
         val evidence = try {
             runEngine(user.id, SourceCheckService.TIMEOUT, ctx = context) {
                 onStage(stage)
-                if (exploreUrl != null) {
-                    val books = WebBook.exploreBookAwait(source, exploreUrl)
-                    hits["explore.book"] = books.size
-                    books.firstOrNull()?.let { first ->
-                        samples["explore.first"] = mapOf(
-                            "name" to sampleText(first.name),
-                            "author" to sampleText(first.author),
-                            "bookUrl" to sampleText(first.bookUrl, 160),
-                        )
-                    }
-                    if (books.isEmpty()) throw ContentEmptyException("发现分类没有结果")
-                    return@runEngine RepairEvidence(null, "", "", requests.toList(), hits = hits.toMap(), samples = samples.toMap(), diagnostics = diagnostics.toList())
-                }
                 if (input != null) {
                     val text = input.read(source)
                     recordContentSample(text, samples, diagnostics)
@@ -119,22 +107,58 @@ class SourceStepTester {
                     hits["content.nonEmpty"] = 1
                     return@runEngine RepairEvidence(null, "", "", requests.toList(), hits = hits.toMap(), samples = samples.toMap(), diagnostics = diagnostics.toList())
                 }
-                if (source.searchUrl.isNullOrBlank()) throw IllegalArgumentException("书源没有搜索地址，无法修复")
-                val key = keyword?.trim()?.takeIf { it.isNotEmpty() } ?: source.getCheckKeyword(SourceCheckService.DEFAULT_KEYWORD)
-                val books = WebBook.searchBookAwait(source, key)
-                hits["search.book"] = books.size
-                val first = books.firstOrNull()
-                    ?: throw ContentEmptyException("搜索“$key”没有结果")
-                samples["search.first"] = mapOf(
-                    "name" to sampleText(first.name),
-                    "author" to sampleText(first.author),
-                    "bookUrl" to sampleText(first.bookUrl, 160),
-                    "coverUrl" to sampleText(first.coverUrl, 160),
-                )
-                if (first.name.isBlank()) diagnostics += "empty_book_name"
-                if (first.bookUrl.isBlank()) diagnostics += "empty_book_url"
-                var book = first.toBook()
-                hits["search.name"] = if (book.name.isBlank()) 0 else 1
+                var book = if (exploreUrl != null) {
+                    val books = WebBook.exploreBookAwait(source, exploreUrl)
+                    hits["explore.book"] = books.size
+                    val first = books.firstOrNull()
+                        ?: throw ContentEmptyException("发现分类没有结果")
+                    samples["explore.first"] = mapOf(
+                        "name" to sampleText(first.name),
+                        "author" to sampleText(first.author),
+                        "bookUrl" to sampleText(first.bookUrl, 160),
+                    )
+                    if (first.name.isBlank()) diagnostics += "empty_book_name"
+                    if (first.bookUrl.isBlank()) diagnostics += "empty_book_url"
+                    if (!exploreFullChain) {
+                        return@runEngine RepairEvidence(null, "", "", requests.toList(), hits = hits.toMap(), samples = samples.toMap(), diagnostics = diagnostics.toList())
+                    }
+                    first.toBook()
+                } else {
+                    if (source.searchUrl.isNullOrBlank()) throw IllegalArgumentException("书源没有搜索地址，无法修复")
+                    val explicitKeyword = keyword?.trim()?.takeIf { it.isNotEmpty() }
+                    val sourceCheckKeyword = source.ruleSearch?.checkKeyWord?.trim()?.takeIf { it.isNotEmpty() }
+                    val key = explicitKeyword ?: sourceCheckKeyword ?: SourceCheckService.DEFAULT_KEYWORD
+                    var books = WebBook.searchBookAwait(source, key)
+                    if (books.isEmpty() && explicitKeyword == null && sourceCheckKeyword == null && key == SourceCheckService.DEFAULT_KEYWORD) {
+                        // 兜底词失败（如站方触发搜索冷却或规则本身失效）时恢复首轮真实页面与请求证据，避免污染 AI 诊断页
+                        val firstPage = page
+                        val firstStagePage = stagePages[stage]
+                        val firstReqCount = requests.size
+                        val firstLanded = searchLandedOnHome
+                        val fallbackBooks = runCatching { WebBook.searchBookAwait(source, SourceCheckService.FALLBACK_KEYWORD) }.getOrNull()
+                        if (!fallbackBooks.isNullOrEmpty()) {
+                            books = fallbackBooks
+                        } else {
+                            page = firstPage
+                            if (firstStagePage != null) stagePages[stage] = firstStagePage else stagePages.remove(stage)
+                            while (requests.size > firstReqCount) requests.removeAt(requests.lastIndex)
+                            searchLandedOnHome = firstLanded
+                        }
+                    }
+                    hits["search.book"] = books.size
+                    val first = books.firstOrNull()
+                        ?: throw ContentEmptyException("搜索“$key”没有结果")
+                    samples["search.first"] = mapOf(
+                        "name" to sampleText(first.name),
+                        "author" to sampleText(first.author),
+                        "bookUrl" to sampleText(first.bookUrl, 160),
+                        "coverUrl" to sampleText(first.coverUrl, 160),
+                    )
+                    if (first.name.isBlank()) diagnostics += "empty_book_name"
+                    if (first.bookUrl.isBlank()) diagnostics += "empty_book_url"
+                    hits["search.name"] = if (first.name.isBlank()) 0 else 1
+                    first.toBook()
+                }
                 stage = RepairStage.bookInfo
                 onStage(stage)
                 page = book.infoHtml.orEmpty()

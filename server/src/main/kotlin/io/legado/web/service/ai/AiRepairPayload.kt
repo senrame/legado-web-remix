@@ -38,6 +38,7 @@ internal enum class NoRepairPatch(val message: String) {
 object AiRepairPayload {
     const val PAGE_LIMIT = 30000
     const val PROMPT_LIMIT = 60000
+    private val COMPACT_GSON = com.google.gson.GsonBuilder().disableHtmlEscaping().create()
     private val credentials = Regex("(?i)(authorization|proxy-authorization|cookie|set-cookie|api[-_]?key|access[-_]?token|password|secret|loginUrl)")
     private val sensitiveHidden = Regex("(?i)(token|csrf|xsrf|nonce|sign|verify|captcha|secret|auth|session|key|pass|hash|ticket|uid|cookie|salt)")
     private val executableRule = Regex("(?i)@(?:web)?js:|<js>|\\{\\{|javascript:|^\\s*<|[,，]\\s*\\{")
@@ -119,9 +120,26 @@ object AiRepairPayload {
         return cleaned.take(PAGE_LIMIT)
     }
 
+    internal fun hasSearchForm(html: String): Boolean {
+        if (html.isBlank() || !html.contains("<form", ignoreCase = true)) return false
+        return runCatching {
+            val doc = Jsoup.parse(html)
+            doc.select("form").any { form ->
+                val inputs = form.select("input, textarea")
+                val hasEditableInput = inputs.any { input ->
+                    val type = input.attr("type").trim().lowercase()
+                    type.isEmpty() || type in setOf("text", "search")
+                }
+                val formText = (form.attr("action") + " " + form.attr("id") + " " + form.className() + " " + form.text()).lowercase()
+                hasEditableInput && !formText.contains("login") && !formText.contains("登录") && !formText.contains("注册")
+            }
+        }.getOrDefault(false)
+    }
+
     fun allowSearchUrlPatch(stage: RepairStage, evidence: RepairEvidence): Boolean =
         stage == RepairStage.search && (
             evidence.errorType == "http" ||
+                (evidence.errorType == "search-landing" && hasSearchForm(evidence.page)) ||
                 AiRuleLinter.hasEncodingSignal(evidence) ||
                 (evidence.hits["search.book"] ?: 0) == 0
             )
@@ -136,28 +154,17 @@ object AiRepairPayload {
         } }
         val allowSearchUrl = allowSearchUrlPatch(stage, evidence)
         val allowedFields = if (allowSearchUrl) stage.fields + "searchUrl" else stage.fields
-        val pageSample = AiPageExtractor.extract(evidence.page, stage).ifBlank {
+        val preserveForms = stage == RepairStage.search && evidence.errorType == "search-landing" && hasSearchForm(evidence.page)
+        val rawPage = evidence.page.ifBlank {
             evidence.requests.lastOrNull { it.stage == stage }?.body.orEmpty()
         }
-        val payload = GSON.toJson(linkedMapOf(
-            "stage" to stage.name,
-            "website" to redact(source.bookSourceUrl),
-            "searchUrl" to redact(source.searchUrl.orEmpty()),
-            "previousPatch" to evidence.previousPatchError?.let { mapOf("status" to "invalid", "reason" to redact(it)) },
-            "allowedFields" to allowedFields,
-            "rules" to current,
-            "error" to redact(evidence.error),
-            "page" to pageSample,
-            "requests" to evidence.requests.filter { it.stage == stage }.map { it.copy(body = "") },
-            "errorType" to evidence.errorType,
-            "hits" to evidence.hits,
-            "samples" to evidence.samples.takeIf { it.isNotEmpty() },
-            "diagnostics" to evidence.diagnostics.takeIf { it.isNotEmpty() },
-            "syntax" to syntaxChecks(source).filterKeys {
-                it.startsWith((if (inherited) RepairStage.search.rule else stage.rule) + ".") ||
-                    (allowSearchUrl && it == "searchUrl")
-            },
-        ))
+        val stageRequests = evidence.requests.filter { it.stage == stage }.takeLast(4).map { it.copy(body = "") }
+        val redactedError = redact(evidence.error).take(2000)
+        val redactedPreviousError = evidence.previousPatchError?.let { mapOf("status" to "invalid", "reason" to redact(it).take(1000)) }
+        val stageSyntax = syntaxChecks(source).filterKeys {
+            it.startsWith((if (inherited) RepairStage.search.rule else stage.rule) + ".") ||
+                (allowSearchUrl && it == "searchUrl")
+        }
         val stageGuide = when (stage) {
             RepairStage.search -> "Use actual keyword-result rows for bookList. Extract name and bookUrl relative to each row; do not capture recommendations or discovery results. Distinguish a page explicitly reporting no results from a result list your selector missed."
             RepairStage.bookInfo -> "Check that the URL and title identify the intended book. Extract tocUrl only from an observed directory link; do not invent a separate directory URL when the detail page contains the catalog."
@@ -165,18 +172,61 @@ object AiRepairPayload {
             RepairStage.content -> "Select the chapter's content container and use @html to retain paragraph breaks. Do not select the whole page to make content non-empty. Avoid broad cleanup regexes that could remove chapter text."
             RepairStage.explore -> "Use the selected discovery category response, not keyword search or a redirect to the homepage. Select actual repeated books with relative name and bookUrl rules. Patch ruleExplore only. If discovery inherits the search rules, include a non-empty bookList to make the discovery rules take effect."
         }
-        val hints = AiRuleLinter.dynamicHints(stage, source, evidence, pageSample, allowSearchUrl)
-        val user = buildString {
-            append(stageGuide)
-            if (hints.isNotEmpty()) {
+        fun buildPayload(pageSample: String): String = COMPACT_GSON.toJson(linkedMapOf(
+            "stage" to stage.name,
+            "website" to redact(source.bookSourceUrl),
+            "searchUrl" to redact(source.searchUrl.orEmpty()),
+            "previousPatch" to redactedPreviousError,
+            "allowedFields" to allowedFields,
+            "rules" to current,
+            "error" to redactedError,
+            "page" to pageSample,
+            "requests" to stageRequests,
+            "errorType" to evidence.errorType,
+            "hits" to evidence.hits,
+            "samples" to evidence.samples.takeIf { it.isNotEmpty() },
+            "diagnostics" to evidence.diagnostics.takeIf { it.isNotEmpty() },
+            "syntax" to stageSyntax,
+        ))
+        fun buildUser(pageSample: String): String {
+            val hints = AiRuleLinter.dynamicHints(stage, source, evidence, pageSample, allowSearchUrl)
+            return buildString {
+                append(stageGuide)
+                if (hints.isNotEmpty()) {
+                    append('\n')
+                    append(hints.joinToString("\n"))
+                }
                 append('\n')
-                append(hints.joinToString("\n"))
+                append(buildPayload(pageSample))
             }
-            append('\n')
-            append(payload)
         }
         val system = AiRuleLinter.REPAIR_SYSTEM_PROMPT
-        if (system.length + user.length + 1 > PROMPT_LIMIT) throw BadRequestException("AI 修复提示过大，请简化当前阶段规则")
+        val emptyUserLen = buildUser("").length
+        val baseTotal = system.length + emptyUserLen + 1
+        if (baseTotal > PROMPT_LIMIT) throw BadRequestException("AI 修复提示过大，请简化当前阶段规则")
+        // 按实际非页面字段开销动态分配页面摘录预算，避免长 JS 规则与大目录页 JSON 转义叠加超限
+        val initialBudget = (PROMPT_LIMIT - baseTotal - 1024).coerceAtMost(PAGE_LIMIT)
+        var pageSample = if (initialBudget >= 1000 && rawPage.isNotBlank()) {
+            AiPageExtractor.extract(rawPage, stage, preserveForms = preserveForms, limit = initialBudget)
+        } else ""
+        var user = buildUser(pageSample)
+        var total = system.length + user.length + 1
+        if (total > PROMPT_LIMIT && pageSample.isNotEmpty()) {
+            val tightened = (pageSample.length - (total - PROMPT_LIMIT) - 512).coerceAtLeast(0)
+            pageSample = if (tightened >= 1000) {
+                AiPageExtractor.extract(rawPage, stage, preserveForms = preserveForms, limit = tightened)
+            } else ""
+            user = buildUser(pageSample)
+            total = system.length + user.length + 1
+        }
+        if (total > PROMPT_LIMIT && pageSample.isNotEmpty()) {
+            // 极端高转义密度时按字符二次收敛，确保始终落在 PROMPT_LIMIT 内
+            val ratio = (PROMPT_LIMIT - baseTotal - 512).coerceAtLeast(0)
+            pageSample = pageSample.take((ratio * 3) / 4)
+            user = buildUser(pageSample)
+            total = system.length + user.length + 1
+        }
+        if (total > PROMPT_LIMIT) throw BadRequestException("AI 修复提示过大，请简化当前阶段规则")
         return AiPrompt(system = system, user = user, jsonObject = true)
     }
 

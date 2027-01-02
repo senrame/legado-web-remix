@@ -96,13 +96,15 @@ export interface SourceCheckResult {
   id: number
   name: string
   ok: boolean
-  /** 失败在哪一步：搜索失效、详情失效、目录失效、正文失效、校验超时 */
+  /** 失败在哪一步：搜索失效、发现失效、详情失效、目录失效、正文失效、校验超时 */
   stage: string | null
   error: string | null
   errorType: 'dns' | 'timeout' | 'tls' | 'connection' | 'http' | 'rule' | 'blocked' | 'noResult' | 'other' | null
   time: number
   /** 当前用户能否删除这个书源（自己的书源，或管理员） */
   editable: boolean
+  exploreOnly?: boolean
+  exploreAvailable?: boolean
 }
 
 export type SourceCheckEvent =
@@ -171,7 +173,7 @@ export const aiApi = {
   /** 从服务器测试已保存模型的连接。 */
   test: (id: number) => http.post(`/api/ai/models/${id}/test`),
   /** 流式检测书源，失败且配置了模型时修复；modelId 为 0 时只检测。 */
-  repair: (body: { sourceId: number; modelId: number; keyword?: string; exploreUrl?: string; confirmationToken?: string }, onEvent: (event: AiRepairEvent) => void, signal: AbortSignal) =>
+  repair: (body: { sourceId: number; modelId: number; keyword?: string; exploreUrl?: string; exploreFullChain?: boolean; confirmationToken?: string }, onEvent: (event: AiRepairEvent) => void, signal: AbortSignal) =>
     streamNdjson('POST', '/api/sources/ai-repair', body, onEvent, signal),
 }
 

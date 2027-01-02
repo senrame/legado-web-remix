@@ -6,10 +6,10 @@ export type RepairOutcome =
   | { readonly kind: 'saved' | 'passed' | 'unsaved' | 'skipped' }
   | { readonly kind: 'failed'; readonly error: string }
 
-export interface RepairQueueItem { readonly id: number; readonly name: string }
+export interface RepairQueueItem { readonly id: number; readonly name: string; readonly explore?: boolean }
 
 /** AiRepairModal 显示的队列位置；autoStart 为 true 时打开即开始检测（沿用上一个书源选的模型） */
-export interface RepairQueueView { readonly name: string; readonly position: number; readonly total: number; readonly next: string | null; readonly cancelled: boolean; readonly autoStart: boolean }
+export interface RepairQueueView { readonly name: string; readonly position: number; readonly total: number; readonly next: string | null; readonly cancelled: boolean; readonly autoStart: boolean; readonly explore?: boolean }
 
 /** 网络或网站验证问题不是改规则能解决的，必须先处理；HTTP 错误可能来自错误的请求规则，允许修复 */
 const networkTypes: ReadonlySet<string> = new Set(['blocked', 'dns', 'tls', 'connection', 'timeout'])

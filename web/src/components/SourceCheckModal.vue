@@ -8,7 +8,7 @@ import { useAuthStore } from '@/stores/auth'
 import { t } from '@/i18n'
 
 /**
- * 书源校验：依次检查搜索、详情、目录、正文。结果只在弹窗里显示，不修改书源分组；
+ * 书源校验：依次检查搜索（无搜索地址时改走发现）、详情、目录、正文。结果只在弹窗里显示，不修改书源分组；
  * 有问题的书源可以在这里直接删除（单个或全部）
  */
 const props = defineProps<{ ids: number[] }>()
@@ -17,6 +17,7 @@ const emit = defineEmits<{ done: [] }>()
 const message = useMessage()
 const auth = useAuthStore()
 const repairId = ref(0)
+const repairExplore = ref(false)
 const showRepair = ref(false)
 
 const keyword = ref('')
@@ -39,6 +40,7 @@ function stopClock() {
 function activeStage(stage: string) {
   switch (stage) {
     case 'search': return t('搜索')
+    case 'explore': return t('发现')
     case 'bookInfo': return t('详情')
     case 'toc': return t('目录')
     case 'content': return t('正文')
@@ -79,6 +81,7 @@ function resultCategory(r: SourceCheckResult) {
 function resultStage(stage: string | null) {
   switch (stage) {
     case '搜索失效': return t('搜索失效')
+    case '发现失效': return t('发现失效')
     case '详情失效': return t('详情失效')
     case '目录失效': return t('目录失效')
     case '正文失效': return t('正文失效')
@@ -203,7 +206,7 @@ const queue = useAiRepairQueue()
 const queueView = computed<RepairQueueView | undefined>(() => {
   const item = queue.current.value
   if (!item) return undefined
-  return { name: item.name, position: queue.index.value + 1, total: queue.items.value.length, next: queue.next.value?.name ?? null, cancelled: queue.cancelled.value, autoStart: true }
+  return { name: item.name, position: queue.index.value + 1, total: queue.items.value.length, next: queue.next.value?.name ?? null, cancelled: queue.cancelled.value, autoStart: true, explore: item.explore }
 })
 const outcomeLabels: Record<RepairOutcome['kind'], string> = {
   saved: t('已保存'), passed: t('无需修复'), unsaved: t('未保存'), skipped: t('已跳过'), failed: t('失败'),
@@ -216,19 +219,25 @@ const outcomeCounts = computed(() => {
 function repairOne(r: SourceCheckResult) {
   queue.clear()
   repairId.value = r.id
+  repairExplore.value = !!(r.exploreOnly || r.exploreAvailable)
   showRepair.value = true
 }
 function repairCategory() {
   const list = repairable.value
   if (!list.length) return
-  queue.start(list.map((r) => ({ id: r.id, name: r.name })))
+  queue.start(list.map((r) => ({ id: r.id, name: r.name, explore: !!(r.exploreOnly || r.exploreAvailable) })))
   repairId.value = list[0].id
+  repairExplore.value = !!(list[0].exploreOnly || list[0].exploreAvailable)
   showRepair.value = true
 }
 function onQueue(action: 'next' | 'end', outcome: RepairOutcome) {
   const next = action === 'next' ? queue.record(outcome) : (queue.cancel(), queue.record(outcome))
-  if (next) repairId.value = next.id
-  else showRepair.value = false
+  if (next) {
+    repairId.value = next.id
+    repairExplore.value = !!next.explore
+  } else {
+    showRepair.value = false
+  }
 }
 function onRepairSaved() {
   if (!show.value || !results.value.some((r) => r.id === repairId.value && !r.ok)) return
@@ -326,6 +335,7 @@ function removeAllFailed() {
             <span class="ellipsis result-name">{{ r.name }}</span>
             <n-tag v-if="r.ok" size="small" type="success" :bordered="false">{{ t('AI 已修复') }}</n-tag>
             <n-tag v-else size="small" :type="r.errorType === 'noResult' ? 'warning' : 'error'" :bordered="false">{{ resultCategory(r) }}</n-tag>
+            <n-tag v-if="!r.ok && r.exploreAvailable" size="small" type="info" :bordered="false">{{ t('发现可用') }}</n-tag>
             <span class="muted small result-time">{{ (r.time / 1000).toFixed(1) }}s</span>
             <span v-if="removed.has(r.id)" class="muted small">{{ t('已删除') }}</span>
             <n-button v-else-if="!r.ok && r.editable" size="tiny" quaternary type="error" :disabled="deleting" @click="removeOne(r)">
@@ -345,6 +355,7 @@ function removeAllFailed() {
     v-model:show="showRepair"
     :source-id="repairId"
     :keyword="keyword"
+    :explore="repairExplore"
     :queue="queueView"
     @saved="onRepairSaved"
     @queue="onQueue"

@@ -26,18 +26,22 @@ class AiRepairService(private val sources: SourceService, private val models: Ai
     private val pendingCreates = ConcurrentHashMap<String, PendingCreate>()
 
     private suspend fun inspect(user: UserPrincipal, source: BookSource, keyword: String?, emit: suspend (Any) -> Unit,
-        chapter: SourceStepTester.ChapterInput? = null, exploreUrl: String? = null): SourceStepTester.Check = tester.inspect(
+        chapter: SourceStepTester.ChapterInput? = null, exploreUrl: String? = null, exploreFullChain: Boolean = false): SourceStepTester.Check = tester.inspect(
         user, source, keyword, chapter,
         { stage, activity, status -> emit(mapOf("type" to "activity", "stage" to stage.name, "activity" to activity.name, "status" to status)) },
         { emit(mapOf("type" to "progress", "phase" to "check", "stage" to it.name)) },
         exploreUrl,
+        exploreFullChain,
     )
 
     private fun risks(user: UserPrincipal, diff: List<RepairDiff>) =
         AiRuleRisk.reasons(diff, user.isAdmin && settings.getBool(SettingService.AI_SIMPLE_SCRIPTS))
 
     private fun cannotRepair(evidence: RepairEvidence): Boolean {
-        if (evidence.errorType in setOf("dns", "tls", "connection", "timeout", "blocked", "search-landing")) return true
+        if (evidence.errorType in setOf("dns", "tls", "connection", "timeout", "blocked")) return true
+        if (evidence.errorType == "search-landing") {
+            return evidence.stage != RepairStage.search || !AiRepairPayload.hasSearchForm(evidence.page)
+        }
         val status = evidence.requests.lastOrNull { it.stage == evidence.stage }?.status
         return evidence.errorType == "http" && status != null && (status == 429 || status in 500..599)
     }
@@ -65,13 +69,25 @@ class AiRepairService(private val sources: SourceService, private val models: Ai
     suspend fun repair(user: UserPrincipal, request: RepairRequest, emit: suspend (Any) -> Unit) = withTimeout(600_000) {
         val config = authorize(user, request.sourceId, request.modelId)
         val original = sources.get(user, request.sourceId).source
-        val exploreUrl = request.exploreUrl?.let { url ->
-            val exists = runEngine(user.id, 30_000) {
-                original.exploreKinds().any { it.type == ExploreKind.Type.url && !it.title.startsWith("ERROR:") && it.url == url }
+        val exploreUrl = when {
+            request.exploreUrl != null -> {
+                val url = request.exploreUrl
+                val exists = runEngine(user.id, 30_000) {
+                    original.exploreKinds().any { it.type == ExploreKind.Type.url && !it.title.startsWith("ERROR:") && it.url == url }
+                }
+                if (!exists || url.isBlank()) throw BadRequestException("请选择这个书源已配置的发现分类")
+                url
             }
-            if (!exists || url.isBlank()) throw BadRequestException("请选择这个书源已配置的发现分类")
-            url
+            original.searchUrl.isNullOrBlank() && !original.exploreUrl.isNullOrBlank() -> {
+                runEngine(user.id, 30_000) {
+                    original.exploreKinds().firstOrNull {
+                        it.type == ExploreKind.Type.url && !it.title.startsWith("ERROR:") && !it.url.isNullOrBlank()
+                    }?.url
+                }
+            }
+            else -> null
         }
+        val exploreFullChain = exploreUrl != null && (request.exploreFullChain || original.searchUrl.isNullOrBlank())
         var patched = GSON.fromJson(GSON.toJson(original), BookSource::class.java)
         val rounds = mutableMapOf<RepairStage, Int>()
         val searchKeyword = request.keyword?.trim()?.takeIf { it.isNotEmpty() } ?: "sample"
@@ -86,7 +102,7 @@ class AiRepairService(private val sources: SourceService, private val models: Ai
             rounds.putAll(candidate.rounds)
         }
         emit(mapOf("type" to "log", "message" to "检查当前书源"))
-        var checked = inspect(user, patched, request.keyword, emit, exploreUrl = exploreUrl)
+        var checked = inspect(user, patched, request.keyword, emit, exploreUrl = exploreUrl, exploreFullChain = exploreFullChain)
         var evidence = checked.evidence
         val tried = mutableMapOf<RepairStage, MutableSet<List<String?>>>()
         emit(mapOf("type" to "evidence", "evidence" to evidence.copy(page = AiRepairPayload.excerpt(evidence.page), error = AiRepairPayload.redact(evidence.error))))
@@ -123,6 +139,11 @@ class AiRepairService(private val sources: SourceService, private val models: Ai
                 }
             }
             val diff = AiRepairPayload.diff(patched, next, searchKeyword)
+            if (stage == RepairStage.search && evidence.errorType == "search-landing" && next.searchUrl == patched.searchUrl) {
+                evidence = evidence.copy(previousPatchError = "搜索已重定向到首页，必须先修正 searchUrl，不要从首页推荐提取 bookList")
+                emit(mapOf("type" to "log", "stage" to stage.name, "round" to round, "message" to "未修正搜索入口，准备重试"))
+                continue
+            }
             val seen = tried.getOrPut(stage) { hashSetOf(AiRepairPayload.ruleValues(stage, patched)) }
             if (diff.isEmpty() || !seen.add(AiRepairPayload.ruleValues(stage, next))) {
                 evidence = evidence.copy(previousPatchError = "补丁与当前或已失败的规则相同")
@@ -152,9 +173,11 @@ class AiRepairService(private val sources: SourceService, private val models: Ai
             tried.keys.removeIf { it.ordinal > stage.ordinal }
             patched = next
             emit(mapOf("type" to "log", "stage" to stage.name, "round" to round, "message" to "重新校验规则"))
-            checked = inspect(user, patched, request.keyword, emit, chapter, exploreUrl)
-            // Reused inputs only screen failed candidates; a successful patch must pass all four live stages.
-            if (chapter != null && checked.evidence.stage == null) checked = inspect(user, patched, request.keyword, emit)
+            checked = inspect(user, patched, request.keyword, emit, chapter, exploreUrl, exploreFullChain)
+            // Reused inputs only screen failed candidates; a successful patch must pass all live stages.
+            if (chapter != null && checked.evidence.stage == null) {
+                checked = inspect(user, patched, request.keyword, emit, exploreUrl = exploreUrl, exploreFullChain = exploreFullChain)
+            }
             evidence = checked.evidence.let {
                 if (it.stage == stage) it.copy(previousPatchError = it.error) else it
             }
@@ -329,5 +352,5 @@ class AiRepairService(private val sources: SourceService, private val models: Ai
 }
 
 data class RepairRequest(val sourceId: Long = 0, val modelId: Long = 0, val keyword: String? = null,
-    val confirmationToken: String? = null, val exploreUrl: String? = null)
+    val confirmationToken: String? = null, val exploreUrl: String? = null, val exploreFullChain: Boolean = false)
 data class CreateSourceRequest(val url: String = "", val keyword: String = "", val modelId: Long = 0, val confirmationToken: String? = null)

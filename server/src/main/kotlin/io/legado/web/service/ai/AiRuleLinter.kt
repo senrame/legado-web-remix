@@ -236,7 +236,11 @@ object AiRuleLinter {
             hints += "Content hint: extracted text is unusually short; verify the selector targets the full chapter prose container rather than a title or notice block."
         }
         if (allowSearchUrl && stage == RepairStage.search) {
-            hints += "Search URL hint: you may include \"searchUrl\" in the patch ONLY if the current searchUrl (${AiRepairPayload.redact(source.searchUrl.orEmpty()).take(120)}) returned an HTTP error, wrong method (GET/POST), or missing charset option; otherwise leave searchUrl unchanged."
+            if (evidence.errorType == "search-landing") {
+                hints += "Search landing hint: the current searchUrl (${AiRepairPayload.redact(source.searchUrl.orEmpty()).take(120)}) redirected to the site homepage. Derive a working searchUrl from the observed search <form> or search link in the homepage excerpt (using {{key}} and Legado JSON options for POST/charset when needed); do not select homepage recommendations as bookList."
+            } else {
+                hints += "Search URL hint: you may include \"searchUrl\" in the patch ONLY if the current searchUrl (${AiRepairPayload.redact(source.searchUrl.orEmpty()).take(120)}) returned an HTTP error, wrong method (GET/POST), or missing charset option; otherwise leave searchUrl unchanged."
+            }
         }
         return hints
     }

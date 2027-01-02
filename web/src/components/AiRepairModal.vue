@@ -9,6 +9,8 @@ import { t } from '@/i18n'
 const props = defineProps<{ sourceId?: number; keyword?: string; queue?: RepairQueueView; explore?: boolean }>()
 const siteUrl = ref('')
 const testKeyword = ref('')
+const repairMode = ref<'search' | 'explore'>('search')
+const sourceHasSearch = ref(true)
 const category = ref<string | null>(null)
 const categories = ref<{ label: string; value: string }[]>([])
 const loadingCategories = ref(false)
@@ -28,6 +30,7 @@ const saved = ref(false)
 const confirmationToken = ref('')
 const modelCalled = ref(false)
 const autoApply = ref(true)
+const autoSkipFailed = ref(false)
 const autoApplicable = ref(false)
 const risks = ref<string[]>([])
 const message = useMessage()
@@ -35,7 +38,9 @@ let controller: AbortController | null = null
 let sessionId = 0
 type StageStatus = 'pending' | 'running' | 'passed' | 'failed'
 interface StageState { status: StageStatus; activity: string; startedAt: number | null; endedAt: number | null; elapsedMs: number }
-const stageOrder = computed<AiRepairStage[]>(() => props.explore ? ['explore'] : ['search', 'bookInfo', 'toc', 'content'])
+const stageOrder = computed<AiRepairStage[]>(() => repairMode.value === 'explore'
+  ? ['explore', 'bookInfo', 'toc', 'content']
+  : ['search', 'bookInfo', 'toc', 'content'])
 const statusLabels: Record<StageStatus, string> = {
   pending: t('等待'),
   running: t('正在检查'),
@@ -86,6 +91,7 @@ const stages: Record<string, string> = { search: t('搜索'), bookInfo: t('详�
 const logMessages: Record<string, string> = {
   '补丁没有新改动，跳过重复校验': t('补丁没有新改动，跳过重复校验'),
   '规则预检未通过，准备重试': t('规则预检未通过，准备重试'),
+  '未修正搜索入口，准备重试': t('未修正搜索入口，准备重试'),
   '检查当前书源': t('检查当前书源'), '请求修复规则': t('请求修复规则'), '重新校验规则': t('重新校验规则'),
   '当前阶段仍未通过': t('当前阶段仍未通过'), '当前阶段已通过': t('当前阶段已通过'), '补丁无效，准备重试': t('补丁无效，准备重试'),
 }
@@ -234,19 +240,34 @@ watch([show, () => props.sourceId, () => props.explore], async ([open, sourceId,
   result.value = ''; diff.value = []; logs.value = []; evidence.value = []; error.value = ''; saved.value = false; confirmationToken.value = ''; testKeyword.value = props.keyword ?? ''; modelCalled.value = false
   category.value = null
   categories.value = []
-  if (explore && sourceId !== undefined) {
+  sourceHasSearch.value = true
+  const preferExplore = !!(explore || props.queue?.explore)
+  repairMode.value = preferExplore ? 'explore' : 'search'
+  if (sourceId !== undefined) {
     loadingCategories.value = true
     try {
-      const { kinds } = await sourceApi.exploreKinds(sourceId)
+      const [detailRes, kindsRes] = await Promise.allSettled([
+        sourceApi.get(sourceId),
+        sourceApi.exploreKinds(sourceId),
+      ])
       if (session !== sessionId) return
-      categories.value = [...new Map(kinds.flatMap(kind => kind.type === 'url' && kind.url?.trim() && !kind.title.startsWith('ERROR:')
-        ? [[kind.url, { label: kind.displayName || kind.title, value: kind.url }] as const]
-        : [])).values()]
-      if (categories.value.length === 1) category.value = categories.value[0].value
-    } catch (e) {
-      if (session !== sessionId) return
-      if (e instanceof Error) error.value = e.message
-      else throw e
+      if (detailRes.status === 'fulfilled') {
+        const searchUrl = detailRes.value.source?.searchUrl
+        sourceHasSearch.value = typeof searchUrl === 'string' && searchUrl.trim().length > 0
+      }
+      if (kindsRes.status === 'fulfilled') {
+        categories.value = [...new Map(kindsRes.value.kinds.flatMap(kind => kind.type === 'url' && kind.url?.trim() && !kind.title.startsWith('ERROR:')
+          ? [[kind.url, { label: kind.displayName || kind.title, value: kind.url }] as const]
+          : [])).values()]
+        if (categories.value.length > 0) category.value = categories.value[0].value
+      } else if (preferExplore && kindsRes.reason instanceof Error) {
+        error.value = kindsRes.reason.message
+      }
+      if ((preferExplore || !sourceHasSearch.value) && categories.value.length > 0) {
+        repairMode.value = 'explore'
+      } else if (!preferExplore) {
+        repairMode.value = 'search'
+      }
     } finally {
       if (session === sessionId) loadingCategories.value = false
     }
@@ -257,14 +278,23 @@ watch([show, () => props.sourceId, () => props.explore], async ([open, sourceId,
     models.value = list
     if (!models.value.some((m) => m.id === modelId.value)) modelId.value = models.value[0]?.id ?? null
   } catch (e) { if (session !== sessionId) return; failed.value = true; if (e instanceof Error) error.value = e.message; else throw e; return }
-  if (props.queue?.autoStart && props.sourceId !== undefined) void start()
+  if (props.queue?.autoStart && props.sourceId !== undefined) {
+    if (repairMode.value === 'explore' && !category.value) return
+    void start()
+  }
 })
 onDeactivated(() => { sessionId++; stop(); show.value = false })
 onBeforeUnmount(() => { sessionId++; controller?.abort(); stopTimer() })
+function switchToExploreAndStart() {
+  if (!categories.value.length || running.value) return
+  repairMode.value = 'explore'
+  if (!category.value) category.value = categories.value[0].value
+  void start()
+}
 async function start(confirmed: boolean | MouseEvent = false) {
   const chosen = modelId.value
   if (chosen === null && props.sourceId === undefined) return
-  if (props.explore && !category.value) return
+  if (repairMode.value === 'explore' && !category.value) return
   const abort = new AbortController()
   const session = ++sessionId
   controller?.abort()
@@ -358,7 +388,7 @@ async function start(confirmed: boolean | MouseEvent = false) {
       }
     }
     if (props.sourceId !== undefined) await aiApi.repair({ sourceId: props.sourceId, modelId: chosen ?? 0,
-      ...(props.explore && category.value ? { exploreUrl: category.value } : { keyword: testKeyword.value }),
+      ...(repairMode.value === 'explore' && category.value ? { exploreUrl: category.value, exploreFullChain: true } : { keyword: testKeyword.value }),
       ...(token ? { confirmationToken: token } : {}) }, onEvent, abort.signal)
     else if (chosen !== null) await aiApi.create({ url: siteUrl.value, keyword: testKeyword.value, modelId: chosen, ...(token ? { confirmationToken: token } : {}) }, onEvent, abort.signal)
     if (session === sessionId && !result.value && !failed.value) { failed.value = true; error.value = t('修复未完成'); failRunningStages() }
@@ -368,9 +398,12 @@ async function start(confirmed: boolean | MouseEvent = false) {
     if (e instanceof Error) error.value = e.name === 'AbortError' ? t('已停止修复') : e.message
     else throw e
    } finally { if (session === sessionId) { running.value = false; controller = null; activity.value = ''; activityKey.value = ''; activityAt.value = null; waitingModel.value = false; resetModelStream(); now.value = Date.now(); stopTimer() } }
-   if (session !== sessionId || abort.signal.aborted || !props.queue || props.queue.cancelled || !autoApply.value || confirmationToken.value) return
-   if (failed.value) { await leave(props.queue.next ? 'next' : 'end'); return }
-   if (error.value || !result.value) return
+   if (session !== sessionId || abort.signal.aborted || !props.queue || props.queue.cancelled || confirmationToken.value) return
+   if (failed.value) {
+     if (autoSkipFailed.value) await leave(props.queue.next ? 'next' : 'end')
+     return
+   }
+   if (!autoApply.value || error.value || !result.value) return
    if (diff.value.length) {
      if (!autoApplicable.value) return
      await save()
@@ -389,27 +422,50 @@ async function save() {
 </script>
 
 <template>
-  <n-modal v-model:show="show" preset="card" :title="props.explore ? t('AI 检测发现') : props.sourceId === undefined ? t('AI 创建书源') : t('AI 检测')" style="width: 720px; max-width: 94vw" :mask-closable="!running && !(queue && hasUnsaved)" :close-on-esc="!(queue && hasUnsaved)" :on-close="beforeClose">
+  <n-modal v-model:show="show" preset="card" :title="repairMode === 'explore' ? t('AI 检测发现') : props.sourceId === undefined ? t('AI 创建书源') : t('AI 检测')" style="width: 720px; max-width: 94vw" :mask-closable="!running && !(queue && hasUnsaved)" :close-on-esc="!(queue && hasUnsaved)" :on-close="beforeClose">
     <div class="repair-body">
       <div v-if="queue" class="repair-queue" aria-live="polite">
         <strong>{{ t('修复队列 {0}/{1}：{2}', [queue.position, queue.total, queue.name]) }}</strong>
         <span class="muted small">{{ queue.cancelled ? t('队列已取消，处理完这个书源后结束') : queue.next ? t('下一个：{0}', [queue.next]) : t('这是最后一个') }}</span>
-        <n-checkbox v-model:checked="autoApply" :disabled="running || saving">{{ t('低风险修复通过后自动保存并继续') }}</n-checkbox>
+        <div class="queue-options">
+          <n-checkbox v-model:checked="autoApply" :disabled="running || saving">{{ t('低风险修复通过后自动保存并继续') }}</n-checkbox>
+          <n-checkbox v-model:checked="autoSkipFailed" :disabled="running || saving">{{ t('失败时自动跳过并继续') }}</n-checkbox>
+        </div>
       </div>
-      <p class="muted">{{ props.explore ? t('只检测选中的发现分类。修复仅修改发现规则，不改搜索和分类地址。') : props.sourceId === undefined ? t('从真实网页生成规则，四个阶段校验通过后确认保存。') : t('依次校验搜索、详情、目录、正文；只有失败才调用模型修复，全部通过时不会发出模型请求。') }}</p>
+      <p class="muted">{{ repairMode === 'explore' ? t('依次校验发现、详情、目录、正文；只有失败才调用模型修复，适用于无搜索或搜索失效的发现页书源。') : props.sourceId === undefined ? t('从真实网页生成规则，四个阶段校验通过后确认保存。') : t('依次校验搜索、详情、目录、正文；只有失败才调用模型修复，全部通过时不会发出模型请求。') }}</p>
+      <div v-if="props.sourceId !== undefined && categories.length" class="mode-switch">
+        <n-button
+          size="small"
+          :type="repairMode === 'search' ? 'primary' : 'default'"
+          :disabled="running || saving || !sourceHasSearch || !!confirmationToken || hasUnsaved"
+          @click="repairMode = 'search'"
+        >{{ t('按搜索检测') }}</n-button>
+        <n-button
+          size="small"
+          :type="repairMode === 'explore' ? 'primary' : 'default'"
+          :disabled="running || saving || !!confirmationToken || hasUnsaved"
+          @click="repairMode = 'explore'"
+        >{{ t('按发现分类检测') }}</n-button>
+      </div>
       <label>{{ t('选择模型') }}<n-select v-model:value="modelId" :options="options" :disabled="running" :placeholder="t('选择模型')" /></label>
       <template v-if="props.sourceId === undefined">
         <label>{{ t('网站网址') }}<n-input v-model:value="siteUrl" :input-props="{ 'aria-label': t('网站网址') }" :disabled="running" /></label>
         <label>{{ t('测试书名') }}<n-input v-model:value="testKeyword" :input-props="{ 'aria-label': t('测试书名') }" :disabled="running" /></label>
       </template>
-      <label v-else-if="props.explore">{{ t('发现分类') }}<n-select v-model:value="category" :options="categories" :disabled="running || saving || !!confirmationToken || hasUnsaved" :loading="loadingCategories" :placeholder="t('选择发现分类')" /></label>
+      <label v-else-if="repairMode === 'explore'">{{ t('发现分类') }}<n-select v-model:value="category" :options="categories" :disabled="running || saving || !!confirmationToken || hasUnsaved" :loading="loadingCategories" :placeholder="t('选择发现分类')" /></label>
       <label v-else>{{ t('测试书名') }}<n-input v-model:value="testKeyword" :placeholder="t('留空则使用书源的校验关键字')" :input-props="{ 'aria-label': t('测试书名') }" :disabled="running" /></label>
-      <p v-if="props.explore && !loadingCategories && !categories.length && !error" class="muted small">{{ t('没有可检测的发现分类。') }}</p>
+      <p v-if="repairMode === 'explore' && !loadingCategories && !categories.length && !error" class="muted small">{{ t('没有可检测的发现分类。') }}</p>
       <n-empty v-if="!models.length && props.sourceId === undefined" :description="t('请先在“我的”中添加 AI 模型')" />
       <p v-else-if="!models.length" class="muted small">{{ t('还没有配置 AI 模型：现在只检测、不修复。') }}</p>
       <n-space style="margin-top: 16px">
-        <n-button v-if="!running" type="primary" :disabled="(modelId === null && props.sourceId === undefined) || (props.explore && !category)" @click="start">{{ props.sourceId === undefined ? t('开始创建') : t('开始检测') }}</n-button>
+        <n-button v-if="!running" type="primary" :disabled="(modelId === null && props.sourceId === undefined) || (repairMode === 'explore' && !category)" @click="start">{{ props.sourceId === undefined ? t('开始创建') : t('开始检测') }}</n-button>
         <n-button v-else @click="stop">{{ t('停止') }}</n-button>
+        <n-button
+          v-if="!running && failed && repairMode === 'search' && categories.length"
+          secondary
+          type="primary"
+          @click="switchToExploreAndStart"
+        >{{ t('改用发现分类检测') }}</n-button>
       </n-space>
       <div class="repair-stages">
         <div v-for="stage in stageOrder" :key="stage" class="repair-stage" :class="`is-${stageStates[stage].status}`">
@@ -444,9 +500,9 @@ async function save() {
         </section>
         <n-button :disabled="running" @click="start(true)">{{ t('\u786e\u8ba4\u6267\u884c JavaScript \u5e76\u91cd\u65b0\u6821\u9a8c') }}</n-button>
       </template>
-      <n-alert v-if="result && !confirmationToken && !diff.length" type="success" style="margin-top: 16px">{{ props.explore ? t('所选发现分类检测通过，未修改规则。') : modelCalled ? t('所有阶段校验通过。') : t('书源正常：搜索、详情、目录、正文均通过，未调用模型。') }}</n-alert>
+      <n-alert v-if="result && !confirmationToken && !diff.length" type="success" style="margin-top: 16px">{{ repairMode === 'explore' ? (modelCalled ? t('所有阶段校验通过。') : t('书源正常：发现、详情、目录、正文均通过，未调用模型。')) : modelCalled ? t('所有阶段校验通过。') : t('书源正常：搜索、详情、目录、正文均通过，未调用模型。') }}</n-alert>
       <template v-if="result && !confirmationToken && diff.length">
-        <n-alert type="success" style="margin-top: 16px">{{ props.explore ? t('所选发现分类复测通过，请检查差异后保存。') : t('所有阶段校验通过，请检查差异后保存') }}</n-alert>
+        <n-alert type="success" style="margin-top: 16px">{{ t('所有阶段校验通过，请检查差异后保存') }}</n-alert>
         <n-alert v-if="diff.some((d) => d.javascript)" type="warning" style="margin-top: 16px">{{ t('警告：AI 生成的规则包含 JavaScript。请审查代码后再保存。') }}</n-alert>
         <section v-for="item in diff" :key="item.field" class="field-diff">
           <h3>{{ item.field }}</h3>
@@ -479,7 +535,9 @@ async function save() {
 .stream-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; font-weight: 500; }
 .stream-preview { margin: 8px 0 0; max-height: 120px; overflow-y: auto; font-size: 12px; line-height: 1.5; color: var(--app-muted); }
 .repair-log { padding-left: 24px; line-height: 1.8; }
-.repair-queue { display: grid; gap: 4px; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--app-border); }
+.repair-queue { display: grid; gap: 6px; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--app-border); }
+.queue-options { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.mode-switch { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .queue-actions { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--app-border); }
 .small { font-size: 12.5px; }
 .field-diff { padding: 16px 0; border-bottom: 1px solid var(--app-border); }
