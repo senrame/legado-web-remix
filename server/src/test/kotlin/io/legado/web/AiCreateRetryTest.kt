@@ -31,8 +31,9 @@ class AiCreateRetryTest {
         server.createContext("/") { exchange ->
             val body = when (exchange.requestURI.path) {
                 "/v1/chat/completions" -> {
-                    val prompt = JsonParser.parseString(exchange.requestBody.bufferedReader().readText()).asJsonObject
-                        .getAsJsonArray("messages")[0].asJsonObject["content"].asString
+                    val messages = JsonParser.parseString(exchange.requestBody.bufferedReader().readText()).asJsonObject
+                        .getAsJsonArray("messages")
+                    val prompt = messages[messages.size() - 1].asJsonObject["content"].asString
                     val data = prompt.lineSequence().dropWhile { !it.trimStart().startsWith("{") }.joinToString("\n")
                     val payload = data.takeIf { it.isNotBlank() }?.let { JsonParser.parseString(it).asJsonObject }
                     val patch = if (payload == null) {

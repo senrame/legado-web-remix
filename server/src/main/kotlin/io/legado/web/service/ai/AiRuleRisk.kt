@@ -14,7 +14,7 @@ object AiRuleRisk {
     fun reasons(diff: List<RepairDiff>, simpleScripts: Boolean = false): List<String> = diff.filter { it.javascript }.mapNotNull { item ->
         val value = item.new.orEmpty().trim()
         val field = item.field.substringAfterLast('.')
-        if (field in setOf("webJs", "callBackJs", "preUpdateJs", "imageDecode", "payAction", "contentBatch") || mixedExecution.containsMatchIn(value)) {
+        if (item.field == "searchUrl" || field in setOf("webJs", "callBackJs", "preUpdateJs", "imageDecode", "payAction", "contentBatch") || mixedExecution.containsMatchIn(value)) {
             return@mapNotNull "${item.field}: 无法确定脚本执行范围"
         }
         val matcher = AppPattern.JS_PATTERN.matcher(value)
